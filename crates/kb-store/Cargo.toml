@@ -1,0 +1,43 @@
+[package]
+name = "kb-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arc-swap.workspace = true
+bytemuck.workspace = true
+chrono.workspace = true
+dashmap.workspace = true
+globset.workspace = true
+ignore.workspace = true
+kb-core.workspace = true
+notify.workspace = true
+ordered-float.workspace = true
+parking_lot.workspace = true
+percent-encoding.workspace = true
+petgraph.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tree-sitter.workspace = true
+tree-sitter-go.workspace = true
+tree-sitter-python.workspace = true
+tree-sitter-rust.workspace = true
+tree-sitter-typescript.workspace = true
+unicode-normalization.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
