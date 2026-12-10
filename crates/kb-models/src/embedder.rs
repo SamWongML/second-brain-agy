@@ -5,12 +5,14 @@
 //! - Runtime NaN/Inf assertion (preventing raw FP16 overflow corruption)
 //! - Cold-wakeup budget (`wakeup_budget_ms = 3000`)
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use kb_core::{EmbedderConfig, KbError, KbResult};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 /// Official EmbeddingGemma 2 asymmetric prompt formatting.
 #[derive(Debug, Clone)]
@@ -89,10 +91,16 @@ pub fn finalize_mrl_vector(raw: &[f32], target_dim: usize) -> KbResult<Vec<f32>>
     Ok(slice.iter().map(|&x| x * inv).collect())
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum EmbedOutcome {
     Ready(Vec<Vec<f32>>),
+    /// Request hit `wakeup_budget_ms` while waiting for cold-start/loading.
     WarmingTimeout,
+    /// Non-2xx HTTP response (e.g. HTTP 404 missing model) or transport failure.
+    Unavailable {
+        code: &'static str,
+        detail: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -128,13 +136,22 @@ impl EmbedderBackend {
         if let Self::Ollama(o) = self {
             let client = o.clone();
             tokio::spawn(async move {
-                let _ = client
+                match client
                     .embed_raw_with_timeout(
                         &["task: search result | query: warmup".to_string()],
                         Duration::from_secs(10),
                         512,
                     )
-                    .await;
+                    .await
+                {
+                    Ok(EmbedOutcome::Unavailable { code, detail }) => {
+                        tracing::warn!(code, detail = %detail, "embedder warmup failed");
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "embedder warmup error");
+                    }
+                    _ => {}
+                }
             });
         }
     }
@@ -164,19 +181,58 @@ impl EmbedderBackend {
     }
 }
 
+pub type EmbedTransportFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<(u16, String), String>> + Send + 'a>>;
+
+/// Pluggable HTTP transport for Ollama `/api/embed` (real `reqwest` in production,
+/// deterministic mock transport in sandboxed unit tests).
+pub trait EmbedTransport: Send + Sync {
+    fn post_embed_json<'a>(
+        &'a self,
+        url: &'a str,
+        body: &'a serde_json::Value,
+    ) -> EmbedTransportFuture<'a>;
+}
+
+struct ReqwestEmbedTransport {
+    http: reqwest::Client,
+}
+
+impl EmbedTransport for ReqwestEmbedTransport {
+    fn post_embed_json<'a>(
+        &'a self,
+        url: &'a str,
+        body: &'a serde_json::Value,
+    ) -> EmbedTransportFuture<'a> {
+        Box::pin(async move {
+            let resp = self
+                .http
+                .post(url)
+                .json(body)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            let status = resp.status().as_u16();
+            let text = resp.text().await.map_err(|e| e.to_string())?;
+            Ok((status, text))
+        })
+    }
+}
+
 /// Ollama v0.40.21 MLX `/api/embed` client for `EmbeddingGemma 2`.
-#[derive(Debug)]
 pub struct OllamaEmbedder {
     config: EmbedderConfig,
-    http: reqwest::Client,
+    transport: Arc<dyn EmbedTransport>,
     warm: AtomicBool,
 }
 
-#[derive(Serialize)]
-struct OllamaEmbedRequest<'a> {
-    model: &'a str,
-    input: &'a [String],
-    keep_alive: &'a str,
+impl std::fmt::Debug for OllamaEmbedder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OllamaEmbedder")
+            .field("config", &self.config)
+            .field("warm", &self.warm.load(Ordering::Relaxed))
+            .finish()
+    }
 }
 
 #[derive(Deserialize)]
@@ -197,9 +253,14 @@ impl OllamaEmbedder {
             .map_err(|e| KbError::Internal(e.to_string()))?;
         Ok(Self {
             config,
-            http,
+            transport: Arc::new(ReqwestEmbedTransport { http }),
             warm: AtomicBool::new(false),
         })
+    }
+
+    pub fn with_transport(mut self, transport: Arc<dyn EmbedTransport>) -> Self {
+        self.transport = transport;
+        self
     }
 
     pub fn target_dim(&self, total_chunks: usize) -> usize {
@@ -216,39 +277,96 @@ impl OllamaEmbedder {
         timeout: Duration,
         target_dim: usize,
     ) -> KbResult<EmbedOutcome> {
+        if prompts.is_empty() {
+            return Ok(EmbedOutcome::Ready(Vec::new()));
+        }
         let url = format!(
             "{}/api/embed",
             self.config.ollama_base_url.trim_end_matches('/')
         );
-        let req_body = OllamaEmbedRequest {
-            model: &self.config.model,
-            input: prompts,
-            keep_alive: &self.config.keep_alive,
-        };
+        let req_body = serde_json::json!({
+            "model": self.config.model,
+            "input": prompts,
+            "keep_alive": self.config.keep_alive,
+        });
 
-        let fut = self.http.post(&url).json(&req_body).send();
-        let resp = match tokio::time::timeout(timeout, fut).await {
+        let fut = self.transport.post_embed_json(&url, &req_body);
+        let (status, raw_body) = match tokio::time::timeout(timeout, fut).await {
             Ok(Ok(r)) => r,
-            Ok(Err(_)) => return Ok(EmbedOutcome::WarmingTimeout),
-            Err(_) => return Ok(EmbedOutcome::WarmingTimeout),
+            Ok(Err(e)) => {
+                self.warm.store(false, Ordering::Relaxed);
+                return Ok(EmbedOutcome::Unavailable {
+                    code: "embedder_unreachable",
+                    detail: format!(
+                        "ollama embed endpoint `{url}` unreachable: {e}; start Ollama or pass --offline-embedder"
+                    ),
+                });
+            }
+            Err(_) => {
+                self.warm.store(false, Ordering::Relaxed);
+                return Ok(EmbedOutcome::WarmingTimeout);
+            }
         };
 
-        if !resp.status().is_success() {
-            return Ok(EmbedOutcome::WarmingTimeout);
+        if !(200..300).contains(&status) {
+            self.warm.store(false, Ordering::Relaxed);
+            let body_detail = extract_ollama_error(&raw_body);
+            let suffix = if body_detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {body_detail}")
+            };
+            let (code, detail) = if status == 404
+                && body_detail.to_ascii_lowercase().contains("model")
+            {
+                (
+                    "embedder_model_not_found",
+                    format!(
+                        "ollama model `{}` not found (HTTP 404){suffix}; run `ollama pull {}` or pass --offline-embedder",
+                        self.config.model, self.config.model
+                    ),
+                )
+            } else {
+                (
+                    "embedder_http_error",
+                    format!("ollama /api/embed returned HTTP {status}{suffix}"),
+                )
+            };
+            return Ok(EmbedOutcome::Unavailable { code, detail });
         }
 
-        let parsed: OllamaEmbedResponse = resp
-            .json()
-            .await
-            .map_err(|e| KbError::Internal(format!("invalid ollama embed json: {e}")))?;
+        let parsed: OllamaEmbedResponse = serde_json::from_str(&raw_body).map_err(|e| {
+            self.warm.store(false, Ordering::Relaxed);
+            KbError::Internal(format!("invalid ollama embed json: {e}"))
+        })?;
+        if parsed.embeddings.len() != prompts.len() {
+            self.warm.store(false, Ordering::Relaxed);
+            return Err(KbError::Internal(format!(
+                "ollama /api/embed returned {} embeddings for {} inputs",
+                parsed.embeddings.len(),
+                prompts.len()
+            )));
+        }
 
         let mut out = Vec::with_capacity(parsed.embeddings.len());
         for raw in parsed.embeddings {
-            out.push(finalize_mrl_vector(&raw, target_dim)?);
+            let vec = finalize_mrl_vector(&raw, target_dim).inspect_err(|_| {
+                self.warm.store(false, Ordering::Relaxed);
+            })?;
+            out.push(vec);
         }
         self.warm.store(true, Ordering::Relaxed);
         Ok(EmbedOutcome::Ready(out))
     }
+}
+
+fn extract_ollama_error(raw: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw)
+        && let Some(err) = v.get("error").and_then(|e| e.as_str())
+    {
+        return err.trim().chars().take(240).collect();
+    }
+    raw.trim().chars().take(240).collect()
 }
 
 /// Pure-Rust deterministic feature-hash embedder (signed random projection over token & char n-grams).
@@ -344,5 +462,218 @@ mod tests {
         let c = emb.embed_one("chocolate cake baking recipe sugar flour", 512);
         let dot = |x: &[f32], y: &[f32]| -> f32 { x.iter().zip(y).map(|(u, v)| u * v).sum() };
         assert!(dot(&a, &b) > dot(&a, &c) + 0.3);
+    }
+
+    struct MockEmbedTransport {
+        result: Result<(u16, String), String>,
+        delay: Duration,
+    }
+
+    impl EmbedTransport for MockEmbedTransport {
+        fn post_embed_json<'a>(
+            &'a self,
+            _url: &'a str,
+            _body: &'a serde_json::Value,
+        ) -> EmbedTransportFuture<'a> {
+            let res = self.result.clone();
+            let delay = self.delay;
+            Box::pin(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                res
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn ollama_embedder_distinguishes_404_http_error_unreachable_and_timeout() {
+        let prompts = vec!["task: search result | query: test".to_string()];
+
+        // 1. HTTP 404 (missing model) -> Unavailable with embedder_model_not_found
+        let emb_404 = OllamaEmbedder::new(EmbedderConfig::default())
+            .unwrap()
+            .with_transport(Arc::new(MockEmbedTransport {
+                result: Ok((
+                    404,
+                    r#"{"error":"model \"embeddinggemma-2:270m-q8_0-text\" not found, try pulling it first"}"#.into(),
+                )),
+                delay: Duration::ZERO,
+            }));
+        match emb_404
+            .embed_raw_with_timeout(&prompts, Duration::from_secs(2), 512)
+            .await
+            .unwrap()
+        {
+            EmbedOutcome::Unavailable { code, detail } => {
+                assert_eq!(code, "embedder_model_not_found");
+                assert!(detail.contains("404"));
+                assert!(detail.contains("not found"));
+            }
+            other => panic!("expected Unavailable(embedder_model_not_found), got {other:?}"),
+        }
+        assert!(!emb_404.warm.load(Ordering::Relaxed));
+
+        // 2. HTTP 500 -> Unavailable with embedder_http_error
+        let emb_500 = OllamaEmbedder::new(EmbedderConfig::default())
+            .unwrap()
+            .with_transport(Arc::new(MockEmbedTransport {
+                result: Ok((500, r#"{"error":"metal backend failed"}"#.into())),
+                delay: Duration::ZERO,
+            }));
+        match emb_500
+            .embed_raw_with_timeout(&prompts, Duration::from_secs(2), 512)
+            .await
+            .unwrap()
+        {
+            EmbedOutcome::Unavailable { code, detail } => {
+                assert_eq!(code, "embedder_http_error");
+                assert!(detail.contains("500"));
+                assert!(detail.contains("metal backend failed"));
+            }
+            other => panic!("expected Unavailable(embedder_http_error), got {other:?}"),
+        }
+
+        // 3. Genuine slow cold-start exceeding wakeup timeout -> WarmingTimeout
+        let emb_slow = OllamaEmbedder::new(EmbedderConfig::default())
+            .unwrap()
+            .with_transport(Arc::new(MockEmbedTransport {
+                result: Ok((200, r#"{"embeddings":[[1.0,0.0,0.0,0.0]]}"#.into())),
+                delay: Duration::from_millis(250),
+            }));
+        assert_eq!(
+            emb_slow
+                .embed_raw_with_timeout(&prompts, Duration::from_millis(40), 4)
+                .await
+                .unwrap(),
+            EmbedOutcome::WarmingTimeout
+        );
+
+        // 4. Unreachable endpoint -> Unavailable with embedder_unreachable
+        let emb_down = OllamaEmbedder::new(EmbedderConfig::default())
+            .unwrap()
+            .with_transport(Arc::new(MockEmbedTransport {
+                result: Err("connection refused".into()),
+                delay: Duration::ZERO,
+            }));
+        match emb_down
+            .embed_raw_with_timeout(&prompts, Duration::from_secs(2), 4)
+            .await
+            .unwrap()
+        {
+            EmbedOutcome::Unavailable { code, detail } => {
+                assert_eq!(code, "embedder_unreachable");
+                assert!(detail.contains("connection refused"));
+            }
+            other => panic!("expected Unavailable(embedder_unreachable), got {other:?}"),
+        }
+
+        // 5. HTTP 200 valid embeddings -> Ready & marks warm
+        let emb_ok = OllamaEmbedder::new(EmbedderConfig::default())
+            .unwrap()
+            .with_transport(Arc::new(MockEmbedTransport {
+                result: Ok((200, r#"{"embeddings":[[3.0,4.0,0.0,0.0]]}"#.into())),
+                delay: Duration::ZERO,
+            }));
+        match emb_ok
+            .embed_raw_with_timeout(&prompts, Duration::from_secs(2), 4)
+            .await
+            .unwrap()
+        {
+            EmbedOutcome::Ready(vecs) => {
+                assert_eq!(vecs.len(), 1);
+                assert!((vecs[0][0] - 0.6).abs() < 1e-5);
+                assert!((vecs[0][1] - 0.8).abs() < 1e-5);
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+        assert!(emb_ok.warm.load(Ordering::Relaxed));
+
+        // 6. Empty prompt slice short-circuits without hitting transport
+        assert_eq!(
+            emb_down
+                .embed_raw_with_timeout(&[], Duration::from_secs(2), 4)
+                .await
+                .unwrap(),
+            EmbedOutcome::Ready(Vec::new())
+        );
+
+        // 7. Mismatched embedding count on HTTP 200 fails loudly instead of silently dropping items
+        let emb_short = OllamaEmbedder::new(EmbedderConfig::default())
+            .unwrap()
+            .with_transport(Arc::new(MockEmbedTransport {
+                result: Ok((200, r#"{"embeddings":[]}"#.into())),
+                delay: Duration::ZERO,
+            }));
+        let err = emb_short
+            .embed_raw_with_timeout(&prompts, Duration::from_secs(2), 4)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("returned 0 embeddings for 1 inputs")
+        );
+        assert!(!emb_short.warm.load(Ordering::Relaxed));
+
+        // 8. Warm state clears when a previously warm embedder later hits 404 or timeout
+        emb_404.warm.store(true, Ordering::Relaxed);
+        let _ = emb_404
+            .embed_raw_with_timeout(&prompts, Duration::from_secs(2), 4)
+            .await
+            .unwrap();
+        assert!(!emb_404.warm.load(Ordering::Relaxed));
+
+        emb_slow.warm.store(true, Ordering::Relaxed);
+        let _ = emb_slow
+            .embed_raw_with_timeout(&prompts, Duration::from_millis(40), 4)
+            .await
+            .unwrap();
+        assert!(!emb_slow.warm.load(Ordering::Relaxed));
+
+        // 9. Non-model HTTP 404 (e.g. wrong URL / proxy) -> embedder_http_error, NOT model_not_found
+        for raw_404 in [
+            "404 page not found",
+            r#"{"error":"route /api/embed not found"}"#,
+            "",
+        ] {
+            let emb_wrong_url = OllamaEmbedder::new(EmbedderConfig::default())
+                .unwrap()
+                .with_transport(Arc::new(MockEmbedTransport {
+                    result: Ok((404, raw_404.into())),
+                    delay: Duration::ZERO,
+                }));
+            match emb_wrong_url
+                .embed_raw_with_timeout(&prompts, Duration::from_secs(2), 4)
+                .await
+                .unwrap()
+            {
+                EmbedOutcome::Unavailable { code, detail } => {
+                    assert_eq!(code, "embedder_http_error", "body={raw_404:?}");
+                    assert!(detail.contains("404"));
+                }
+                other => panic!("expected Unavailable(embedder_http_error), got {other:?}"),
+            }
+        }
+
+        // 10. JSON "error" field is capped uniformly at 240 chars (UTF-8 safe)
+        let long_err = "é".repeat(300);
+        let json_long_err = serde_json::json!({ "error": long_err }).to_string();
+        let extracted = extract_ollama_error(&json_long_err);
+        assert_eq!(extracted.chars().count(), 240);
+
+        // 11. finalize_mrl_vector Err clears warm flag
+        let emb_bad_vec = OllamaEmbedder::new(EmbedderConfig::default())
+            .unwrap()
+            .with_transport(Arc::new(MockEmbedTransport {
+                result: Ok((200, r#"{"embeddings":[[]]}"#.into())),
+                delay: Duration::ZERO,
+            }));
+        emb_bad_vec.warm.store(true, Ordering::Relaxed);
+        let err = emb_bad_vec
+            .embed_raw_with_timeout(&prompts, Duration::from_secs(2), 4)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("empty embedding response"));
+        assert!(!emb_bad_vec.warm.load(Ordering::Relaxed));
     }
 }

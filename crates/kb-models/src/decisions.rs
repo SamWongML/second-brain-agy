@@ -9,7 +9,7 @@
 //!   `429`/`5xx`/timeout `>900ms`/`$9.50` cap/`local_only`).
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -1059,21 +1059,21 @@ impl GeminiDecisionClient {
 }
 
 fn score_headings_lexical(query: &str, headings: &[HeadingNode]) -> Vec<(HeadingNode, f32)> {
-    let q_toks: Vec<String> = kb_core::pretokenize_code(query)
+    let q_pretok = kb_core::pretokenize_code(query);
+    let q_toks: HashSet<&str> = q_pretok
         .split_whitespace()
-        .map(str::to_string)
+        .filter(|t| t.len() >= 2 && t.chars().any(char::is_alphanumeric))
         .collect();
     let mut scored: Vec<(HeadingNode, f32)> = headings
         .iter()
         .map(|h| {
-            let h_tok = kb_core::pretokenize_code(&h.disambiguated_path);
-            let m = q_toks.iter().filter(|t| h_tok.contains(t.as_str())).count();
-            let s = if q_toks.is_empty() {
-                0.0
-            } else {
-                m as f32 / q_toks.len() as f32
-            };
-            (h.clone(), s)
+            if q_toks.is_empty() {
+                return (h.clone(), 0.0);
+            }
+            let h_pretok = kb_core::pretokenize_code(&h.disambiguated_path);
+            let h_toks: HashSet<&str> = h_pretok.split_whitespace().collect();
+            let m = q_toks.iter().filter(|t| h_toks.contains(*t)).count();
+            (h.clone(), m as f32 / q_toks.len() as f32)
         })
         .collect();
     scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -1735,5 +1735,68 @@ mod tests {
         assert_eq!(toc_rtts, 0);
 
         assert_eq!(transport.seen.lock().len(), 0);
+    }
+
+    #[test]
+    fn score_headings_lexical_uses_whole_tokens_and_avoids_substring_false_positives() {
+        let mk_heading = |path: &str, title: &str, line: usize| HeadingNode {
+            level: 2,
+            title: title.into(),
+            disambiguated_path: path.into(),
+            line_start: line,
+            line_end: line + 5,
+            token_estimate: 50,
+        };
+        let headings = vec![
+            mk_heading("# Overview", "Overview", 1),
+            mk_heading("# Overview > ## Circuit Breaker", "Circuit Breaker", 10),
+            mk_heading(
+                "# Overview > ## Unrelated Appendix",
+                "Unrelated Appendix",
+                20,
+            ),
+            mk_heading("# Overview > ## System History", "System History", 30),
+            mk_heading("# Overview > ## A Guide", "A Guide", 40),
+        ];
+
+        // 1-char "a" must NOT substring-match "Unrelated Appendix" nor whole-word match "A Guide"
+        let s1 = score_headings_lexical("How does a circuit breaker work?", &headings);
+        assert_eq!(s1[0].0.title, "Circuit Breaker");
+        assert!(s1[0].1 > 0.0);
+        for (h, sc) in &s1[1..] {
+            assert_eq!(
+                *sc, 0.0,
+                "unrelated heading `{}` leaked positive score {sc}",
+                h.disambiguated_path
+            );
+        }
+
+        // Short 2-char words ("is", "at", "in") must NOT substring-match "History"/"Unrelated"/"Appendix",
+        // while CamelCase "CircuitBreaker" still matches split whole tokens "circuit" + "breaker".
+        let s2 = score_headings_lexical("What is at stake in CircuitBreaker?", &headings);
+        assert_eq!(s2[0].0.title, "Circuit Breaker");
+        assert!(s2[0].1 > 0.0);
+        for (h, sc) in &s2[1..] {
+            assert_eq!(
+                *sc, 0.0,
+                "unrelated heading `{}` leaked positive score {sc}",
+                h.disambiguated_path
+            );
+        }
+
+        // Degenerate / punctuation-only queries (empty, punctuation, 1-char, `//`, `__`) score 0.0 cleanly
+        let punct_headings = vec![
+            mk_heading("# Overview > ## Notes // Misc", "Notes // Misc", 50),
+            mk_heading("# Overview > ## __ Internal", "__ Internal", 60),
+        ];
+        for q in ["", "???", "a", "//", "__"] {
+            let scored = score_headings_lexical(q, &headings);
+            assert!(scored.iter().all(|(_, sc)| *sc == 0.0), "query={q:?}");
+            let punct_scored = score_headings_lexical(q, &punct_headings);
+            assert!(punct_scored.iter().all(|(_, sc)| *sc == 0.0), "query={q:?}");
+        }
+        // Embedded `//` or `__` tokens in a real query must not match unrelated punctuation headings
+        let s3 = score_headings_lexical("circuit breaker // __", &punct_headings);
+        assert!(s3.iter().all(|(_, sc)| *sc == 0.0));
     }
 }

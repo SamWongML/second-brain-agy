@@ -123,6 +123,7 @@ pub trait RetrievalStore: Send + Sync {
     fn list_long_docs_toc(
         &self,
         min_tokens: usize,
+        filter: &SearchFilter,
         limit: usize,
     ) -> KbResult<Vec<(DocumentRecord, Vec<HeadingNode>)>>;
     fn list_pending_embedding_chunks(&self, limit: usize) -> KbResult<Vec<ChunkRecord>>;
@@ -645,36 +646,37 @@ impl RetrievalStore for SqliteRetrievalStore {
         let tx = conn
             .transaction()
             .map_err(|e| KbError::Storage(e.to_string()))?;
-        {
+        let old_ids: Vec<String> = {
             let mut stmt = tx
                 .prepare("SELECT chunk_id FROM chunks WHERE rel_path = ?1")
                 .map_err(|e| KbError::Storage(e.to_string()))?;
-            let old_ids: Vec<String> = stmt
-                .query_map(params![rel_path], |r| r.get(0))
+            stmt.query_map(params![rel_path], |r| r.get(0))
                 .map_err(|e| KbError::Storage(e.to_string()))?
                 .filter_map(Result::ok)
-                .collect();
-            for cid in old_ids {
-                tx.execute("DELETE FROM chunks_fts WHERE chunk_id = ?1", params![cid])
-                    .map_err(|e| KbError::Storage(e.to_string()))?;
-            }
-        }
-        tx.execute(
-            "DELETE FROM graph_edges WHERE source_doc_path = ?1",
-            params![rel_path],
-        )
-        .map_err(|e| KbError::Storage(e.to_string()))?;
-        tx.execute(
-            "DELETE FROM triples WHERE source_path = ?1",
-            params![rel_path],
-        )
-        .map_err(|e| KbError::Storage(e.to_string()))?;
+                .collect()
+        };
         let affected = tx
             .execute(
                 "DELETE FROM documents WHERE rel_path = ?1",
                 params![rel_path],
             )
             .map_err(|e| KbError::Storage(e.to_string()))?;
+        if affected > 0 {
+            for cid in old_ids {
+                tx.execute("DELETE FROM chunks_fts WHERE chunk_id = ?1", params![cid])
+                    .map_err(|e| KbError::Storage(e.to_string()))?;
+            }
+            tx.execute(
+                "DELETE FROM graph_edges WHERE source_doc_path = ?1",
+                params![rel_path],
+            )
+            .map_err(|e| KbError::Storage(e.to_string()))?;
+            tx.execute(
+                "DELETE FROM triples WHERE source_path = ?1",
+                params![rel_path],
+            )
+            .map_err(|e| KbError::Storage(e.to_string()))?;
+        }
         tx.commit().map_err(|e| KbError::Storage(e.to_string()))?;
         Ok(affected > 0)
     }
@@ -1090,29 +1092,7 @@ impl RetrievalStore for SqliteRetrievalStore {
 
     fn list_doc_headings(&self, rel_path: &str) -> KbResult<Vec<HeadingNode>> {
         let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT level, title, disambiguated_path, line_start, line_end, token_estimate
-                 FROM headings WHERE rel_path = ?1 ORDER BY line_start ASC",
-            )
-            .map_err(|e| KbError::Storage(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![rel_path], |r| {
-                Ok(HeadingNode {
-                    level: r.get::<_, i64>(0)? as u8,
-                    title: r.get(1)?,
-                    disambiguated_path: r.get(2)?,
-                    line_start: r.get::<_, i64>(3)? as usize,
-                    line_end: r.get::<_, i64>(4)? as usize,
-                    token_estimate: r.get::<_, i64>(5)? as usize,
-                })
-            })
-            .map_err(|e| KbError::Storage(e.to_string()))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| KbError::Storage(e.to_string()))?);
-        }
-        Ok(out)
+        query_doc_headings(&conn, rel_path)
     }
 
     fn list_doc_claims(&self, rel_path: &str) -> KbResult<Vec<ClaimTriple>> {
@@ -1173,30 +1153,54 @@ impl RetrievalStore for SqliteRetrievalStore {
     fn list_long_docs_toc(
         &self,
         min_tokens: usize,
+        filter: &SearchFilter,
         limit: usize,
     ) -> KbResult<Vec<(DocumentRecord, Vec<HeadingNode>)>> {
-        let docs = {
-            let conn = self.conn.lock();
-            let mut stmt = conn
-                .prepare(
-                    "SELECT doc_id, rel_path, title, corpus_kind, doc_type, status, trust_tier, pinned,
-                            privacy, tags_json, repo, source_url, valid_from_epoch, valid_until_epoch,
-                            supersedes_json, content_hash, token_count, l0_abstract, updated_at
-                     FROM documents WHERE token_count >= ?1 ORDER BY token_count DESC LIMIT ?2",
-                )
-                .map_err(|e| KbError::Storage(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![min_tokens as i64, limit as i64], row_to_document)
-                .map_err(|e| KbError::Storage(e.to_string()))?;
-            let mut d = Vec::new();
-            for r in rows {
-                d.push(r.map_err(|e| KbError::Storage(e.to_string()))?);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock();
+        let mut sql = String::from(
+            "SELECT d.doc_id, d.rel_path, d.title, d.corpus_kind, d.doc_type, d.status, d.trust_tier, d.pinned,
+                    d.privacy, d.tags_json, d.repo, d.source_url, d.valid_from_epoch, d.valid_until_epoch,
+                    d.supersedes_json, d.content_hash, d.token_count, d.l0_abstract, d.updated_at
+             FROM documents d
+             WHERE d.token_count >= ?
+               AND EXISTS (SELECT 1 FROM headings h WHERE h.rel_path = d.rel_path)",
+        );
+        let mut bound: Vec<SqlVal> = vec![SqlVal::Integer(min_tokens as i64)];
+        push_chunk_sql_filters(&mut sql, &mut bound, "d", "d", filter);
+        sql.push_str(" ORDER BY d.token_count DESC, d.rel_path ASC");
+        if filter.tags.is_empty() {
+            sql.push_str(" LIMIT ?");
+            bound.push(SqlVal::Integer(limit as i64));
+        }
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| KbError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params_from_iter(bound.iter()), row_to_document)
+            .map_err(|e| KbError::Storage(e.to_string()))?;
+        let mut docs = Vec::new();
+        for r in rows {
+            let doc = r.map_err(|e| KbError::Storage(e.to_string()))?;
+            if !filter.tags.is_empty()
+                && !filter
+                    .tags
+                    .iter()
+                    .all(|req| doc.tags.iter().any(|t| t.eq_ignore_ascii_case(req)))
+            {
+                continue;
             }
-            d
-        };
+            docs.push(doc);
+            if docs.len() >= limit {
+                break;
+            }
+        }
+        drop(stmt);
         let mut out = Vec::with_capacity(docs.len());
         for d in docs {
-            let h = self.list_doc_headings(&d.rel_path)?;
+            let h = query_doc_headings(&conn, &d.rel_path)?;
             out.push((d, h));
         }
         Ok(out)
@@ -1446,6 +1450,32 @@ fn row_to_chunk(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChunkRecord> {
         valid_until_epoch: r.get(16)?,
         is_pinned_callout: r.get::<_, i64>(17)? != 0,
     })
+}
+
+fn query_doc_headings(conn: &Connection, rel_path: &str) -> KbResult<Vec<HeadingNode>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT level, title, disambiguated_path, line_start, line_end, token_estimate
+             FROM headings WHERE rel_path = ?1 ORDER BY line_start ASC",
+        )
+        .map_err(|e| KbError::Storage(e.to_string()))?;
+    let rows = stmt
+        .query_map(params![rel_path], |r| {
+            Ok(HeadingNode {
+                level: r.get::<_, i64>(0)? as u8,
+                title: r.get(1)?,
+                disambiguated_path: r.get(2)?,
+                line_start: r.get::<_, i64>(3)? as usize,
+                line_end: r.get::<_, i64>(4)? as usize,
+                token_estimate: r.get::<_, i64>(5)? as usize,
+            })
+        })
+        .map_err(|e| KbError::Storage(e.to_string()))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| KbError::Storage(e.to_string()))?);
+    }
+    Ok(out)
 }
 
 fn row_to_triple(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClaimTriple> {
@@ -1809,5 +1839,198 @@ mod tests {
                 .is_empty()
         );
         store.compact_and_checkpoint().unwrap();
+    }
+
+    #[test]
+    fn list_long_docs_toc_skips_headingless_docs_before_sql_limit() {
+        let store = SqliteRetrievalStore::open_in_memory().unwrap();
+
+        // Insert 20 large heading-less code files (exceeding the LIMIT 15 window)
+        for i in 0..20 {
+            let mut b = sample_bundle(
+                &format!("repos/big_{i}.rs"),
+                DocStatus::Active,
+                PrivacyLevel::Standard,
+                None,
+                "pub fn large_code_file() {}",
+            );
+            b.doc.corpus_kind = CorpusKind::Code;
+            b.doc.token_count = 6000 + i;
+            b.headings.clear();
+            store.upsert_document_bundle(&b).unwrap();
+        }
+
+        // Also insert 20 large `status: proposed` Markdown docs with headings (exceeding LIMIT 15)
+        // to ensure SQL-level SearchFilter prevents proposed/wrong-tag docs from starving active docs.
+        for i in 0..20 {
+            let mut p = sample_bundle(
+                &format!("proposed/draft_{i}.md"),
+                DocStatus::Proposed,
+                PrivacyLevel::Standard,
+                None,
+                "# Draft\nLarge proposed draft.",
+            );
+            p.doc.token_count = 7000 + i;
+            p.doc.tags = vec!["draft".into()];
+            p.headings = vec![HeadingNode {
+                level: 1,
+                title: "Draft".into(),
+                disambiguated_path: "# Draft".into(),
+                line_start: 1,
+                line_end: 50,
+                token_estimate: 7000 + i,
+            }];
+            store.upsert_document_bundle(&p).unwrap();
+        }
+
+        // Insert a smaller active Markdown doc with headings (>= 4000 tokens)
+        let mut md = sample_bundle(
+            "wiki/spec.md",
+            DocStatus::Active,
+            PrivacyLevel::Standard,
+            None,
+            "# Architecture\nDetailed specification.",
+        );
+        md.doc.token_count = 4200;
+        md.doc.tags = vec!["rag".into(), "architecture".into()];
+        md.headings = vec![HeadingNode {
+            level: 1,
+            title: "Architecture".into(),
+            disambiguated_path: "# Architecture".into(),
+            line_start: 1,
+            line_end: 50,
+            token_estimate: 4200,
+        }];
+        store.upsert_document_bundle(&md).unwrap();
+
+        let default_filter = SearchFilter::default();
+        let long_4k = store.list_long_docs_toc(4000, &default_filter, 15).unwrap();
+        assert_eq!(long_4k.len(), 1);
+        assert_eq!(long_4k[0].0.rel_path, "wiki/spec.md");
+        assert_eq!(long_4k[0].1.len(), 1);
+
+        let long_1 = store.list_long_docs_toc(1, &default_filter, 15).unwrap();
+        assert_eq!(long_1.len(), 1);
+        assert_eq!(long_1[0].0.rel_path, "wiki/spec.md");
+
+        // Tag filter must also not starve behind 20 larger docs when include_proposed=true
+        let tag_filter = SearchFilter {
+            include_proposed: true,
+            tags: vec!["ARCHITECTURE".into()],
+            ..Default::default()
+        };
+        let tagged = store.list_long_docs_toc(4000, &tag_filter, 2).unwrap();
+        assert_eq!(tagged.len(), 1);
+        assert_eq!(tagged[0].0.rel_path, "wiki/spec.md");
+
+        // limit == 0 returns empty even with tag filters active
+        assert!(
+            store
+                .list_long_docs_toc(4000, &tag_filter, 0)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn delete_document_does_not_wipe_sentinel_graph_edges_when_doc_absent() {
+        let store = SqliteRetrievalStore::open_in_memory().unwrap();
+
+        let mk_edge = |src: &str, dst: &str, kind: EdgeKind, source_doc: &str| GraphEdgeInput {
+            src_key: src.into(),
+            src_kind: NodeKind::Document,
+            src_label: src.into(),
+            src_path: None,
+            dst_key: dst.into(),
+            dst_kind: NodeKind::Document,
+            dst_label: dst.into(),
+            dst_path: None,
+            kind,
+            weight: 0.7,
+            valid_from_epoch: None,
+            valid_until_epoch: None,
+            source_doc_path: Some(source_doc.into()),
+        };
+
+        store
+            .replace_source_graph_edges(
+                "_git_cochange",
+                &[mk_edge(
+                    "doc:wiki/a.md",
+                    "doc:wiki/b.md",
+                    EdgeKind::GitCochange,
+                    "_git_cochange",
+                )],
+            )
+            .unwrap();
+        store
+            .replace_source_graph_edges(
+                "_synonymy",
+                &[mk_edge(
+                    "ent:alpha",
+                    "ent:beta",
+                    EdgeKind::Synonymy,
+                    "_synonymy",
+                )],
+            )
+            .unwrap();
+        store
+            .replace_source_graph_edges(
+                "_scip_import",
+                &[mk_edge(
+                    "sym:Foo",
+                    "sym:Bar",
+                    EdgeKind::Calls,
+                    "_scip_import",
+                )],
+            )
+            .unwrap();
+
+        let mut real_doc = sample_bundle(
+            "wiki/real.md",
+            DocStatus::Active,
+            PrivacyLevel::Standard,
+            None,
+            "Real indexed note with edge.",
+        );
+        real_doc.edges = vec![mk_edge(
+            "doc:wiki/real.md",
+            "doc:wiki/target.md",
+            EdgeKind::Wikilink,
+            "wiki/real.md",
+        )];
+        store.upsert_document_bundle(&real_doc).unwrap();
+
+        // Deleting unindexed vault-root files matching sentinel keys must return false and preserve edges.
+        for sentinel in ["_git_cochange", "_synonymy", "_scip_import"] {
+            assert!(!store.delete_document(sentinel).unwrap());
+        }
+        let edges_after_sentinel_del = store.load_all_graph_edges().unwrap();
+        assert_eq!(edges_after_sentinel_del.len(), 4);
+        for sentinel in ["_git_cochange", "_synonymy", "_scip_import"] {
+            assert!(
+                edges_after_sentinel_del
+                    .iter()
+                    .any(|e| e.source_doc_path.as_deref() == Some(sentinel)),
+                "sentinel {sentinel} edges should survive absent-document delete"
+            );
+        }
+
+        // Deleting a real indexed document still removes its chunks, FTS, triples, and edges.
+        assert!(store.delete_document("wiki/real.md").unwrap());
+        assert!(store.list_doc_claims("wiki/real.md").unwrap().is_empty());
+        assert!(
+            store
+                .search_fts("Real indexed note", &SearchFilter::default(), 5)
+                .unwrap()
+                .is_empty()
+        );
+        let remaining_edges = store.load_all_graph_edges().unwrap();
+        assert_eq!(remaining_edges.len(), 3);
+        assert!(
+            remaining_edges
+                .iter()
+                .all(|e| e.source_doc_path.as_deref() != Some("wiki/real.md"))
+        );
     }
 }

@@ -212,7 +212,8 @@ pub fn parse_markdown(raw: &str) -> KbResult<ParsedMarkdown> {
     })
 }
 
-fn parse_atx_heading(trimmed: &str) -> Option<(u8, String)> {
+/// Parse a trimmed ATX Markdown heading line (`#`..`######`) into `(level, title)`.
+pub fn parse_atx_heading(trimmed: &str) -> Option<(u8, String)> {
     let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
     if hashes == 0 || hashes > 6 {
         return None;

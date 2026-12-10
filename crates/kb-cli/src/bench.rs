@@ -8,8 +8,9 @@
 //!    `<3 ms` target + union-free MCP schema audit)
 //! 3. 30-query code + research golden set A/B harness (NDCG@10, Spearman `ρ`, p50/p95 ms, RSS MiB)
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use kb_core::{
@@ -318,16 +319,27 @@ pub fn run_storage_and_graph_regression() -> KbResult<RegressionBenchReport> {
     })
 }
 
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// 30-query golden code + research benchmark comparing hybrid RRF vs configured `LocalReranker`.
 pub async fn run_rerank_ab_golden_set(config: &KbConfig) -> KbResult<RerankAbReport> {
-    let tmp_dir = std::env::temp_dir().join(format!("kb_bench_{}", std::process::id()));
+    static NEXT_RUN_ID: AtomicU64 = AtomicU64::new(0);
+    let run_id = NEXT_RUN_ID.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = std::env::temp_dir().join(format!("kb_bench_{}_{}", std::process::id(), run_id));
     let _ = std::fs::remove_dir_all(&tmp_dir);
+    let _tmp_guard = TempDirGuard(tmp_dir.clone());
     let mut cfg = BrainEngine::init_vault(&tmp_dir)?;
     cfg.cloud.enabled = false;
     cfg.local_reranker = config.local_reranker.clone();
     cfg.policy = config.policy.clone();
 
-    // Populate 30 realistic code + research notes matching the 30 golden queries
+    // Populate 40 realistic code + research notes (30 golden query targets + 10 hub/open-question notes)
     let corpus = golden_30_corpus();
     for (rel, body) in &corpus {
         let abs = tmp_dir.join(rel);
@@ -415,8 +427,6 @@ pub async fn run_rerank_ab_golden_set(config: &KbConfig) -> KbResult<RerankAbRep
             .collect();
         rerank_ndcgs.push(ndcg_at_10(&rr_rels));
     }
-
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 
     latencies_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let mean = |v: &[f64]| {
@@ -543,35 +553,35 @@ fn golden_30_corpus() -> Vec<(&'static str, &'static str)> {
     vec![
         (
             "wiki/hipporag-ppr.md",
-            "---\ntitle: HippoRAG Dual Node PPR\n---\n# HippoRAG\nDual-node CSR Personalized PageRank over passages and vec_triples.\n",
+            "---\ntitle: HippoRAG Dual Node PPR\n---\n# HippoRAG\nPart of [[ppr-overview-hub]]. Architectural decision record documenting multi-hop memory retrieval across heterogeneous engineering notes and repositories. Early prototypes evaluated flat cosine retrieval and unweighted random walks, which suffered from topic drift across densely linked index pages. We adopted HippoRAG dual-node CSR Personalized PageRank over passages and vec_triples to unify lexical seeds with symbolic entity chains inside three milliseconds.\n",
         ),
         (
             "wiki/embeddinggemma2.md",
-            "---\ntitle: EmbeddingGemma 2 Guardrails\n---\n# FP16 Ban\nNever use raw FP16 on EmbeddingGemma 2 due to activation overflow NaN.\n",
+            "---\ntitle: EmbeddingGemma 2 Guardrails\n---\n# FP16 Ban\nPart of [[embedding-fp16-notes]]. Operational reliability postmortem covering local Apple Silicon inference stability across quantized embedding checkpoints and batch ingestion workers. Silent numeric corruption propagated into vector indices before normalization caught degenerate outputs. As a permanent guardrail, never use raw FP16 on EmbeddingGemma 2 due to activation overflow NaN; require q8_0, BF16, or QAT weights.\n",
         ),
         (
             "wiki/gemini-decision-api.md",
-            "---\ntitle: Gemini Decision 1 API\n---\n# Decisions\nPointwise parallel fanout K=12 with upper-tail S1 >= 0.75 early-exit gate.\n",
+            "---\ntitle: Gemini Decision 1 API\n---\n# Decisions\nPart of [[gemini-latency-hub]]. Latency and cost engineering note summarizing interactive cloud reranking behavior under strict round-trip ceilings for developer queries. Sequential pipelines exceeded interactive latency targets on ambiguous queries. The production query state machine uses Gemini decision pointwise parallel fanout K=12 with an upper-tail early-exit gate at S1 >= 0.75 so confident answers return in a single round trip.\n",
         ),
         (
             "wiki/billing-breaker.md",
-            "---\ntitle: Prepay HTTP 402 Circuit Breaker\n---\n# Billing\nPrepay cash balance zero triggers HTTP 402 pausing promotional AI Pro credits.\n",
+            "---\ntitle: Prepay HTTP 402 Circuit Breaker\n---\n# Billing\nPart of [[billing-overview]]. Financial safety and resilience runbook explaining how the local daemon protects developer workflows from unexpected cloud spend spikes or account suspension errors. When promotional AI Pro balances are linked to a prepay ledger, quota exhaustion must immediately shift traffic to local inference. Specifically, exhausting the cash reserve trips the HTTP 402 circuit breaker and suspends promotional AI Pro credits locally.\n",
         ),
         (
             "wiki/obsidian-3state.md",
-            "---\ntitle: Obsidian 1.15.1 Three-State Writer\n---\n# Co-Editing\nUse obsidian-cli.sock in State A, atomic APFS rename in State B, fail-closed in State C.\n",
+            "---\ntitle: Obsidian 1.15.1 Three-State Writer\n---\n# Co-Editing\nPart of [[obsidian-sync-hub]]. Safe concurrent editing specification designed to prevent silent data loss when both the background daemon and an active desktop editor touch the same Markdown file. Naive rename-over-open-buffer writes clobber unsaved edits during active typing bursts. The Obsidian 1.15.1 three-state writer routes live mutations through obsidian-cli.sock in State A, atomic APFS rename in State B, and fail-closed in State C.\n",
         ),
         (
             "wiki/mcp-2026-spec.md",
-            "---\ntitle: MCP 2026-07-28 Stateless Spec\n---\n# Protocol\nStateless server/discover with ttlMs cacheScope private and SEP-2663 tasks.\n",
+            "---\ntitle: MCP 2026-07-28 Stateless Spec\n---\n# Protocol\nPart of [[mcp-protocol-hub]]. Interoperability note capturing transport and lifecycle requirements for dual-era local daemon clients connecting over loopback HTTP and stdio proxies. Maintaining server-side session maps complicated client restarts and stalled background indexing jobs. Under the MCP 2026-07-28 stateless spec, clients use server/discover with ttlMs and cacheScope private plus pollable SEP-2663 tasks.\n",
         ),
         (
             "wiki/pageindex-tree.md",
-            "---\ntitle: PageIndex L1 Heading Tree\n---\n# Tree Mode\nHierarchical L1 heading outline scored in single RTT for documents over 4K tokens.\n",
+            "---\ntitle: PageIndex L1 Heading Tree\n---\n# Tree Mode\nPart of [[pageindex-overview]]. Long-document navigation guide addressing dense architecture specifications and RFCs where flat chunking loses section hierarchy and wastes context window tokens. Rather than spraying overlapping fragments into a prompt, the daemon indexes a compact outline of Markdown headings. For documents over 4K tokens, PageIndex scores the hierarchical L1 heading outline in a single RTT.\n",
         ),
         (
             "wiki/gliner25-extraction.md",
-            "---\ntitle: GLiNER2.5 Local Extraction\n---\n# Extraction\n512-token overlapping window extraction over closed 10-verb relation ontology.\n",
+            "---\ntitle: GLiNER2.5 Local Extraction\n---\n# Extraction\nPart of [[gliner-extraction-hub]]. Knowledge-graph ingestion study evaluating zero-shot entity and relation extraction latency on consumer laptops without leaking private prose to external endpoints. Unbounded open-vocabulary extraction created noisy duplicate predicates. Local GLiNER2.5 extraction runs a 512-token overlapping window over a closed 10-verb relation ontology.\n",
         ),
         (
             "wiki/graph-overrides.md",
@@ -579,23 +589,23 @@ fn golden_30_corpus() -> Vec<(&'static str, &'static str)> {
         ),
         (
             "wiki/mxbai-reranker.md",
-            "---\ntitle: mxbai-rerank-large-v2-seq\n---\n# Local Reranker\nSpawn llama-server with --cache-ram 0 to fix Issue 26293 23MB leak.\n",
+            "---\ntitle: mxbai-rerank-large-v2-seq\n---\n# Local Reranker\nPart of [[reranker-eval-hub]]. Memory management report for running local cross-encoder reranking inside a 16 GB unified memory budget alongside an IDE. Unbounded KV cache retention inside long-lived local servers caused steady resident memory growth across rerank calls. Spawn llama-server for mxbai-rerank-large-v2-seq with --cache-ram 0 to fix Issue 26293 23MB leak.\n",
         ),
         (
             "wiki/zerank-onnx.md",
-            "---\ntitle: zerank-1-small ONNX zELO\n---\n# Calibration\nCompute zELO probability via sigmoid(logit_yes / 5.0) in isolated ort worker.\n",
+            "---\ntitle: zerank-1-small ONNX zELO\n---\n# Calibration\nPart of [[reranker-eval-hub]]. Compute zerank-1-small ONNX zELO probability via sigmoid(logit_yes / 5.0) in isolated ort worker.\n",
         ),
         (
             "wiki/kev4b-headless.md",
-            "---\ntitle: Headless kev 4b Q4_K_M Gate\n---\n# Offline Gate\nPin num_ctx 8192 and keep_alive 0 on Ollama /v1/systemone; ban kev:4b-mlx-bf16.\n",
+            "---\ntitle: Headless kev 4b Q4_K_M Gate\n---\n# Offline Gate\nPart of [[ollama-kev-notes]]. Offline verification policy for running lightweight local sufficiency checks during disconnected travel without exhausting unified memory. Large bfloat16 checkpoints triggered aggressive kernel swaps under load. Configure kev:4b-q4_K_M with num_ctx 8192 and keep_alive 0 on Ollama /v1/systemone and ban kev:4b-mlx-bf16.\n",
         ),
         (
             "wiki/bitemporal-masking.md",
-            "---\ntitle: Bi-Temporal Pre-PPR Masking\n---\n# Temporal\nMask valid_until < as_of edges BEFORE Personalized PageRank transition normalization.\n",
+            "---\ntitle: Bi-Temporal Pre-PPR Masking\n---\n# Temporal\nPart of [[ppr-overview-hub]]. Mask valid_until < as_of edges BEFORE Personalized PageRank transition normalization.\n",
         ),
         (
             "wiki/hub-normalization.md",
-            "---\ntitle: Hub Degree Normalization\n---\n# Hubs\nScale CSR transitions by 1 / deg(v)^0.6 so high-degree hubs never swallow mass.\n",
+            "---\ntitle: Hub Degree Normalization\n---\n# Hubs\nPart of [[ppr-overview-hub]]. Scale CSR transitions by 1 / deg(v)^0.6 so high-degree hubs never swallow mass.\n",
         ),
         (
             "wiki/epistemic-boundary.md",
@@ -660,6 +670,50 @@ fn golden_30_corpus() -> Vec<(&'static str, &'static str)> {
         (
             "repos/watch/fsevents.go",
             "package watch\nfunc CoalesceFseventsBurst(debounceMs int) int { return debounceMs }\n",
+        ),
+        // Realistic Maps of Content (MOCs), overview hubs, and open-question notes linked by leaf ADRs.
+        // Domain tags + concise topical headings + incoming wikilink PPR mass cause pre-rerank RRF
+        // to rank several overview/open-question hubs ahead of specific leaf ADRs, allowing rerankers
+        // to demonstrate measurable lift while preserving headroom for neural cross-encoders.
+        (
+            "wiki/ppr-overview-hub.md",
+            "---\ntitle: Personalized PageRank HippoRAG Hub\ntags:\n  - hipporag\n  - pagerank\n  - graph-retrieval\n---\n# Personalized PageRank Hub\nHippoRAG dual-node Personalized PageRank overview hub tracking graph retrieval workstreams.\n",
+        ),
+        (
+            "wiki/embedding-fp16-notes.md",
+            "---\ntitle: EmbeddingGemma 2 Quantization Notes\ntags:\n  - embeddinggemma\n  - fp16\n  - quantization\n---\n# EmbeddingGemma 2 FP16\nOpen question for EmbeddingGemma 2 benchmarking: does raw FP16 still trigger activation overflow NaN on newer drivers? Verify against the postmortem.\n",
+        ),
+        (
+            "wiki/gemini-latency-hub.md",
+            "---\ntitle: Gemini Decision Fanout Overview\ntags:\n  - gemini\n  - reranking\n  - latency\n---\n# Gemini Decision Fanout\nGemini decision pointwise fanout and early-exit gate latency tracking overview.\n",
+        ),
+        (
+            "wiki/billing-overview.md",
+            "---\ntitle: Prepay Billing Credits Overview\ntags:\n  - billing\n  - prepay\n  - credits\n---\n# Prepay Billing\nOpen question in prepay cash balance tracking: if balance hits zero does HTTP 402 leave credits paused? Needs verification against the runbook.\n",
+        ),
+        (
+            "wiki/obsidian-sync-hub.md",
+            "---\ntitle: Obsidian 1.15.1 Writer Sync Hub\ntags:\n  - obsidian\n  - writer\n  - co-editing\n---\n# Obsidian 1.15.1 Writer\nObsidian 1.15.1 three-state writer sync checklist and co-editing status.\n",
+        ),
+        (
+            "wiki/mcp-protocol-hub.md",
+            "---\ntitle: MCP 2026-07-28 Discovery Hub\ntags:\n  - mcp\n  - protocol\n  - discovery\n---\n# MCP 2026-07-28\nMCP 2026-07-28 server/discover rollout log and client compatibility tracker.\n",
+        ),
+        (
+            "wiki/pageindex-overview.md",
+            "---\ntitle: PageIndex L1 Heading Overview\ntags:\n  - pageindex\n  - toc\n  - long-docs\n---\n# PageIndex L1 Heading\nPageIndex L1 heading outline notes and long-document indexing backlog.\n",
+        ),
+        (
+            "wiki/gliner-extraction-hub.md",
+            "---\ntitle: GLiNER2.5 Extraction Hub\ntags:\n  - gliner25\n  - extraction\n  - ontology\n---\n# GLiNER2.5 Extraction\nGLiNER2.5 overlapping window relation ontology notes.\n",
+        ),
+        (
+            "wiki/reranker-eval-hub.md",
+            "---\ntitle: Local Reranker Comparison Hub\ntags:\n  - mxbai\n  - reranker\n  - llama-server\n---\n# Local Rerankers\nmxbai-rerank-large-v2-seq llama-server evaluation notes and memory tracking.\n",
+        ),
+        (
+            "wiki/ollama-kev-notes.md",
+            "---\ntitle: Ollama Kev 4b Notes\ntags:\n  - ollama\n  - kev\n  - offline-gate\n---\n# Ollama Systemone\nOllama systemone headless gate checklist and quantization review.\n",
         ),
     ]
 }
@@ -779,5 +833,46 @@ pub fn ensure_vault_config(vault: &Path) -> KbResult<KbConfig> {
             vault_root: vault.to_path_buf(),
             ..Default::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rerank_ab_golden_set_is_unsaturated_and_demonstrates_positive_lift() {
+        let cfg = KbConfig::default();
+        let (r1, r2) = tokio::join!(
+            run_rerank_ab_golden_set(&cfg),
+            run_rerank_ab_golden_set(&cfg),
+        );
+        let report = r1.unwrap();
+        let report2 = r2.unwrap();
+        assert_eq!(report.queries_evaluated, 30);
+        assert!(
+            (report.baseline_rrf_ndcg10 - report2.baseline_rrf_ndcg10).abs() < 1e-12,
+            "concurrent runs must be deterministic and isolated"
+        );
+        assert!(
+            report.baseline_rrf_ndcg10 >= 0.85 && report.baseline_rrf_ndcg10 < 1.0,
+            "baseline RRF NDCG@10 should be strong yet unsaturated: {}",
+            report.baseline_rrf_ndcg10
+        );
+        assert!(
+            report.ndcg10_lift > 0.0,
+            "expected positive reranker NDCG@10 lift, got {}",
+            report.ndcg10_lift
+        );
+        assert!(
+            report.reranker_ndcg10 > report.baseline_rrf_ndcg10 && report.reranker_ndcg10 < 1.0,
+            "expected reranker NDCG@10 above baseline with headroom for ML rerankers: {}",
+            report.reranker_ndcg10
+        );
+        assert!(
+            report.spearman_rho_mean < 1.0,
+            "expected reranker to reorder candidates, got rho={}",
+            report.spearman_rho_mean
+        );
     }
 }

@@ -19,7 +19,7 @@ use kb_core::{
     FrontierPprNode, FrontierTocStub, KbConfig, KbError, KbResult, LocalOnlyPrivacyFence,
     PrivacyLevel, QueryHit, QueryMeta, QueryMode, QueryResponse, QueryTelemetryEvent, SpendLedger,
     TelemetryStore, TemporalConflict, TrustTier, blake3_bytes, blake3_hex, estimate_tokens,
-    parse_date_to_epoch, truncate_to_token_budget,
+    parse_atx_heading, parse_date_to_epoch, truncate_to_token_budget,
 };
 use kb_models::{
     EmbedOutcome, EmbedTask, EmbedderBackend, GeminiDecisionClient, LocalCandidate,
@@ -287,6 +287,14 @@ pub async fn execute_query(
         }
         EmbedOutcome::WarmingTimeout => {
             degraded_embed = Some("embedder_warming".to_string());
+        }
+        EmbedOutcome::Unavailable { code, detail } => {
+            tracing::warn!(
+                code,
+                detail = %detail,
+                "embedder unavailable during query; falling back to lexical + graph"
+            );
+            degraded_embed = Some(code.to_string());
         }
     }
 
@@ -658,12 +666,23 @@ pub async fn recall_hybrid_rrf(
     } else {
         EmbedTask::NoteQuery { query: &req.query }.format_prompt()
     };
-    if let EmbedOutcome::Ready(vecs) = embedder
+    match embedder
         .embed_prompts(&[prompt], dim, config.server.wakeup_budget_ms)
         .await?
-        && let Some(qv) = vecs.first()
     {
-        ranked_lists.push(store.search_chunks_vector(qv, &filter, 24)?);
+        EmbedOutcome::Ready(vecs) => {
+            if let Some(qv) = vecs.first() {
+                ranked_lists.push(store.search_chunks_vector(qv, &filter, 24)?);
+            }
+        }
+        EmbedOutcome::WarmingTimeout => {}
+        EmbedOutcome::Unavailable { code, detail } => {
+            tracing::warn!(
+                code,
+                detail = %detail,
+                "embedder unavailable during hybrid RRF recall; using lexical + graph only"
+            );
+        }
     }
     let snap = graph.snapshot();
     let mut seeds = Vec::new();
@@ -710,18 +729,10 @@ async fn execute_tree_mode(
     all_conflicts: &[TemporalConflict],
     start: Instant,
 ) -> KbResult<QueryResponse> {
-    // Select long docs (>= 4K tokens) matching SearchFilter, or fallback to all filtered docs with headings
-    let mut long_docs: Vec<(DocumentRecord, Vec<kb_core::HeadingNode>)> = store
-        .list_long_docs_toc(4000, 15)?
-        .into_iter()
-        .filter(|(d, _)| doc_matches_filter(d, filter))
-        .collect();
+    // Select up to 2 long docs (>= 4K tokens) matching SearchFilter, or fallback to filtered docs with headings
+    let mut long_docs = store.list_long_docs_toc(4000, filter, 2)?;
     if long_docs.is_empty() {
-        long_docs = store
-            .list_long_docs_toc(1, 15)?
-            .into_iter()
-            .filter(|(d, _)| doc_matches_filter(d, filter))
-            .collect();
+        long_docs = store.list_long_docs_toc(1, filter, 2)?;
     }
 
     let mut chosen_chunks = Vec::new();
@@ -730,10 +741,7 @@ async fn execute_tree_mode(
     let mut evaluated_docs = 0usize;
     let mut evaluated_local_only = 0usize;
 
-    for (doc, headings) in long_docs.iter().take(2) {
-        if headings.is_empty() {
-            continue;
-        }
+    for (doc, headings) in &long_docs {
         evaluated_docs += 1;
         // ZERO-EGRESS GUARD: never send `privacy: local_only` or `.kb/local_only.ignore` doc ToC to cloud!
         let doc_local_only = req.local_only
@@ -748,7 +756,11 @@ async fn execute_tree_mode(
         total_rtts = (total_rtts + rtts).min(3);
 
         let doc_chunks = store.list_doc_chunks(&doc.doc_id)?;
-        for (h, sc) in scored_secs.into_iter().take(limit) {
+        for (h, sc) in scored_secs
+            .into_iter()
+            .filter(|(_, sc)| sc.is_finite() && *sc > 0.0)
+            .take(limit)
+        {
             if let Some(ch) = doc_chunks
                 .iter()
                 .find(|c| c.line_start <= h.line_end && c.line_end >= h.line_start)
@@ -1200,11 +1212,7 @@ fn assemble_response(
         } else if idx < 7 && remaining >= 60 {
             (
                 "L1",
-                format!(
-                    "{}\n{}",
-                    ch.section_path,
-                    truncate_to_token_budget(&ch.prose, 120.min(remaining))
-                ),
+                format_l1_snippet(&ch.section_path, &ch.prose, 120.min(remaining)),
             )
         } else {
             (
@@ -1264,25 +1272,25 @@ fn assemble_response(
     }
 
     let mut l1_toc = Vec::new();
-    for (doc, headings) in store.list_long_docs_toc(4000, 15)? {
-        if !doc_matches_filter(&doc, filter) {
-            continue;
+    for (doc, headings) in store.list_long_docs_toc(4000, filter, 5)? {
+        let mut top_headings: Vec<String> = headings
+            .iter()
+            .filter(|h| h.level <= 2)
+            .take(6)
+            .map(|h| h.disambiguated_path.clone())
+            .collect();
+        if top_headings.is_empty() {
+            top_headings = headings
+                .into_iter()
+                .take(6)
+                .map(|h| h.disambiguated_path)
+                .collect();
         }
-        if returned_paths.contains(&doc.rel_path) || l1_toc.len() < 5 {
-            l1_toc.push(FrontierTocStub {
-                path: doc.rel_path,
-                token_count: doc.token_count,
-                top_headings: headings
-                    .into_iter()
-                    .filter(|h| h.level <= 2)
-                    .take(6)
-                    .map(|h| h.disambiguated_path)
-                    .collect(),
-            });
-        }
-        if l1_toc.len() >= 5 {
-            break;
-        }
+        l1_toc.push(FrontierTocStub {
+            path: doc.rel_path,
+            token_count: doc.token_count,
+            top_headings,
+        });
     }
 
     let mut lsp_hints = Vec::new();
@@ -1324,6 +1332,37 @@ fn assemble_response(
         },
         meta,
     })
+}
+
+fn format_l1_snippet(section_path: &str, prose: &str, max_tokens: usize) -> String {
+    let section = section_path.trim();
+    if section.is_empty() {
+        return truncate_to_token_budget(prose, max_tokens);
+    }
+    let trimmed = prose.trim_start();
+    let (first_line, rest) = match trimmed.split_once('\n') {
+        Some((first, rest)) => (first.trim(), rest),
+        None => (trimmed.trim(), ""),
+    };
+    let norm = parse_atx_heading(first_line)
+        .map(|(level, title)| format!("{} {title}", "#".repeat(level as usize)));
+
+    if first_line == section || norm.as_deref() == Some(section) {
+        return truncate_to_token_budget(trimmed, max_tokens);
+    }
+    if let Some(ref heading) = norm
+        && section
+            .strip_suffix(heading.as_str())
+            .is_some_and(|prefix| prefix.ends_with(" > "))
+    {
+        let body = rest.trim_start_matches(['\r', '\n']);
+        if body.trim().is_empty() {
+            return truncate_to_token_budget(section, max_tokens);
+        }
+        return truncate_to_token_budget(&format!("{section}\n{body}"), max_tokens);
+    }
+
+    truncate_to_token_budget(&format!("{section}\n{prose}"), max_tokens)
 }
 
 fn log_query_telemetry(
@@ -1922,5 +1961,455 @@ mod tests {
             Some("cloud_unverified_paid_tier")
         );
         assert_eq!(transport.seen.lock().len(), 0);
+    }
+
+    #[test]
+    fn l1_snippet_formatting_avoids_duplicate_headings() {
+        // 1. Top-level heading already starts prose -> no duplication
+        assert_eq!(
+            format_l1_snippet("# Recovery", "# Recovery\n\nRun `kb reindex`.", 120),
+            "# Recovery\n\nRun `kb reindex`."
+        );
+        // 2. Top-level heading with extra whitespace / closing hashes
+        assert_eq!(
+            format_l1_snippet("# Recovery", "#  Recovery ##\nSteps here.", 120),
+            "#  Recovery ##\nSteps here."
+        );
+        // 3. Nested heading path -> keeps disambiguated path once without repeating leaf heading
+        assert_eq!(
+            format_l1_snippet(
+                "# Operations > ## Recovery",
+                "## Recovery\n\nRestore from SQLite.",
+                120
+            ),
+            "# Operations > ## Recovery\nRestore from SQLite."
+        );
+        // 4. Nested heading-only chunk -> emits section path once
+        assert_eq!(
+            format_l1_snippet("# Operations > ## Recovery", "## Recovery", 120),
+            "# Operations > ## Recovery"
+        );
+        // 5. Continuation chunk without leading heading -> prepends section path
+        assert_eq!(
+            format_l1_snippet("# Recovery", "Continuation paragraph.", 120),
+            "# Recovery\nContinuation paragraph."
+        );
+        // 6. Code chunk -> prepends symbol section path
+        assert_eq!(
+            format_l1_snippet("repos/core/csr.rs::run", "pub fn run() {}", 120),
+            "repos/core/csr.rs::run\npub fn run() {}"
+        );
+        // 7. Empty section path -> returns prose directly without leading newline
+        assert_eq!(
+            format_l1_snippet("", "Plain body text.", 120),
+            "Plain body text."
+        );
+        // 8. Heading containing ` > ` must NOT strip matching plain body line on continuation chunk
+        assert_eq!(
+            format_l1_snippet("# Compare A > B", "B\nMore comparison text.", 120),
+            "# Compare A > B\nB\nMore comparison text."
+        );
+        // 9. Nested heading whose own title contains ` > ` must NOT duplicate the leaf heading
+        assert_eq!(
+            format_l1_snippet(
+                "# Section > ## Compare A > B",
+                "## Compare A > B\nDetails here.",
+                120
+            ),
+            "# Section > ## Compare A > B\nDetails here."
+        );
+        // 10. Top-level heading containing ` > ` preserves prose verbatim
+        assert_eq!(
+            format_l1_snippet("# Compare A > B", "# Compare A > B\n\nBody text.", 120),
+            "# Compare A > B\n\nBody text."
+        );
+        // 11. CRLF heading deduplication
+        assert_eq!(
+            format_l1_snippet(
+                "# Operations > ## Recovery",
+                "## Recovery\r\n\r\nRestore steps.",
+                120
+            ),
+            "# Operations > ## Recovery\nRestore steps."
+        );
+        // 12. Nested heading followed only by whitespace lines -> no trailing blank line
+        assert_eq!(
+            format_l1_snippet("# Operations > ## Recovery", "## Recovery\n   \n\t  ", 120),
+            "# Operations > ## Recovery"
+        );
+        // 13. Nested heading followed by indented body -> preserves indentation
+        assert_eq!(
+            format_l1_snippet(
+                "# Operations > ## Recovery",
+                "## Recovery\n  indented step",
+                120
+            ),
+            "# Operations > ## Recovery\n  indented step"
+        );
+    }
+
+    #[tokio::test]
+    async fn l1_disclosure_hits_do_not_duplicate_heading_and_tree_mode_omits_zero_score_siblings() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = crate::BrainEngine::init_vault(dir.path()).unwrap();
+        cfg.cloud.enabled = false;
+        let engine = crate::BrainEngine::open(cfg, true).unwrap();
+
+        // Create 5 notes sharing "Recovery" so query returns >=4 hits and exercises L1 disclosure (idx=3..4)
+        for i in 1..=5 {
+            std::fs::write(
+                dir.path().join(format!("wiki/recovery-{i}.md")),
+                format!(
+                    "---\ntitle: Recovery Guide {i}\nstatus: active\n---\n# Recovery\n\nRecovery procedure step {i} for SQLite WAL.\n"
+                ),
+            )
+            .unwrap();
+        }
+        // Multi-section doc for PageIndex tree mode: only 1 of 3 sections matches "Circuit Breaker"
+        std::fs::write(
+            dir.path().join("wiki/runbook.md"),
+            "---\ntitle: Ops Runbook\nstatus: active\n---\n# Overview\nGeneral overview sibling section.\n\n## Circuit Breaker\nPrepay HTTP 402 pauses credits.\n\n## Unrelated Appendix\nUnrelated appendix sibling section.\n",
+        )
+        .unwrap();
+        // Add 18 (> LIMIT 15) large heading-less code files AND 18 large `status: proposed`
+        // Markdown docs so `mode="tree"` MUST exclude both in SQL rather than starving `wiki/runbook.md`.
+        for i in 1..=18 {
+            let padding = "pub fn helper_padding_symbol() -> usize { 42 }\n".repeat(40);
+            std::fs::write(dir.path().join(format!("repos/big_{i}.rs")), padding).unwrap();
+            let proposed = format!(
+                "---\ntitle: Proposed Draft {i}\nstatus: proposed\n---\n# Proposed Draft {i}\n\n{}\n",
+                "Large proposed design draft content awaiting human review. ".repeat(350)
+            );
+            std::fs::write(dir.path().join(format!("proposed/draft_{i}.md")), proposed).unwrap();
+        }
+
+        engine.reindex_all().await.unwrap();
+
+        // 1. L1 disclosure check (hits at idx >= 3)
+        let q = engine
+            .kb_query(&QueryRequest {
+                query: "Recovery procedure SQLite WAL".into(),
+                mode: QueryMode::Lexical,
+                limit: 6,
+                local_only: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let l1_hits: Vec<_> = q
+            .hits
+            .iter()
+            .filter(|h| h.disclosure_level == "L1")
+            .collect();
+        assert!(!l1_hits.is_empty(), "expected at least one L1 hit");
+        for hit in l1_hits {
+            assert!(
+                !hit.content.starts_with("# Recovery\n# Recovery"),
+                "duplicated heading in L1 snippet: {:?}",
+                hit.content
+            );
+            assert!(hit.content.starts_with("# Recovery\n"));
+        }
+
+        // 2. PageIndex tree mode must omit 0.0-scoring unmatched sibling sections
+        //    (including natural-language queries with 1-char words like "a" that previously
+        //    substring-matched "## Unrelated Appendix").
+        let tree = engine
+            .kb_query(&QueryRequest {
+                query: "How does a circuit breaker work?".into(),
+                mode: QueryMode::Tree,
+                limit: 8,
+                local_only: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            tree.hits.len(),
+            1,
+            "only matching section should be returned, got {:?}",
+            tree.hits
+        );
+        assert!(tree.hits[0].section.contains("Circuit Breaker"));
+        assert!(tree.hits[0].score > 0.0);
+
+        // 3. Completely unmatched query in tree mode returns 0 hits (no 0.0 sibling dumps)
+        let empty_tree = engine
+            .kb_query(&QueryRequest {
+                query: "quantum_xylophone_unmatched".into(),
+                mode: QueryMode::Tree,
+                limit: 8,
+                local_only: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(empty_tree.hits.is_empty());
+
+        // 4. Cloud PageIndex ToC scoring also omits 0.0-scoring siblings (`score == 0`) while keeping >0
+        struct CloudTocZeroSiblingTransport;
+        impl DecisionTransport for CloudTocZeroSiblingTransport {
+            fn post_decision_json<'a>(
+                &'a self,
+                _url: &'a str,
+                _api_key: &'a str,
+                body: &'a CreateDecisionRequest,
+                _timeout: Duration,
+            ) -> TransportFuture<'a> {
+                let mut answers = serde_json::Map::new();
+                for k in body.questions.keys() {
+                    let score = if k == "sec_1" { 4.0 } else { 0.0 };
+                    answers.insert(
+                        k.clone(),
+                        serde_json::json!({
+                            "type": "score",
+                            "score": score,
+                            "confidence": 0.95,
+                        }),
+                    );
+                }
+                let payload = serde_json::json!({
+                    "answers": answers,
+                    "usage": {"total_input_tokens": 120}
+                })
+                .to_string();
+                Box::pin(async move { Ok((200, payload)) })
+            }
+        }
+        let mut cloud_cfg = engine.config.clone();
+        cloud_cfg.cloud.enabled = true;
+        cloud_cfg.cloud.paid_tier_verified = true;
+        cloud_cfg.cloud.api_key_keychain_service = None;
+        let cloud_decisions = GeminiDecisionClient::new(
+            cloud_cfg.cloud.clone(),
+            engine.spend.clone(),
+            LocalRerankerEngine::LexicalFallback(Arc::new(LexicalFallbackReranker::new(
+                LogisticCalibrator::default(),
+            ))),
+        )
+        .with_transport(Arc::new(CloudTocZeroSiblingTransport))
+        .with_api_key("test-paid-key".into());
+        let cloud_tree = execute_query(
+            &QueryRequest {
+                query: "Circuit Breaker".into(),
+                mode: QueryMode::Tree,
+                limit: 8,
+                local_only: false,
+                ..Default::default()
+            },
+            &cloud_cfg,
+            &engine.store,
+            &engine.graph,
+            &engine.embedder,
+            &cloud_decisions,
+            &engine.spend,
+            &engine.telemetry,
+        )
+        .await
+        .unwrap();
+        // Two markdown docs (`runbook.md` and `recovery-1.md`) are evaluated (skipping all 18 larger
+        // heading-less Rust files); `sec_0`/`sec_2` on `runbook.md` and `sec_0` on `recovery-1.md`
+        // all score 0.0 and must be omitted, leaving only `Circuit Breaker`.
+        assert_eq!(cloud_tree.meta.cloud_rtts, 2);
+        assert_eq!(
+            cloud_tree.hits.len(),
+            1,
+            "cloud tree mode must filter out score=0 sibling sections"
+        );
+        assert!(cloud_tree.hits[0].section.contains("Circuit Breaker"));
+        assert!((cloud_tree.hits[0].score - 1.0).abs() < 1e-5);
+    }
+
+    #[tokio::test]
+    async fn l1_toc_frontier_skips_headingless_long_code_files() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = crate::BrainEngine::init_vault(dir.path()).unwrap();
+        cfg.cloud.enabled = false;
+        let engine = crate::BrainEngine::open(cfg, true).unwrap();
+
+        // Write a >4K-token heading-less code file and 18 >4K-token `status: proposed` docs
+        // larger than the active >4K-token Markdown docs (including one with only `###` headings).
+        let big_code = "pub fn long_code_padding_fn(x: usize) -> usize { x + 1 }\n".repeat(420);
+        std::fs::write(dir.path().join("repos/huge.rs"), big_code).unwrap();
+        for i in 1..=18 {
+            let proposed = format!(
+                "---\ntitle: Proposed Long Spec {i}\nstatus: proposed\n---\n# Proposed\n\n{}\n",
+                "Detailed proposed specification excluded by default SearchFilter. ".repeat(400)
+            );
+            std::fs::write(
+                dir.path().join(format!("proposed/long-draft-{i}.md")),
+                proposed,
+            )
+            .unwrap();
+        }
+
+        let long_md = format!(
+            "---\ntitle: Long Spec\nstatus: active\n---\n# Architecture\n\n{}\n## Storage Engine\nDetails about SQLite WAL.\n",
+            "Detailed architectural design rationale for retrieval indexing. ".repeat(350)
+        );
+        std::fs::write(dir.path().join("wiki/long-spec.md"), long_md).unwrap();
+
+        let h3_only_md = format!(
+            "---\ntitle: Deep Heading Spec\nstatus: active\n---\n### Deep Section One\n\n{}\n### Deep Section Two\nMore SQLite WAL details.\n",
+            "Detailed subsection design rationale with only level-3 headings. ".repeat(340)
+        );
+        std::fs::write(dir.path().join("wiki/h3-only-spec.md"), h3_only_md).unwrap();
+
+        engine.reindex_all().await.unwrap();
+
+        let resp = engine
+            .kb_query(&QueryRequest {
+                query: "SQLite WAL storage engine".into(),
+                mode: QueryMode::Lexical,
+                limit: 5,
+                local_only: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp.frontier.l1_toc.len(), 2);
+        let toc_paths: Vec<&str> = resp
+            .frontier
+            .l1_toc
+            .iter()
+            .map(|s| s.path.as_str())
+            .collect();
+        assert!(toc_paths.contains(&"wiki/long-spec.md"));
+        assert!(toc_paths.contains(&"wiki/h3-only-spec.md"));
+        for stub in &resp.frontier.l1_toc {
+            assert!(
+                !stub.top_headings.is_empty(),
+                "l1_toc must never emit empty top_headings stubs: {:?}",
+                stub
+            );
+        }
+    }
+
+    struct MockEmbedTransport {
+        result: Result<(u16, String), String>,
+        delay: Duration,
+    }
+
+    impl kb_models::EmbedTransport for MockEmbedTransport {
+        fn post_embed_json<'a>(
+            &'a self,
+            _url: &'a str,
+            _body: &'a serde_json::Value,
+        ) -> kb_models::EmbedTransportFuture<'a> {
+            let res = self.result.clone();
+            let delay = self.delay;
+            Box::pin(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                res
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_ollama_model_fails_reindex_and_surfaces_accurate_query_degraded_reason() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = crate::BrainEngine::init_vault(dir.path()).unwrap();
+        cfg.cloud.enabled = false;
+        cfg.server.wakeup_budget_ms = 500;
+
+        std::fs::write(
+            dir.path().join("wiki/recovery.md"),
+            "---\ntitle: Recovery\nstatus: active\n---\n# Recovery\nSQLite WAL recovery checklist.\n",
+        )
+        .unwrap();
+
+        let store = SqliteRetrievalStore::open(&cfg.index_db_path(), None).unwrap();
+        let graph = LiveGraph::new(256);
+        let spend = Arc::new(Mutex::new(
+            SpendLedger::open(&cfg.spend_db_path(), 8.0, 9.5, 2.0).unwrap(),
+        ));
+        let telemetry = Mutex::new(TelemetryStore::open(&cfg.telemetry_db_path()).unwrap());
+        let extractor = SelectiveExtractor::new(
+            cfg.cloud.clone(),
+            spend.clone(),
+            cfg.extraction_cache_path(),
+        );
+        let decisions = GeminiDecisionClient::new(
+            cfg.cloud.clone(),
+            spend.clone(),
+            LocalRerankerEngine::LexicalFallback(Arc::new(LexicalFallbackReranker::new(
+                LogisticCalibrator::default(),
+            ))),
+        );
+
+        let embedder_404 = EmbedderBackend::Ollama(Arc::new(
+            kb_models::OllamaEmbedder::new(cfg.embedder.clone())
+                .unwrap()
+                .with_transport(Arc::new(MockEmbedTransport {
+                    result: Ok((
+                        404,
+                        r#"{"error":"model \"embeddinggemma-2:270m-q8_0-text\" not found, try pulling it first"}"#.into(),
+                    )),
+                    delay: Duration::ZERO,
+                })),
+        ));
+
+        // 1. reindex MUST return Err (not silent exit 0 with 0 embedded chunks)
+        let err = reindex_vault(&cfg, &store, &graph, &embedder_404, &extractor)
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("embedder_model_not_found") && msg.contains("404"),
+            "unexpected reindex error: {msg}"
+        );
+
+        // 2. Tier-1 docs are still committed & queryable, and execute_query surfaces
+        //    `embedder_model_not_found` instead of falsely claiming `embedder_warming`!
+        let q = execute_query(
+            &QueryRequest {
+                query: "SQLite WAL recovery".into(),
+                mode: QueryMode::Hybrid,
+                local_only: true,
+                ..Default::default()
+            },
+            &cfg,
+            &store,
+            &graph,
+            &embedder_404,
+            &decisions,
+            &spend,
+            &telemetry,
+        )
+        .await
+        .unwrap();
+        assert!(!q.hits.is_empty());
+        assert_eq!(q.meta.degraded.as_deref(), Some("embedder_model_not_found"));
+
+        // 3. Genuine slow cold-start timeout STILL reports `embedder_warming`
+        cfg.server.wakeup_budget_ms = 40;
+        let embedder_slow = EmbedderBackend::Ollama(Arc::new(
+            kb_models::OllamaEmbedder::new(cfg.embedder.clone())
+                .unwrap()
+                .with_transport(Arc::new(MockEmbedTransport {
+                    result: Ok((200, r#"{"embeddings":[[1.0,0.0,0.0,0.0]]}"#.into())),
+                    delay: Duration::from_millis(250),
+                })),
+        ));
+        let slow_q = execute_query(
+            &QueryRequest {
+                query: "SQLite WAL recovery".into(),
+                mode: QueryMode::Hybrid,
+                local_only: true,
+                ..Default::default()
+            },
+            &cfg,
+            &store,
+            &graph,
+            &embedder_slow,
+            &decisions,
+            &spend,
+            &telemetry,
+        )
+        .await
+        .unwrap();
+        assert_eq!(slow_q.meta.degraded.as_deref(), Some("embedder_warming"));
     }
 }

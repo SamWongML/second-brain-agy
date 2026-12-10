@@ -205,17 +205,15 @@ pub async fn reindex_vault_cancellable(
         return Err(kb_core::KbError::Internal("reindex cancelled".into()));
     }
 
-    // Tier 2: Embed pending chunks and triples
-    let (chunks_embedded, triples_embedded) =
-        embed_pending_vectors(config, store, embedder, 5000).await?;
+    // Tier 2: Embed pending chunks and triples (defer error propagation until after
+    // persisting deterministic git co-change edges and rebuilding CSR so Tier 1 stays usable)
+    let embed_res = embed_pending_vectors(config, store, embedder, 5000).await;
 
-    // Rebuild clean FrozenCsr from SQLite + Git co-change + offline entity synonymy
-    let mut all_edges = store.load_all_graph_edges()?;
-
-    let git_edges = mine_git_cochange_edges(&config.vault_root, 300, 15);
-    let git_cochange_edges = git_edges.len();
-    for ge in git_edges {
-        all_edges.push(GraphEdgeInput {
+    // Persist mined Git co-change + offline entity synonymy edges to SQLite before rebuilding CSR
+    // so subsequent processes hydrate identical edges from SQLite without duplication.
+    let git_edges: Vec<GraphEdgeInput> = mine_git_cochange_edges(&config.vault_root, 300, 15)
+        .into_iter()
+        .map(|ge| GraphEdgeInput {
             src_key: format!("doc:{}", ge.path_a),
             src_kind: NodeKind::Document,
             src_label: ge.path_a.clone(),
@@ -229,15 +227,20 @@ pub async fn reindex_vault_cancellable(
             valid_from_epoch: None,
             valid_until_epoch: None,
             source_doc_path: Some("_git_cochange".to_string()),
-        });
-    }
+        })
+        .collect();
+    let git_cochange_edges = git_edges.len();
+    store.replace_source_graph_edges("_git_cochange", &git_edges)?;
 
     let syn_edges =
         store.compute_entity_synonymy_edges(config.storage.synonymy_cosine_threshold)?;
     let synonymy_edges = syn_edges.len();
-    all_edges.extend(syn_edges);
+    store.replace_source_graph_edges("_synonymy", &syn_edges)?;
 
+    let all_edges = store.load_all_graph_edges()?;
     graph.rebuild_from_edges(all_edges);
+
+    let (chunks_embedded, triples_embedded) = embed_res?;
 
     Ok(IndexSummary {
         docs_indexed,
@@ -296,7 +299,17 @@ pub async fn embed_pending_vectors(
                 chunks_done += pairs.len();
                 store.upsert_chunk_vectors(&pairs)?;
             }
-            EmbedOutcome::WarmingTimeout => break,
+            EmbedOutcome::WarmingTimeout => {
+                tracing::warn!(
+                    chunks_done,
+                    triples_done,
+                    "embedder cold-start timeout; deferring remaining vectors"
+                );
+                return Ok((chunks_done, triples_done));
+            }
+            EmbedOutcome::Unavailable { code, detail } => {
+                return Err(kb_core::KbError::Internal(format!("{code}: {detail}")));
+            }
         }
     }
 
@@ -326,7 +339,17 @@ pub async fn embed_pending_vectors(
                 triples_done += pairs.len();
                 store.upsert_triple_vectors(&pairs)?;
             }
-            EmbedOutcome::WarmingTimeout => break,
+            EmbedOutcome::WarmingTimeout => {
+                tracing::warn!(
+                    chunks_done,
+                    triples_done,
+                    "embedder cold-start timeout; deferring remaining vectors"
+                );
+                return Ok((chunks_done, triples_done));
+            }
+            EmbedOutcome::Unavailable { code, detail } => {
+                return Err(kb_core::KbError::Internal(format!("{code}: {detail}")));
+            }
         }
     }
 

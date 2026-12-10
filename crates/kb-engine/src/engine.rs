@@ -322,12 +322,16 @@ impl BrainEngine {
                             ).await;
                         }
                         // Tier 2 batched embeddings commit
-                        let _ = embed_pending_vectors(
+                        if let Err(e) = embed_pending_vectors(
                             &engine.config,
                             &engine.store,
                             &engine.embedder,
                             64,
-                        ).await;
+                        )
+                        .await
+                        {
+                            tracing::warn!(error = %e, "background vector embedding skipped");
+                        }
                     }
                     _ = idle_tick.tick() => {
                         let idle_secs = engine.last_activity.lock().elapsed().as_secs();
@@ -988,7 +992,9 @@ impl BrainEngine {
             false,
         )
         .await?;
-        let _ = embed_pending_vectors(&self.config, &self.store, &self.embedder, 32).await;
+        if let Err(e) = embed_pending_vectors(&self.config, &self.store, &self.embedder, 32).await {
+            tracing::warn!(error = %e, "post-write vector embedding skipped");
+        }
         Ok(())
     }
 }
@@ -1547,5 +1553,227 @@ mod tests {
             .unwrap();
         assert_eq!(expanded.edges.len(), 1);
         assert_eq!(expanded.edges[0].dst, "sym:BetaFn");
+    }
+
+    #[tokio::test]
+    async fn git_cochange_and_synonymy_edges_persist_across_restarts_without_duplication() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = BrainEngine::init_vault(dir.path()).unwrap();
+        cfg.cloud.enabled = false;
+
+        // Create two co-changed notes across 2 git commits + a canonical claim for entity synonymy
+        std::fs::write(
+            dir.path().join("wiki/alpha.md"),
+            "---\ntitle: Alpha\nstatus: active\n---\n# Alpha\nRevision 1.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("wiki/beta.md"),
+            "---\ntitle: Beta\nstatus: active\n---\n# Beta\nRevision 1.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("wiki/claims/graph.md"),
+            "---\ntitle: Graph Claims\nstatus: active\n---\n# Claims\n- FrozenCsr | uses | ArcSwap\n",
+        )
+        .unwrap();
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test User"]);
+        git(&["add", "wiki/alpha.md", "wiki/beta.md"]);
+        git(&["commit", "-m", "cochange 1"]);
+
+        std::fs::write(
+            dir.path().join("wiki/alpha.md"),
+            "---\ntitle: Alpha\nstatus: active\n---\n# Alpha\nRevision 2.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("wiki/beta.md"),
+            "---\ntitle: Beta\nstatus: active\n---\n# Beta\nRevision 2.\n",
+        )
+        .unwrap();
+        git(&["add", "wiki/alpha.md", "wiki/beta.md"]);
+        git(&["commit", "-m", "cochange 2"]);
+
+        let engine = BrainEngine::open(cfg.clone(), true).unwrap();
+        let s1 = engine.reindex_all().await.unwrap();
+        assert!(
+            s1.git_cochange_edges >= 1,
+            "expected >=1 git_cochange edge, got {}",
+            s1.git_cochange_edges
+        );
+        assert!(
+            s1.synonymy_edges >= 1,
+            "expected >=1 synonymy edge, got {}",
+            s1.synonymy_edges
+        );
+        let live_edges_first = engine.health_report().unwrap().graph_live_edges;
+        drop(engine);
+
+        // Reopen from SQLite without reindexing: both git_cochange and synonymy edges MUST persist!
+        let reopened = BrainEngine::open(cfg.clone(), true).unwrap();
+        assert_eq!(
+            reopened.health_report().unwrap().graph_live_edges,
+            live_edges_first
+        );
+        let git_exp = reopened
+            .kb_graph(&GraphRequest {
+                seed_ids: vec!["doc:wiki/alpha.md".into()],
+                direction: "both".into(),
+                edge_types: vec!["git_cochange".into()],
+                hops: 1,
+                as_of: None,
+            })
+            .unwrap();
+        assert!(
+            git_exp
+                .edges
+                .iter()
+                .any(|e| e.kind == "git_cochange" && e.dst == "doc:wiki/beta.md"),
+            "expected persisted git_cochange edge across restart, got {:?}",
+            git_exp.edges
+        );
+        let syn_exp = reopened
+            .kb_graph(&GraphRequest {
+                seed_ids: vec!["ent:frozencsr".into()],
+                direction: "both".into(),
+                edge_types: vec!["synonymy".into()],
+                hops: 1,
+                as_of: None,
+            })
+            .unwrap();
+        assert!(
+            syn_exp.edges.iter().any(|e| {
+                e.kind == "synonymy"
+                    && ((e.src == "ent:frozencsr" && e.dst == "ent:arcswap")
+                        || (e.src == "ent:arcswap" && e.dst == "ent:frozencsr"))
+            }),
+            "expected persisted synonymy edge across restart, got {:?}",
+            syn_exp.edges
+        );
+
+        // Reindexing a second time MUST NOT duplicate persisted _git_cochange or _synonymy edges!
+        let _s2 = reopened.reindex_all().await.unwrap();
+        assert_eq!(
+            reopened.health_report().unwrap().graph_live_edges,
+            live_edges_first
+        );
+
+        // Removing the claims file and reindexing MUST also clean stale _synonymy rows in SQLite!
+        std::fs::remove_file(dir.path().join("wiki/claims/graph.md")).unwrap();
+        let s3 = reopened.reindex_all().await.unwrap();
+        assert_eq!(s3.synonymy_edges, 0);
+        drop(reopened);
+
+        let reopened2 = BrainEngine::open(cfg.clone(), true).unwrap();
+        let syn_after_del = reopened2
+            .kb_graph(&GraphRequest {
+                seed_ids: vec!["ent:frozencsr".into()],
+                direction: "both".into(),
+                edge_types: vec!["synonymy".into()],
+                hops: 1,
+                as_of: None,
+            })
+            .unwrap();
+        assert!(syn_after_del.edges.is_empty());
+        drop(reopened2);
+
+        // Background `kb_admin(action="reindex")` on Ollama 404 MUST mark the job `failed`
+        // with `embedder_model_not_found`, while preserving Tier-1 + `_git_cochange` across restarts!
+        struct MissingModelTransport;
+        impl kb_models::EmbedTransport for MissingModelTransport {
+            fn post_embed_json<'a>(
+                &'a self,
+                _url: &'a str,
+                _body: &'a serde_json::Value,
+            ) -> kb_models::EmbedTransportFuture<'a> {
+                Box::pin(async move {
+                    Ok((
+                        404,
+                        r#"{"error":"model \"embeddinggemma-2:270m-q8_0-text\" not found"}"#.into(),
+                    ))
+                })
+            }
+        }
+        let mut failing_engine = BrainEngine::open(cfg.clone(), true).unwrap();
+        Arc::get_mut(&mut failing_engine).unwrap().embedder = EmbedderBackend::Ollama(Arc::new(
+            OllamaEmbedder::new(cfg.embedder.clone())
+                .unwrap()
+                .with_transport(Arc::new(MissingModelTransport)),
+        ));
+        let start_resp = failing_engine
+            .kb_admin(&AdminRequest {
+                action: "reindex".into(),
+                job_id: None,
+                as_of: None,
+            })
+            .await
+            .unwrap();
+        let job_id = start_resp["job_id"].as_str().unwrap().to_string();
+        let mut final_job = None;
+        for _ in 0..200 {
+            let st = failing_engine
+                .kb_admin(&AdminRequest {
+                    action: "status".into(),
+                    job_id: Some(job_id.clone()),
+                    as_of: None,
+                })
+                .await
+                .unwrap();
+            if st["state"].as_str() != Some("working") {
+                final_job = Some(st);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let job = final_job.expect("reindex job should finish");
+        assert_eq!(job["state"].as_str(), Some("failed"));
+        let err_msg = job["message"].as_str().unwrap_or("");
+        assert!(
+            err_msg.contains("embedder_model_not_found") && err_msg.contains("404"),
+            "expected embedder_model_not_found 404 in job failure message, got: {err_msg}"
+        );
+        drop(failing_engine);
+
+        let reopened3 = BrainEngine::open(cfg, true).unwrap();
+        let git_after_fail = reopened3
+            .kb_graph(&GraphRequest {
+                seed_ids: vec!["doc:wiki/alpha.md".into()],
+                direction: "both".into(),
+                edge_types: vec!["git_cochange".into()],
+                hops: 1,
+                as_of: None,
+            })
+            .unwrap();
+        assert!(
+            git_after_fail
+                .edges
+                .iter()
+                .any(|e| e.kind == "git_cochange" && e.dst == "doc:wiki/beta.md"),
+            "git_cochange edges must persist across restart even when embedding fails"
+        );
     }
 }

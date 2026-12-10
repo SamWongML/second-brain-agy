@@ -10,8 +10,8 @@ pub use decisions::{
     passes_cloud_early_exit,
 };
 pub use embedder::{
-    DeterministicHashEmbedder, EmbedOutcome, EmbedTask, EmbedderBackend, OllamaEmbedder,
-    finalize_mrl_vector,
+    DeterministicHashEmbedder, EmbedOutcome, EmbedTask, EmbedTransport, EmbedTransportFuture,
+    EmbedderBackend, OllamaEmbedder, finalize_mrl_vector,
 };
 pub use extractor::{
     ExtractionTransport, ExtractionTransportFuture, ReqwestExtractionTransport, SelectiveExtractor,
