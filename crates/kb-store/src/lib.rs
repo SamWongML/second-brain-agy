@@ -1,15 +1,40 @@
+//! Hybrid dual-plane storage & lock-free CSR graph crate for `second-brain-agy`.
+//!
+//! **Guardrail #3 (Strict Isolation):** Zero `arrow_*` or `lancedb` types appear in any public
+//! signature exported by `kb-store`; all columnar Arrow & LanceDB types remain private inside
+//! `lance_index` behind [`SearchIndex`].
+
+pub mod catalog_sqlite;
 pub mod git;
 pub mod graph;
+pub mod graph_csr;
+pub mod lance_index;
+pub mod search_trait;
 pub mod store;
 pub mod vector;
 pub mod watcher;
 pub mod writer;
 
+pub use catalog_sqlite::{
+    CATALOG_SCHEMA_VERSION, CatalogChunkManifest, CatalogDocument, CatalogDocumentBundle,
+    CatalogHeading, CatalogLink, CatalogOutboxRow, CatalogSqliteStore, CatalogStats,
+    CatalogUpsertOutcome, McpTrajectoryEvent, StagedCatalogChunk,
+};
 pub use git::{CochangeEdge, is_git_operation_locked, mine_git_cochange_edges, resolve_git_dir};
-pub use graph::{
-    CsrEdge, DEFAULT_EXPAND_MAX_EDGES, DEFAULT_EXPAND_MAX_NODES, DeltaOverlay, EdgeKind,
-    ExpandOptions, ExpandedEdge, FrozenCsr, GraphEdgeInput, GraphExpansionResult, GraphSnapshot,
-    LiveGraph, NodeId, NodeKind, NodeMeta,
+pub use graph_csr::{
+    AnnSynonymyConfig, CsrEdge, DEFAULT_EXPAND_MAX_EDGES, DEFAULT_EXPAND_MAX_NODES,
+    DEFAULT_PPR_ALPHA, DEFAULT_PPR_EPSILON, DeltaOverlay, EdgeKind, ExpandOptions, ExpandedEdge,
+    FrozenCsr, GraphEdgeInput, GraphExpansionResult, GraphSnapshot, LiveGraph, NodeId, NodeKind,
+    NodeMeta, PushPprStats, discover_ann_synonymy_edges, has_conflicting_digit_sequences,
+};
+pub use lance_index::{
+    CLAIMS_TABLE_PREFIX, FTS_TABLE_NAME, IVF_RQ_MIN_ROWS, LanceSearchIndex, VEC_TABLE_PREFIX,
+    claims_vec_table_name,
+};
+pub use search_trait::{
+    BoxFuture, ClaimNeighbor, CompactionStats, FtsHit, IndexChunkDoc, IndexClaimRecord,
+    IndexVectorRecord, LivePrivacyPredicate, SearchFilter as IndexSearchFilter, SearchIndex,
+    VecHit, passes_exact_post_filters,
 };
 pub use store::{
     DocumentBundle, PrivacySweepStats, RetrievalStore, SCHEMA_VERSION, ScoredChunk, ScoredTriple,

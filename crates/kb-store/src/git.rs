@@ -7,9 +7,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use kb_core::{
-    LocalOnlyPrivacyFence, is_forbidden_config_or_override_path, normalize_vault_path,
-};
+use kb_core::{LocalOnlyPrivacyFence, is_forbidden_config_or_override_path, normalize_vault_path};
 
 /// Resolve the actual `.git` metadata directory for a repository or linked Git worktree.
 pub fn resolve_git_dir(repo_root: &Path) -> Option<PathBuf> {
@@ -223,9 +221,17 @@ mod tests {
         for round in 1..=3 {
             std::fs::write(root.join("wiki/a.md"), format!("# A v{round}\n")).unwrap();
             std::fs::write(root.join("wiki/b.md"), format!("# B v{round}\n")).unwrap();
-            std::fs::write(root.join("secrets/creds.md"), format!("# Secret v{round}\n")).unwrap();
+            std::fs::write(
+                root.join("secrets/creds.md"),
+                format!("# Secret v{round}\n"),
+            )
+            .unwrap();
             std::fs::write(root.join("private/diary.md"), format!("# Diary v{round}\n")).unwrap();
-            std::fs::write(root.join("proposed/draft.md"), format!("# Draft v{round}\n")).unwrap();
+            std::fs::write(
+                root.join("proposed/draft.md"),
+                format!("# Draft v{round}\n"),
+            )
+            .unwrap();
             std::fs::write(
                 root.join("wiki/custom-fenced.md"),
                 format!("# Custom v{round}\n"),
@@ -244,9 +250,8 @@ mod tests {
         let fence = LocalOnlyPrivacyFence::from_str_with_defaults("wiki/custom-fenced.md\n")
             .with_vault_root(root);
 
-        let edges = mine_git_cochange_edges(root, 50, 15, &fence, |p| {
-            p != "wiki/frontmatter-private.md"
-        });
+        let edges =
+            mine_git_cochange_edges(root, 50, 15, &fence, |p| p != "wiki/frontmatter-private.md");
 
         assert_eq!(
             edges.len(),

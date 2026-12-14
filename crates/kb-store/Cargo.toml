@@ -9,27 +9,26 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-anyhow.workspace = true
 arc-swap.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
 chrono.workspace = true
 dashmap.workspace = true
-globset.workspace = true
+futures-util.workspace = true
 ignore.workspace = true
 kb-core.workspace = true
+lancedb.workspace = true
 notify.workspace = true
 parking_lot.workspace = true
 percent-encoding.workspace = true
-regex.workspace = true
+r2d2.workspace = true
+r2d2_sqlite.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
-tracing.workspace = true
-unicode-normalization.workspace = true
 uuid.workspace = true
-walkdir.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
