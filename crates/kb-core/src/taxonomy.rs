@@ -183,7 +183,7 @@ pub fn compute_version_bounds(req: &VersionReq) -> VersionBounds {
     let mut max_num = VERSION_NUM_MAX;
 
     for comp in &req.comparators {
-        let cb = comparator_bounds(comp);
+        let cb = comparator_bounds(comp, &req.comparators);
         min_num = min_num.max(cb.version_min_num);
         max_num = max_num.min(cb.version_max_num);
     }
@@ -235,7 +235,7 @@ fn compute_union_bounds(clauses: &[VersionReq]) -> VersionBounds {
     }
 }
 
-fn comparator_bounds(comp: &Comparator) -> VersionBounds {
+fn comparator_bounds(comp: &Comparator, all_comparators: &[Comparator]) -> VersionBounds {
     let maj = comp.major;
     let min_opt = comp.minor;
     let pat_opt = comp.patch;
@@ -289,8 +289,20 @@ fn comparator_bounds(comp: &Comparator) -> VersionBounds {
         Op::Less => {
             let m = min_opt.unwrap_or(0);
             let p = pat_opt.unwrap_or(0);
-            let upper = if has_pre || m > VERSION_COMPONENT_CAP || p > VERSION_COMPONENT_CAP {
-                // `<M.m.p-rc.2` matches `M.m.p-rc.1`, which has the same packed int.
+            // A peer comparator with a prerelease on `(maj, m, p)` (e.g. `>=3.0.0-alpha.1, <3.0.0`)
+            // permits prereleases like `3.0.0-beta.1`, which pack to the same integer as `3.0.0`.
+            let peer_has_pre_on_boundary = all_comparators.iter().any(|peer| {
+                !peer.pre.is_empty()
+                    && peer.major == maj
+                    && peer.minor.unwrap_or(0) == m
+                    && peer.patch.unwrap_or(0) == p
+            });
+            let upper = if has_pre
+                || peer_has_pre_on_boundary
+                || m > VERSION_COMPONENT_CAP
+                || p > VERSION_COMPONENT_CAP
+            {
+                // Keep boundary inclusive in SQL pre-filter so exact Rust `VersionReq` decides.
                 pack_version_parts(maj, m, p)
             } else {
                 pack_version_parts(maj, m, p) - 1
@@ -687,6 +699,21 @@ mod tests {
         assert!(pre_lt.bounds().contains(pack_semver(&rc1)));
         assert!(!pre_lt.matches_str("3.0.0-rc.2").unwrap());
         assert!(!pre_lt.matches_str("3.0.0").unwrap());
+
+        // Peer prerelease lower bound with stable exclusive upper bound (`>=3.0.0-alpha.1, <3.0.0`)
+        let pre_lt_stable = VersionRangeSpec::parse(">=3.0.0-alpha.1, <3.0.0").unwrap();
+        let beta1 = parse_semver_version("3.0.0-beta.1").unwrap();
+        assert!(pre_lt_stable.matches(&beta1));
+        assert_eq!(pre_lt_stable.bounds(), VersionBounds::new(3_000_000, 3_000_000));
+        assert!(pre_lt_stable.bounds().contains(pack_semver(&beta1)));
+        assert!(!pre_lt_stable.matches_str("3.0.0").unwrap());
+
+        let pre_lt_zero = VersionRangeSpec::parse(">=0.0.0-alpha.1, <0.0.0").unwrap();
+        let zero_beta = parse_semver_version("0.0.0-beta.1").unwrap();
+        assert!(pre_lt_zero.matches(&zero_beta));
+        assert_eq!(pre_lt_zero.bounds(), VersionBounds::new(0, 0));
+        assert!(pre_lt_zero.bounds().contains(pack_semver(&zero_beta)));
+        assert!(!pre_lt_zero.matches_str("0.0.0").unwrap());
     }
 
     #[test]
@@ -736,6 +763,8 @@ mod tests {
             ">=3.0.0, <4.0.0",
             ">3.0.0, <=3.8.0",
             ">3.0.0-alpha.1, <3.0.0-rc.2",
+            ">=3.0.0-alpha.1, <3.0.0",
+            ">=0.0.0-alpha.1, <0.0.0",
             ">=3.0.0-alpha.1, <4.0.0",
             "<0.0.0",
             ">=4.0.0, <3.0.0",
@@ -745,6 +774,8 @@ mod tests {
             "<=3.8",
         ];
         let versions = [
+            "0.0.0-alpha.1",
+            "0.0.0-beta.1",
             "0.0.0",
             "0.0.1",
             "0.0.3",

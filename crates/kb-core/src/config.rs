@@ -1043,9 +1043,13 @@ fn normalize_license_token(raw: &str) -> String {
 }
 
 fn classify_non_commercial_model(norm: &str) -> Option<&'static str> {
-    if norm.contains("jina-embeddings-v4")
-        || norm.contains("jina-embedding-v4")
-        || norm.contains("jina-reranker-v3")
+    // Align with sidecar/kb_sidecar/policy.py: block all Jina CC BY-NC 4.0 weights (`jina-*` / `jinaai/*`).
+    if norm.starts_with("jina-")
+        || norm.contains("/jina-")
+        || norm.contains("jinaai/")
+        || norm.contains("jina-embeddings")
+        || norm.contains("jina-embedding")
+        || norm.contains("jina-reranker")
     {
         return Some("CC BY-NC 4.0");
     }
@@ -1917,6 +1921,8 @@ mod tests {
         for blocked_model in [
             "jinaai/jina-embeddings-v4",
             "jina-embeddings-v4",
+            "jinaai/jina-embeddings-v3",
+            "jinaai/jina-reranker-v2-base-multilingual",
             "jinaai/jina-reranker-v3",
             "jina-reranker-v3.5",
             "vidore/colqwen2.5-v0.2",
