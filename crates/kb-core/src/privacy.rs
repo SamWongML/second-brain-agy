@@ -161,6 +161,11 @@ impl LocalOnlyPrivacyFence {
         &self.invalid_patterns
     }
 
+    /// Canonical vault root attached to this fence, if any.
+    pub fn vault_root(&self) -> Option<&Path> {
+        self.canonical_vault_root.as_deref()
+    }
+
     /// True if a corrupt/unreadable ignore file tripped fail-closed local-only mode for all paths.
     pub fn is_fail_closed_all(&self) -> bool {
         self.fail_closed_all

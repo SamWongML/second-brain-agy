@@ -13,10 +13,58 @@ use tokio::sync::mpsc;
 use crate::git::is_git_operation_locked;
 use crate::writer::WriteLoopBreaker;
 
-#[derive(Debug, Clone)]
+/// Discrete vault change events emitted by the FSEvents watcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchEvent {
+    Changed(String),
+    Removed(String),
+    /// Emitted whenever `.kb/local_only.ignore` is created, edited, or removed so the engine
+    /// can reload the privacy fence and sweep indexed privacy flags immediately.
+    PrivacyFenceChanged,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WatchBatch {
     pub changed: Vec<String>,
     pub removed: Vec<String>,
+    pub privacy_fence_changed: bool,
+}
+
+impl WatchBatch {
+    pub fn is_empty(&self) -> bool {
+        self.changed.is_empty() && self.removed.is_empty() && !self.privacy_fence_changed
+    }
+
+    pub fn events(&self) -> Vec<WatchEvent> {
+        let mut out = Vec::with_capacity(
+            self.changed.len() + self.removed.len() + usize::from(self.privacy_fence_changed),
+        );
+        if self.privacy_fence_changed {
+            out.push(WatchEvent::PrivacyFenceChanged);
+        }
+        for p in &self.removed {
+            out.push(WatchEvent::Removed(p.clone()));
+        }
+        for p in &self.changed {
+            out.push(WatchEvent::Changed(p.clone()));
+        }
+        out
+    }
+}
+
+/// Returns true if `abs_path` points directly to `<vault_root>/.kb/local_only.ignore`
+/// (case-insensitive for APFS).
+pub fn is_privacy_fence_path(vault_root: &Path, abs_path: &Path) -> bool {
+    let Ok(rel) = abs_path.strip_prefix(vault_root) else {
+        return false;
+    };
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    parts.len() == 2
+        && parts[0].eq_ignore_ascii_case(".kb")
+        && parts[1].eq_ignore_ascii_case("local_only.ignore")
 }
 
 /// Returns true if a vault-relative path should be ignored by the watcher & indexer.
@@ -48,7 +96,8 @@ pub fn spawn_vault_watcher(
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
         if let Ok(ev) = res {
             for p in ev.paths {
-                if !should_ignore_path(&root_for_cb, &p) {
+                if is_privacy_fence_path(&root_for_cb, &p) || !should_ignore_path(&root_for_cb, &p)
+                {
                     let _ = raw_tx.send(p);
                 }
             }
@@ -95,8 +144,13 @@ pub fn spawn_vault_watcher(
             loop_breaker.prune_expired();
             let mut changed = Vec::new();
             let mut removed = Vec::new();
+            let mut privacy_fence_changed = false;
 
             for abs in pending {
+                if is_privacy_fence_path(&vault_root, &abs) {
+                    privacy_fence_changed = true;
+                    continue;
+                }
                 let Ok(rel_os) = abs.strip_prefix(&vault_root) else {
                     continue;
                 };
@@ -122,12 +176,12 @@ pub fn spawn_vault_watcher(
                 }
             }
 
-            if (!changed.is_empty() || !removed.is_empty())
-                && batch_tx
-                    .send(WatchBatch { changed, removed })
-                    .await
-                    .is_err()
-            {
+            let batch = WatchBatch {
+                changed,
+                removed,
+                privacy_fence_changed,
+            };
+            if !batch.is_empty() && batch_tx.send(batch).await.is_err() {
                 break;
             }
         }
@@ -160,6 +214,71 @@ mod tests {
             root,
             Path::new("/tmp/vault/wiki/note.md")
         ));
+        // `.kb/local_only.ignore` is recognized as the privacy fence while remaining ignored by indexer walks
+        assert!(should_ignore_path(
+            root,
+            Path::new("/tmp/vault/.kb/local_only.ignore")
+        ));
+        assert!(is_privacy_fence_path(
+            root,
+            Path::new("/tmp/vault/.kb/local_only.ignore")
+        ));
+        assert!(is_privacy_fence_path(
+            root,
+            Path::new("/tmp/vault/.KB/LOCAL_ONLY.IGNORE")
+        ));
+        assert!(!is_privacy_fence_path(
+            root,
+            Path::new("/tmp/vault/.kb/index.db-wal")
+        ));
+        assert!(!is_privacy_fence_path(
+            root,
+            Path::new("/tmp/vault/wiki/local_only.ignore")
+        ));
+    }
+
+    #[tokio::test]
+    async fn watcher_emits_privacy_fence_changed_on_create_edit_and_remove() {
+        let dir = TempDir::new().unwrap();
+        let kb_dir = dir.path().join(".kb");
+        std::fs::create_dir_all(&kb_dir).unwrap();
+        let breaker = WriteLoopBreaker::new(5);
+
+        let (_watcher, mut rx) =
+            spawn_vault_watcher(dir.path().to_path_buf(), breaker.clone()).unwrap();
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let ignore_path = kb_dir.join("local_only.ignore");
+
+        // 1. Create `.kb/local_only.ignore` -> emits PrivacyFenceChanged, never in changed/removed
+        std::fs::write(&ignore_path, "confidential/**\n").unwrap();
+        let b1 = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("watcher should deliver privacy fence create event")
+            .expect("channel open");
+        assert!(b1.privacy_fence_changed);
+        assert!(b1.events().contains(&WatchEvent::PrivacyFenceChanged));
+        assert!(b1.changed.is_empty());
+        assert!(b1.removed.is_empty());
+
+        // 2. Edit `.kb/local_only.ignore` -> emits PrivacyFenceChanged again
+        std::fs::write(&ignore_path, "confidential/**\nrestricted/**\n").unwrap();
+        let b2 = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("watcher should deliver privacy fence edit event")
+            .expect("channel open");
+        assert!(b2.privacy_fence_changed);
+        assert!(b2.changed.is_empty());
+
+        // 3. Remove `.kb/local_only.ignore` -> emits PrivacyFenceChanged again
+        std::fs::remove_file(&ignore_path).unwrap();
+        let b3 = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("watcher should deliver privacy fence remove event")
+            .expect("channel open");
+        assert!(b3.privacy_fence_changed);
+        assert!(b3.removed.is_empty());
     }
 
     #[tokio::test]

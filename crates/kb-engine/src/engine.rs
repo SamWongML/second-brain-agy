@@ -1,19 +1,20 @@
 //! Unified `BrainEngine` implementing all 6 MCP tools, `kb://` resources, CLI workflows,
-//! background watcher + idle compaction, mental model epistemic staging, and offline SCIP import.
+//! background watcher + live privacy fence reconciliation + idle compaction, and epistemic staging.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use arc_swap::ArcSwap;
 use chrono::Utc;
 use kb_core::{
-    ChunkRecord, DEFAULT_LOCAL_ONLY_IGNORE_CONTENT, DocStatus, DocumentRecord, FlatYamlValue,
-    Frontmatter, KbConfig, KbError, KbResult, LocalOnlyPrivacyFence, PolicyVerificationReport,
-    PrivacyLevel, QueryResponse, ReadView, SpendLedger, SpendStatus, TelemetryStore,
-    TemporalConflict, TrustTier, blake3_hex, canonical_vault_rel_path, extract_section,
-    is_forbidden_config_or_override_path, is_markdown_path, normalize_vault_path,
+    CallerContext, ChunkRecord, DEFAULT_LOCAL_ONLY_IGNORE_CONTENT, DocStatus, DocumentRecord,
+    FlatYamlValue, Frontmatter, KbConfig, KbError, KbResult, LocalOnlyPrivacyFence,
+    PolicyVerificationReport, PrivacyLevel, QueryResponse, ReadView, SpendLedger, SpendStatus,
+    TelemetryStore, TemporalConflict, TrustTier, blake3_hex, canonical_vault_rel_path,
+    extract_section, is_forbidden_config_or_override_path, is_markdown_path, normalize_vault_path,
     parse_date_to_epoch, parse_frontmatter, parse_markdown, patch_auto_fence,
     patch_frontmatter_lossless, patch_section, render_frontmatter, resolve_vault_path,
     split_frontmatter, validate_mcp_read_path, validate_mcp_write_path,
@@ -24,8 +25,8 @@ use kb_models::{
 };
 use kb_store::{
     CsrEdge, EdgeKind, ExpandOptions, GraphEdgeInput, GraphExpansionResult, LiveGraph, NodeKind,
-    RetrievalStore, SqliteRetrievalStore, StoreStats, VaultWriter, WriteLoopBreaker, WriteOutcome,
-    spawn_vault_watcher,
+    PrivacySweepStats, RetrievalStore, SqliteRetrievalStore, StoreStats, VaultWriter,
+    WriteLoopBreaker, WriteOutcome, mine_git_cochange_edges, spawn_vault_watcher,
 };
 use parking_lot::Mutex;
 use percent_encoding::percent_decode_str;
@@ -37,7 +38,7 @@ use crate::indexer::{
     reindex_vault_cancellable,
 };
 use crate::jobs::{JobManager, JobRecord};
-use crate::query::{QueryRequest, execute_query, recall_hybrid_rrf};
+use crate::query::{QueryRequest, execute_query, recall_hybrid_rrf, sanitize_temporal_conflict};
 
 // =============================================================================
 // Tool Request / Response Payloads (Strictly Flat, Zero Union Types)
@@ -105,13 +106,16 @@ pub struct WriteRequest {
     pub valid_until: Option<String>,
     pub supersedes: Option<Vec<String>>,
     pub depends_on: Option<Vec<String>>,
-    pub repo: Option<String>,
+    pub domain: Option<String>,
+    pub scope: Option<String>,
+    pub library: Option<String>,
+    pub version_range: Option<String>,
     pub source_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IngestRequest {
-    pub source_kind: String, // "local_file" | "web_clip" | "pdf_text" | "repo_snapshot"
+    pub source_kind: String, // "local_file" | "web_clip" | "pdf_text"
     pub target_name: String,
     pub content: Option<String>,
     pub source_path: Option<String>,
@@ -120,7 +124,10 @@ pub struct IngestRequest {
     pub privacy: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
-    pub repo: Option<String>,
+    pub domain: Option<String>,
+    pub scope: Option<String>,
+    pub library: Option<String>,
+    pub version_range: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,6 +152,64 @@ pub struct HealthReport {
     pub uncommitted_wal: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PrivacyFenceDiskStamp {
+    exists: bool,
+    readable: bool,
+    len: u64,
+    modified: Option<SystemTime>,
+    content_hash: Option<String>,
+}
+
+fn probe_privacy_fence_stamp(ignore_path: &Path) -> PrivacyFenceDiskStamp {
+    match std::fs::metadata(ignore_path) {
+        Ok(meta) => {
+            let len = meta.len();
+            let modified = meta.modified().ok();
+            if len <= 64 * 1024 {
+                match std::fs::read(ignore_path) {
+                    Ok(bytes) => PrivacyFenceDiskStamp {
+                        exists: true,
+                        readable: true,
+                        len,
+                        modified,
+                        content_hash: Some(blake3_hex(&bytes)),
+                    },
+                    Err(_) => PrivacyFenceDiskStamp {
+                        exists: true,
+                        readable: false,
+                        len,
+                        modified,
+                        content_hash: None,
+                    },
+                }
+            } else {
+                PrivacyFenceDiskStamp {
+                    exists: true,
+                    readable: true,
+                    len,
+                    modified,
+                    content_hash: None,
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => PrivacyFenceDiskStamp {
+            exists: false,
+            readable: true,
+            len: 0,
+            modified: None,
+            content_hash: None,
+        },
+        Err(_) => PrivacyFenceDiskStamp {
+            exists: true,
+            readable: false,
+            len: 0,
+            modified: None,
+            content_hash: None,
+        },
+    }
+}
+
 /// Core single-writer Second Brain daemon engine.
 pub struct BrainEngine {
     pub config: KbConfig,
@@ -156,6 +221,8 @@ pub struct BrainEngine {
     pub writer: Arc<VaultWriter>,
     pub spend: Arc<Mutex<SpendLedger>>,
     pub telemetry: Arc<Mutex<TelemetryStore>>,
+    pub privacy_fence: Arc<ArcSwap<LocalOnlyPrivacyFence>>,
+    privacy_fence_stamp: Arc<Mutex<PrivacyFenceDiskStamp>>,
     pub jobs: Arc<JobManager>,
     pub reindex_lock: Arc<tokio::sync::Mutex<()>>,
     pub last_activity: Arc<Mutex<Instant>>,
@@ -163,8 +230,8 @@ pub struct BrainEngine {
 }
 
 impl BrainEngine {
-    /// Initialize canonical vault directories (`raw/`, `wiki/`, `wiki/claims/`, `proposed/`, `repos/`, `.kb/`)
-    /// plus starter `kb.toml` and Git-tracked `wiki/_graph_overrides.yaml`.
+    /// Initialize canonical vault directories (`raw/`, `wiki/`, `wiki/claims/`, `proposed/`, `.kb/`)
+    /// plus starter `kb.toml`, `.kb/local_only.ignore`, and Git-tracked `wiki/_graph_overrides.yaml`.
     pub fn init_vault(vault_root: &Path) -> KbResult<KbConfig> {
         for dir in [
             "raw",
@@ -172,7 +239,6 @@ impl BrainEngine {
             "wiki/claims",
             "proposed",
             "proposed/lessons",
-            "repos",
             ".kb",
             ".kb/tmp",
             ".kb/conflicts",
@@ -267,6 +333,12 @@ impl BrainEngine {
         let loop_breaker = WriteLoopBreaker::new(config.writer.write_loop_ttl_secs);
         let writer = Arc::new(VaultWriter::new(config.clone(), loop_breaker)?);
 
+        let initial_fence_stamp = probe_privacy_fence_stamp(&config.local_only_ignore_path());
+        let initial_fence = LocalOnlyPrivacyFence::load_for_vault(
+            &config.vault_root,
+            &config.local_only_ignore_path(),
+        );
+
         let graph = Arc::new(LiveGraph::new(config.storage.delta_compaction_threshold));
         // Hydrate lock-free FrozenCsr on boot (<20 ms)
         let boot_edges = store.load_all_graph_edges()?;
@@ -284,6 +356,8 @@ impl BrainEngine {
             writer,
             spend,
             telemetry,
+            privacy_fence: Arc::new(ArcSwap::from_pointee(initial_fence)),
+            privacy_fence_stamp: Arc::new(Mutex::new(initial_fence_stamp)),
             jobs: Arc::new(JobManager::new()),
             reindex_lock: Arc::new(tokio::sync::Mutex::new(())),
             last_activity: Arc::new(Mutex::new(Instant::now())),
@@ -295,12 +369,110 @@ impl BrainEngine {
         *self.last_activity.lock() = Instant::now();
     }
 
+    /// Return the live `.kb/local_only.ignore` privacy fence, checking disk freshness so even
+    /// an immediate edit before FSEvents debounces is caught and swapped atomically.
+    pub fn current_privacy_fence(&self) -> Arc<LocalOnlyPrivacyFence> {
+        let ignore_path = self.config.local_only_ignore_path();
+        let probe = probe_privacy_fence_stamp(&ignore_path);
+        {
+            let guard = self.privacy_fence_stamp.lock();
+            if *guard == probe {
+                return self.privacy_fence.load_full();
+            }
+        }
+        let mut guard = self.privacy_fence_stamp.lock();
+        let latest_probe = probe_privacy_fence_stamp(&ignore_path);
+        if *guard == latest_probe {
+            return self.privacy_fence.load_full();
+        }
+        let fresh = Arc::new(LocalOnlyPrivacyFence::load_for_vault(
+            &self.config.vault_root,
+            &ignore_path,
+        ));
+        self.privacy_fence.store(Arc::clone(&fresh));
+        *guard = latest_probe;
+        fresh
+    }
+
+    /// Reload `.kb/local_only.ignore`, atomically swap the live `ArcSwap<LocalOnlyPrivacyFence>`,
+    /// sweep SQLite (`documents`, `chunks`, `vec_chunks`), and refresh `LiveGraph` if any document's
+    /// privacy classification changed.
+    pub fn reconcile_privacy_fence(&self) -> KbResult<PrivacySweepStats> {
+        let ignore_path = self.config.local_only_ignore_path();
+        let fresh = {
+            let mut guard = self.privacy_fence_stamp.lock();
+            let latest_probe = probe_privacy_fence_stamp(&ignore_path);
+            let loaded = Arc::new(LocalOnlyPrivacyFence::load_for_vault(
+                &self.config.vault_root,
+                &ignore_path,
+            ));
+            self.privacy_fence.store(Arc::clone(&loaded));
+            *guard = latest_probe;
+            loaded
+        };
+        let stats = self.store.reconcile_privacy_with_fence(&fresh)?;
+        if !stats.affected_paths.is_empty() {
+            let syn_edges = self
+                .store
+                .compute_entity_synonymy_edges(self.config.storage.synonymy_cosine_threshold)?;
+            self.store
+                .replace_source_graph_edges("_synonymy", &syn_edges)?;
+
+            // Scrub/recompute `_git_cochange` edges so newly-fenced or local_only docs
+            // never persist in SQLite or LiveGraph after privacy fence transitions.
+            let git_edges: Vec<GraphEdgeInput> = if self.config.storage.enable_git_cochange {
+                let excluded_paths: HashSet<String> = self
+                    .store
+                    .list_all_documents()?
+                    .into_iter()
+                    .filter(|d| {
+                        d.privacy == PrivacyLevel::LocalOnly
+                            || d.status == DocStatus::Proposed
+                            || d.rel_path.to_ascii_lowercase().starts_with("proposed/")
+                    })
+                    .map(|d| d.rel_path)
+                    .collect();
+                mine_git_cochange_edges(&self.config.vault_root, 300, 15, &fresh, |p| {
+                    !p.to_ascii_lowercase().starts_with("proposed/")
+                        && !fresh.is_local_only(p)
+                        && !excluded_paths.contains(p)
+                })
+                .into_iter()
+                .map(|ge| GraphEdgeInput {
+                    src_key: format!("doc:{}", ge.path_a),
+                    src_kind: NodeKind::Document,
+                    src_label: ge.path_a.clone(),
+                    src_path: Some(ge.path_a),
+                    dst_key: format!("doc:{}", ge.path_b),
+                    dst_kind: NodeKind::Document,
+                    dst_label: ge.path_b.clone(),
+                    dst_path: Some(ge.path_b),
+                    kind: EdgeKind::GitCochange,
+                    weight: ge.weight,
+                    valid_from_epoch: None,
+                    valid_until_epoch: None,
+                    source_doc_path: Some("_git_cochange".to_string()),
+                })
+                .collect()
+            } else {
+                Vec::new()
+            };
+            self.store
+                .replace_source_graph_edges("_git_cochange", &git_edges)?;
+
+            let all_edges = self.store.load_all_graph_edges()?;
+            self.graph.rebuild_from_edges(all_edges);
+        }
+        Ok(stats)
+    }
+
     /// Spawn detached embedder warmup on MCP `server/discover` / `tools/list`.
     pub fn warmup_embedder_detached(&self) {
         self.embedder.spawn_warmup();
     }
 
-    /// Spawn the background FSEvents two-tier watcher + idle (>30s) CSR/SQLite compaction + reranker reaper.
+    /// Spawn the background FSEvents two-tier watcher + live privacy fence reconciliation
+    /// + idle (>30s) CSR/SQLite compaction + reranker reaper.
     pub fn spawn_background_services(self: &Arc<Self>) -> KbResult<notify::RecommendedWatcher> {
         let (watcher, mut batch_rx) =
             spawn_vault_watcher(self.config.vault_root.clone(), self.writer.loop_breaker())?;
@@ -312,6 +484,20 @@ impl BrainEngine {
                 tokio::select! {
                     Some(batch) = batch_rx.recv() => {
                         engine.touch_activity();
+                        if batch.privacy_fence_changed {
+                            let eng = engine.clone();
+                            match tokio::task::spawn_blocking(move || eng.reconcile_privacy_fence())
+                                .await
+                            {
+                                Ok(Ok(_)) => {}
+                                Ok(Err(e)) => {
+                                    tracing::warn!(error = %e, "privacy fence reconciliation failed");
+                                }
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "privacy fence reconciliation task panicked");
+                                }
+                            }
+                        }
                         let overrides = load_graph_overrides(&engine.config.graph_overrides_path());
                         for rel in &batch.removed {
                             if engine.store.delete_document(rel).unwrap_or(false) {
@@ -329,12 +515,13 @@ impl BrainEngine {
                                 batch.changed.len() > 20,
                             ).await;
                         }
-                        // Tier 2 batched embeddings commit
+                        // Tier 2 batched embeddings commit (drains pending vectors cleanly)
                         if let Err(e) = embed_pending_vectors(
                             &engine.config,
                             &engine.store,
                             &engine.embedder,
-                            64,
+                            None,
+                            None,
                         )
                         .await
                         {
@@ -362,10 +549,16 @@ impl BrainEngine {
     // =========================================================================
     // Tool 1: kb_query
     // =========================================================================
-    pub async fn kb_query(&self, req: &QueryRequest) -> KbResult<QueryResponse> {
+    pub async fn kb_query(
+        &self,
+        req: &QueryRequest,
+        caller: CallerContext,
+    ) -> KbResult<QueryResponse> {
         self.touch_activity();
+        let fence = self.current_privacy_fence();
         execute_query(
             req,
+            caller,
             &self.config,
             &self.store,
             &self.graph,
@@ -373,13 +566,24 @@ impl BrainEngine {
             &self.decisions,
             &self.spend,
             &self.telemetry,
+            Some(&fence),
         )
         .await
     }
 
     /// Pre-rerank hybrid RRF recall used by the Phase-0 A/B benchmark harness.
     pub async fn kb_recall_rrf(&self, req: &QueryRequest) -> KbResult<Vec<(ChunkRecord, f32)>> {
-        recall_hybrid_rrf(req, &self.config, &self.store, &self.graph, &self.embedder).await
+        let fence = self.current_privacy_fence();
+        recall_hybrid_rrf(
+            req,
+            CallerContext::LocalCli,
+            &self.config,
+            &self.store,
+            &self.graph,
+            &self.embedder,
+            Some(&fence),
+        )
+        .await
     }
 
     // =========================================================================
@@ -422,10 +626,7 @@ impl BrainEngine {
         let canon_rel = canonical_vault_rel_path(&self.config.vault_root, &abs)?;
         if is_mcp_agent {
             validate_mcp_read_path(&canon_rel)?;
-            let fence = LocalOnlyPrivacyFence::load_for_vault(
-                &self.config.vault_root,
-                &self.config.local_only_ignore_path(),
-            );
+            let fence = self.current_privacy_fence();
             if fence.is_local_only(&norm) || fence.is_local_only(&canon_rel) {
                 return Err(KbError::PrivacyBlocked {
                     reason: format!("path `{norm}` is fenced as local_only"),
@@ -451,7 +652,7 @@ impl BrainEngine {
 
         let raw = std::fs::read_to_string(&abs)?;
         if is_mcp_agent
-            && (is_markdown_path(&norm) || is_markdown_path(&canon_rel))
+            && (is_indexable_text_path(&norm) || is_indexable_text_path(&canon_rel))
             && split_frontmatter(&raw).0.is_some()
         {
             match kb_core::parse_frontmatter(&raw) {
@@ -554,10 +755,7 @@ impl BrainEngine {
         }
         let edge_kinds: Vec<EdgeKind> = req.edge_types.iter().map(|s| EdgeKind::parse(s)).collect();
         let as_of_epoch = parse_optional_as_of(req.as_of.as_deref())?;
-        let fence = LocalOnlyPrivacyFence::load_for_vault(
-            &self.config.vault_root,
-            &self.config.local_only_ignore_path(),
-        );
+        let fence = self.current_privacy_fence();
         let doc_cache: RefCell<HashMap<String, Result<Option<DocumentRecord>, ()>>> =
             RefCell::new(HashMap::new());
         let is_path_allowed = |rel: &str| -> bool {
@@ -592,11 +790,17 @@ impl BrainEngine {
             let Some(ref src_doc) = edge.source_doc_path else {
                 return false;
             };
-            if matches!(
-                src_doc.as_str(),
-                "_git_cochange" | "_synonymy" | "_scip_import"
-            ) {
+            if matches!(src_doc.as_str(), "_git_cochange" | "_synonymy") {
                 return true;
+            }
+            is_path_allowed(src_doc)
+        };
+        let allow_doc_backed_edge = |edge: &CsrEdge| -> bool {
+            let Some(ref src_doc) = edge.source_doc_path else {
+                return false;
+            };
+            if matches!(src_doc.as_str(), "_git_cochange" | "_synonymy") {
+                return false;
             }
             is_path_allowed(src_doc)
         };
@@ -629,9 +833,10 @@ impl BrainEngine {
                         _ => false,
                     };
                 }
-                // For `path: None` Entity / Symbol / BipartiteClaim nodes, fail closed unless
-                // at least one live incident edge originates from an allowed source document.
-                snap.has_live_edge_matching(node.id, allow_edge)
+                // For `path: None` Entity / BipartiteClaim nodes, fail closed unless
+                // at least one live document-backed incident edge originates from an allowed
+                // source document (derived `_synonymy` edges alone MUST NOT self-authorize).
+                snap.has_live_edge_matching(node.id, allow_doc_backed_edge)
             },
             allow_edge,
         ))
@@ -786,10 +991,7 @@ impl BrainEngine {
             ));
         }
 
-        let fence = LocalOnlyPrivacyFence::load_for_vault(
-            &self.config.vault_root,
-            &self.config.local_only_ignore_path(),
-        );
+        let fence = self.current_privacy_fence();
         // Fail closed: every source path must be normalized, vault-contained, indexed,
         // `trusted_local`, and NOT `local_only`!
         for sp in source_paths {
@@ -982,10 +1184,14 @@ impl BrainEngine {
         is_mcp_agent: bool,
     ) -> KbResult<WriteOutcome> {
         self.touch_activity();
-        if is_mcp_agent && req.source_kind == "repo_snapshot" {
-            return Err(KbError::InvalidPath {
-                path: format!("repos/{}", req.target_name.trim_start_matches("repos/")),
-            });
+        if !matches!(
+            req.source_kind.as_str(),
+            "local_file" | "web_clip" | "pdf_text" | "pdf"
+        ) {
+            return Err(KbError::BadRequest(format!(
+                "unsupported source_kind `{}`: expected local_file | web_clip | pdf_text",
+                req.source_kind
+            )));
         }
 
         let validated_src_path: Option<PathBuf> = if let Some(ref src_path) = req.source_path {
@@ -1002,9 +1208,6 @@ impl BrainEngine {
             None
         };
 
-        let is_external = matches!(req.source_kind.as_str(), "web_clip" | "pdf_text" | "pdf")
-            || req.source_url.is_some();
-
         let body = if let Some(ref c) = req.content {
             c.clone()
         } else if let Some(ref read_path) = validated_src_path {
@@ -1015,34 +1218,18 @@ impl BrainEngine {
             ));
         };
 
-        let target_rel = if req.source_kind == "repo_snapshot" {
-            let clean = req
-                .target_name
-                .trim_start_matches("raw/")
-                .trim_start_matches("repos/");
-            if req.source_url.is_some() {
-                normalize_vault_path(&format!("raw/repos/{clean}"))?
-            } else {
-                normalize_vault_path(&format!("repos/{clean}"))?
-            }
+        let clean = req.target_name.trim_start_matches("raw/");
+        let with_ext = if is_markdown_path(clean) {
+            clean.to_string()
         } else {
-            let clean = req.target_name.trim_start_matches("raw/");
-            let with_ext = if is_markdown_path(clean) {
-                clean.to_string()
-            } else {
-                format!("{clean}.md")
-            };
-            normalize_vault_path(&format!("raw/{with_ext}"))?
+            format!("{clean}.md")
         };
+        let target_rel = normalize_vault_path(&format!("raw/{with_ext}"))?;
 
-        // Fail-closed provenance: ANY ingest landing in `raw/` (including `local_file`,
-        // `web_clip`, `pdf_text`, or `source_url`-tagged `repo_snapshot`) is ALWAYS locked to
+        // Fail-closed provenance: ANY ingest landing in `raw/` is ALWAYS locked to
         // `untrusted_external`. Vault-aware `.kb/local_only.ignore` privacy fence also forces
         // `privacy: local_only` for fenced targets and external/symlinked sources.
-        let fence = LocalOnlyPrivacyFence::load_for_vault(
-            &self.config.vault_root,
-            &self.config.local_only_ignore_path(),
-        );
+        let fence = self.current_privacy_fence();
         let declared_privacy = req
             .privacy
             .as_deref()
@@ -1060,52 +1247,40 @@ impl BrainEngine {
             effective_privacy = PrivacyLevel::LocalOnly;
         }
 
-        let target_trust = if is_external || target_rel.to_ascii_lowercase().starts_with("raw/") {
-            TrustTier::UntrustedExternal
-        } else {
-            TrustTier::TrustedLocal
-        };
+        let target_trust = TrustTier::UntrustedExternal;
 
-        let final_content = if is_markdown_path(&target_rel) {
-            let (raw_fm, clean_body) = split_frontmatter(&body);
-            // Preserve privacy: local_only from source Markdown frontmatter (fail closed on
-            // unparseable frontmatter when ingested via MCP).
-            if raw_fm.is_some() {
-                match parse_frontmatter(&body) {
-                    Ok((src_fm, _)) if src_fm.effective_privacy() == PrivacyLevel::LocalOnly => {
-                        effective_privacy = PrivacyLevel::LocalOnly;
-                    }
-                    Ok(_) => {}
-                    Err(_) if is_mcp_agent => {
-                        effective_privacy = PrivacyLevel::LocalOnly;
-                    }
-                    Err(_) => {}
+        let (raw_fm, clean_body) = split_frontmatter(&body);
+        // Preserve privacy: local_only from source Markdown frontmatter (fail closed on
+        // unparseable frontmatter when ingested via MCP).
+        if raw_fm.is_some() {
+            match parse_frontmatter(&body) {
+                Ok((src_fm, _)) if src_fm.effective_privacy() == PrivacyLevel::LocalOnly => {
+                    effective_privacy = PrivacyLevel::LocalOnly;
                 }
+                Ok(_) => {}
+                Err(_) if is_mcp_agent => {
+                    effective_privacy = PrivacyLevel::LocalOnly;
+                }
+                Err(_) => {}
             }
-            let fm = Frontmatter {
-                title: req.title.clone().or_else(|| Some(req.target_name.clone())),
-                doc_type: Some("source".into()),
-                status: Some("active".into()),
-                trust_tier: Some(target_trust.as_str().to_string()),
-                privacy: Some(effective_privacy.as_str().to_string()),
-                tags: req.tags.clone(),
-                repo: req.repo.clone(),
-                source_url: req.source_url.clone(),
-                created: Some(Utc::now().format("%Y-%m-%d").to_string()),
-                updated: Some(Utc::now().format("%Y-%m-%d").to_string()),
-                ..Default::default()
-            };
-            format!("{}{}\n", render_frontmatter(&fm), clean_body.trim_end())
-        } else {
-            if effective_privacy == PrivacyLevel::LocalOnly && !fence.is_local_only(&target_rel) {
-                return Err(KbError::PrivacyBlocked {
-                    reason: format!(
-                        "cannot preserve privacy: local_only on non-Markdown target `{target_rel}` outside `.kb/local_only.ignore`"
-                    ),
-                });
-            }
-            body
+        }
+        let fm = Frontmatter {
+            title: req.title.clone().or_else(|| Some(req.target_name.clone())),
+            doc_type: Some("source".into()),
+            status: Some("active".into()),
+            trust_tier: Some(target_trust.as_str().to_string()),
+            privacy: Some(effective_privacy.as_str().to_string()),
+            tags: req.tags.clone(),
+            domain: req.domain.clone(),
+            scope: req.scope.clone(),
+            library: req.library.clone(),
+            version_range: req.version_range.clone(),
+            source_url: req.source_url.clone(),
+            created: Some(Utc::now().format("%Y-%m-%d").to_string()),
+            updated: Some(Utc::now().format("%Y-%m-%d").to_string()),
+            ..Default::default()
         };
+        let final_content = format!("{}{}\n", render_frontmatter(&fm), clean_body.trim_end());
 
         let out = self
             .writer
@@ -1149,10 +1324,7 @@ impl BrainEngine {
             }
             "conflicts" => {
                 let as_of = parse_optional_as_of(req.as_of.as_deref())?;
-                let fence = LocalOnlyPrivacyFence::load_for_vault(
-                    &self.config.vault_root,
-                    &self.config.local_only_ignore_path(),
-                );
+                let fence = self.current_privacy_fence();
                 let is_visible = |p: &str| -> bool {
                     let lower = p.to_ascii_lowercase();
                     if lower.starts_with("proposed/")
@@ -1167,17 +1339,9 @@ impl BrainEngine {
                 };
                 let conflicts: Vec<TemporalConflict> = self
                     .store
-                    .list_temporal_conflicts(as_of)?
+                    .list_temporal_conflicts(as_of, true)?
                     .into_iter()
-                    .filter(|cf| is_visible(&cf.path))
-                    .map(|mut cf| {
-                        if let Some(ref sup) = cf.superseded_by
-                            && !is_visible(sup)
-                        {
-                            cf.superseded_by = None;
-                        }
-                        cf
-                    })
+                    .filter_map(|cf| sanitize_temporal_conflict(cf, is_visible))
                     .collect();
                 Ok(serde_json::to_value(conflicts).unwrap_or_default())
             }
@@ -1202,6 +1366,7 @@ impl BrainEngine {
                 let jid_bg = job_id.clone();
                 tokio::spawn(async move {
                     let _reindex_guard = reindex_guard;
+                    let _ = engine.current_privacy_fence();
                     engine
                         .jobs
                         .update_progress(&jid_bg, 15, "scanning vault files");
@@ -1285,6 +1450,7 @@ impl BrainEngine {
 
     pub async fn reindex_all(&self) -> KbResult<IndexSummary> {
         let _guard = self.reindex_lock.lock().await;
+        let _ = self.current_privacy_fence();
         reindex_vault(
             &self.config,
             &self.store,
@@ -1324,55 +1490,8 @@ impl BrainEngine {
         Ok((outcome, rewritten))
     }
 
-    /// Optional offline CLI SCIP JSON import (`kb import-scip <file.json>`) adding compiler-exact
-    /// cross-file symbol edges durably to SQLite `graph_edges` and live CSR without running LSP servers.
-    pub fn import_scip_json(&self, scip_json_path: &Path) -> KbResult<usize> {
-        #[derive(Deserialize)]
-        struct ScipEdge {
-            src_symbol: String,
-            dst_symbol: String,
-            src_path: Option<String>,
-            dst_path: Option<String>,
-            #[serde(default = "default_calls")]
-            kind: String,
-        }
-        fn default_calls() -> String {
-            "calls".to_string()
-        }
-        let raw = std::fs::read_to_string(scip_json_path)?;
-        let items: Vec<ScipEdge> = serde_json::from_str(&raw)
-            .map_err(|e| KbError::BadRequest(format!("invalid SCIP JSON: {e}")))?;
-
-        let mut edges = Vec::with_capacity(items.len());
-        for it in items {
-            edges.push(GraphEdgeInput {
-                src_key: format!("sym:{}", it.src_symbol),
-                src_kind: NodeKind::Symbol,
-                src_label: it.src_symbol,
-                src_path: it.src_path,
-                dst_key: format!("sym:{}", it.dst_symbol),
-                dst_kind: NodeKind::Symbol,
-                dst_label: it.dst_symbol,
-                dst_path: it.dst_path,
-                kind: EdgeKind::parse(&it.kind),
-                weight: 1.0,
-                valid_from_epoch: None,
-                valid_until_epoch: None,
-                source_doc_path: Some("_scip_import".to_string()),
-            });
-        }
-        let count = edges.len();
-        self.store
-            .replace_source_graph_edges("_scip_import", &edges)?;
-        self.graph.apply_doc_delta("_scip_import", edges);
-        Ok(count)
-    }
-
     pub fn list_resources(&self) -> KbResult<Vec<(String, String, String)>> {
-        let fence = LocalOnlyPrivacyFence::load_for_vault(
-            &self.config.vault_root,
-            &self.config.local_only_ignore_path(),
-        );
+        let fence = self.current_privacy_fence();
         let mut out = vec![(
             "kb://status".to_string(),
             "KB Daemon Health & Stats".to_string(),
@@ -1417,11 +1536,17 @@ impl BrainEngine {
             false,
         )
         .await?;
-        if let Err(e) = embed_pending_vectors(&self.config, &self.store, &self.embedder, 32).await {
+        if let Err(e) =
+            embed_pending_vectors(&self.config, &self.store, &self.embedder, None, None).await
+        {
             tracing::warn!(error = %e, "post-write vector embedding skipped");
         }
         Ok(())
     }
+}
+
+fn is_indexable_text_path(norm_path: &str) -> bool {
+    is_markdown_path(norm_path) || norm_path.trim().to_ascii_lowercase().ends_with(".txt")
 }
 
 fn parse_kb_target(target: &str) -> KbResult<(String, Option<ReadView>)> {
@@ -1508,7 +1633,10 @@ fn merge_write_req_into_content(
         valid_until: req.valid_until.clone().or(existing_fm.valid_until),
         supersedes: req.supersedes.clone().unwrap_or(existing_fm.supersedes),
         depends_on: req.depends_on.clone().unwrap_or(existing_fm.depends_on),
-        repo: req.repo.clone().or(existing_fm.repo),
+        domain: req.domain.clone().or(existing_fm.domain),
+        scope: req.scope.clone().or(existing_fm.scope),
+        library: req.library.clone().or(existing_fm.library),
+        version_range: req.version_range.clone().or(existing_fm.version_range),
         source_url: effective_source_url,
         created: existing_fm.created.or_else(|| Some(today.clone())),
         updated: Some(today),
@@ -1551,8 +1679,17 @@ fn flat_map_from_write_req(req: &WriteRequest) -> BTreeMap<String, FlatYamlValue
     if let Some(v) = &req.depends_on {
         m.insert("depends_on".into(), FlatYamlValue::List(v.clone()));
     }
-    if let Some(v) = &req.repo {
-        m.insert("repo".into(), FlatYamlValue::String(v.clone()));
+    if let Some(v) = &req.domain {
+        m.insert("domain".into(), FlatYamlValue::String(v.clone()));
+    }
+    if let Some(v) = &req.scope {
+        m.insert("scope".into(), FlatYamlValue::String(v.clone()));
+    }
+    if let Some(v) = &req.library {
+        m.insert("library".into(), FlatYamlValue::String(v.clone()));
+    }
+    if let Some(v) = &req.version_range {
+        m.insert("version_range".into(), FlatYamlValue::String(v.clone()));
     }
     if let Some(v) = &req.source_url {
         m.insert("source_url".into(), FlatYamlValue::String(v.clone()));
@@ -1569,29 +1706,32 @@ mod tests {
     async fn end_to_end_multihop_retrieval_temporal_conflicts_and_coediting() {
         let dir = TempDir::new().unwrap();
         let mut cfg = BrainEngine::init_vault(dir.path()).unwrap();
+        assert!(
+            !dir.path().join("repos").exists(),
+            "init_vault must no longer create legacy repos/ directory"
+        );
         cfg.cloud.enabled = false;
         let engine = BrainEngine::open(cfg, true).unwrap();
 
-        // Populate a 3-hop knowledge graph spanning Markdown ADR -> Wiki -> Rust code!
+        // Populate a 3-hop knowledge graph spanning ADR -> Architecture Spec -> Algorithm Spec
         std::fs::write(
             dir.path().join("wiki/adr-001-legacy.md"),
-            "---\ntitle: ADR-001 Legacy Vector DB\ntype: adr\nstatus: superseded\nvalid_until: 2025-01-01\ntags:\n  - storage\n---\n# Legacy\nOld HelixDB decision.\n",
+            "---\ntitle: ADR-001 Legacy Vector DB\ntype: adr\nstatus: superseded\nvalid_until: 2025-01-01\ndomain: storage\ntags:\n  - storage\n---\n# Legacy\nOld HelixDB decision.\n",
         )
         .unwrap();
         std::fs::write(
             dir.path().join("wiki/adr-002-sqlite.md"),
-            "---\ntitle: ADR-002 Unified SQLite WAL\ntype: adr\nstatus: active\nsupersedes:\n  - \"[[adr-001-legacy]]\"\ntags:\n  - storage\n  - rag\n---\n# Decision\nAdopt SQLite WAL with [[graph-architecture]] for zero-drift ACID storage.\n",
+            "---\ntitle: ADR-002 Unified SQLite WAL\ntype: adr\nstatus: active\ndomain: storage\nlibrary: sqlite\nsupersedes:\n  - \"[[adr-001-legacy]]\"\ntags:\n  - storage\n  - rag\n---\n# Decision\nAdopt SQLite WAL with [[graph-architecture]] for zero-drift ACID storage.\n",
         )
         .unwrap();
         std::fs::write(
             dir.path().join("wiki/graph-architecture.md"),
-            "---\ntitle: Graph Architecture\ntype: spec\nstatus: active\ntags:\n  - graph\n---\n# CSR Graph\nLock-free ArcSwap FrozenCsr powers PersonalizedPageRank over [[repos/core/ppr.rs]].\n",
+            "---\ntitle: Graph Architecture\ntype: spec\nstatus: active\ndomain: graph\ntags:\n  - graph\n---\n# CSR Graph\nLock-free ArcSwap FrozenCsr powers PersonalizedPageRank in [[ppr-algorithm]].\n",
         )
         .unwrap();
-        std::fs::create_dir_all(dir.path().join("repos/core")).unwrap();
         std::fs::write(
-            dir.path().join("repos/core/ppr.rs"),
-            "pub fn run_personalized_pagerank(seed: u32) -> f32 {\n    hub_degree_penalty(seed)\n}\nfn hub_degree_penalty(node: u32) -> f32 { 1.0 / ((node + 1) as f32).powf(0.6) }\n",
+            dir.path().join("wiki/ppr-algorithm.md"),
+            "---\ntitle: PPR Algorithm Spec\ntype: spec\nstatus: active\ndomain: graph\n---\n# Personalized PageRank\nApplies hub_degree_penalty scaling `1 / deg(v)^0.6` on CSR transitions.\n",
         )
         .unwrap();
 
@@ -1599,28 +1739,36 @@ mod tests {
         assert_eq!(summary.docs_indexed, 4);
         assert!(summary.chunks_embedded >= 4);
 
-        // 1. Stage 0 exact symbol bypass
-        let sym_q = engine
-            .kb_query(&QueryRequest {
-                query: "run_personalized_pagerank".into(),
-                ..Default::default()
-            })
+        // 1. Stage 0 exact path & wikilink bypass
+        let exact_q = engine
+            .kb_query(
+                &QueryRequest {
+                    query: "[[ppr-algorithm]]".into(),
+                    ..Default::default()
+                },
+                CallerContext::McpAgent,
+            )
             .await
             .unwrap();
-        assert_eq!(sym_q.meta.tier, "tier0_exact");
-        assert_eq!(sym_q.hits[0].path, "repos/core/ppr.rs");
-        assert!(!sym_q.frontier.lsp_hints.is_empty());
+        assert_eq!(exact_q.meta.tier, "tier0_exact");
+        assert_eq!(exact_q.hits[0].path, "wiki/ppr-algorithm.md");
 
-        // 2. Multi-hop query connecting ADR-002 -> graph-architecture -> ppr.rs
+        // 2. Multi-hop query connecting ADR-002 -> graph-architecture -> ppr-algorithm + taxonomy filter
         let mh = engine
-            .kb_query(&QueryRequest {
-                query: "Unified SQLite WAL PersonalizedPageRank".into(),
-                max_hops: 2,
-                ..Default::default()
-            })
+            .kb_query(
+                &QueryRequest {
+                    query: "Unified SQLite WAL PersonalizedPageRank".into(),
+                    max_hops: 2,
+                    domain: Some("storage".into()),
+                    library: Some("sqlite".into()),
+                    ..Default::default()
+                },
+                CallerContext::McpAgent,
+            )
             .await
             .unwrap();
         assert!(!mh.hits.is_empty());
+        assert!(mh.hits.iter().all(|h| h.path == "wiki/adr-002-sqlite.md"));
         assert!(mh.meta.cloud_rtts <= 3);
 
         // 3. Temporal conflict detection surfaces superseded ADR-001
@@ -1658,7 +1806,10 @@ mod tests {
                     title: Some("Untrusted Blog".into()),
                     privacy: None,
                     tags: vec![],
-                    repo: None,
+                    domain: Some("security".into()),
+                    scope: None,
+                    library: None,
+                    version_range: None,
                 },
                 true,
             )
@@ -1697,36 +1848,44 @@ mod tests {
 
         // 1. Empty query and adversarial FTS5 syntax punctuation must never panic or error
         let empty = engine
-            .kb_query(&QueryRequest {
-                query: "".into(),
-                mode: kb_core::QueryMode::Lexical,
-                ..Default::default()
-            })
+            .kb_query(
+                &QueryRequest {
+                    query: "".into(),
+                    mode: kb_core::QueryMode::Lexical,
+                    ..Default::default()
+                },
+                CallerContext::McpAgent,
+            )
             .await
             .unwrap();
         assert!(empty.hits.is_empty());
 
         let weird = engine
-            .kb_query(&QueryRequest {
-                query: "\"foo\" (bar) * AND OR NOT ::: -> [[]]".into(),
-                mode: kb_core::QueryMode::Hybrid,
-                subqueries: vec!["Prepay HTTP 402".into()],
-                ..Default::default()
-            })
+            .kb_query(
+                &QueryRequest {
+                    query: "\"foo\" (bar) * AND OR NOT ::: -> [[]]".into(),
+                    mode: kb_core::QueryMode::Hybrid,
+                    subqueries: vec!["Prepay HTTP 402".into()],
+                    ..Default::default()
+                },
+                CallerContext::McpAgent,
+            )
             .await
             .unwrap();
         assert!(weird.frontier.ppr_next.len() <= 5);
         assert!(weird.frontier.l1_toc.len() <= 5);
-        assert!(weird.frontier.lsp_hints.len() <= 4);
 
         // 2. PageIndex L1 tree mode routes directly to Billing Circuit Breaker section
         let tree_res = engine
-            .kb_query(&QueryRequest {
-                query: "Billing Circuit Breaker".into(),
-                mode: kb_core::QueryMode::Tree,
-                local_only: true,
-                ..Default::default()
-            })
+            .kb_query(
+                &QueryRequest {
+                    query: "Billing Circuit Breaker".into(),
+                    mode: kb_core::QueryMode::Tree,
+                    local_only: true,
+                    ..Default::default()
+                },
+                CallerContext::McpAgent,
+            )
             .await
             .unwrap();
         assert_eq!(tree_res.meta.tier, "tier1_pageindex_tree");
@@ -1763,7 +1922,10 @@ mod tests {
                     valid_until: None,
                     supersedes: None,
                     depends_on: None,
-                    repo: None,
+                    domain: None,
+                    scope: None,
+                    library: None,
+                    version_range: None,
                     source_url: None,
                 },
                 true,
@@ -1791,7 +1953,10 @@ mod tests {
                     valid_until: None,
                     supersedes: None,
                     depends_on: None,
-                    repo: None,
+                    domain: Some("billing".into()),
+                    scope: None,
+                    library: None,
+                    version_range: None,
                     source_url: None,
                 },
                 true,
@@ -1821,7 +1986,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn security_filters_scip_persistence_and_shadow_calibration() {
+    async fn security_filters_and_frontmatter_invariants() {
         let dir = TempDir::new().unwrap();
         let mut cfg = BrainEngine::init_vault(dir.path()).unwrap();
         cfg.cloud.enabled = false;
@@ -1847,15 +2012,18 @@ mod tests {
 
         // PPR hop-1/hop-2 MUST NOT leak proposed/ or untrusted_external docs when filtered!
         let res = engine
-            .kb_query(&QueryRequest {
-                query: "Hub".into(),
-                mode: kb_core::QueryMode::Hybrid,
-                max_hops: 2,
-                trust_filter: Some("trusted_local".into()),
-                include_proposed: false,
-                local_only: true,
-                ..Default::default()
-            })
+            .kb_query(
+                &QueryRequest {
+                    query: "Hub".into(),
+                    mode: kb_core::QueryMode::Hybrid,
+                    max_hops: 2,
+                    trust_filter: Some("trusted_local".into()),
+                    include_proposed: false,
+                    local_only: true,
+                    ..Default::default()
+                },
+                CallerContext::McpAgent,
+            )
             .await
             .unwrap();
         assert!(
@@ -1867,12 +2035,15 @@ mod tests {
 
         // Stage 0 exact path/wikilink MUST also respect include_proposed=false!
         let stage0_prop = engine
-            .kb_query(&QueryRequest {
-                query: "proposed/secret-draft.md".into(),
-                include_proposed: false,
-                local_only: true,
-                ..Default::default()
-            })
+            .kb_query(
+                &QueryRequest {
+                    query: "proposed/secret-draft.md".into(),
+                    include_proposed: false,
+                    local_only: true,
+                    ..Default::default()
+                },
+                CallerContext::McpAgent,
+            )
             .await
             .unwrap();
         assert!(
@@ -1884,11 +2055,14 @@ mod tests {
 
         // Malformed as_of returns BAD_REQUEST instead of silently ignoring
         let bad_date = engine
-            .kb_query(&QueryRequest {
-                query: "Hub".into(),
-                as_of: Some("not-a-date".into()),
-                ..Default::default()
-            })
+            .kb_query(
+                &QueryRequest {
+                    query: "Hub".into(),
+                    as_of: Some("not-a-date".into()),
+                    ..Default::default()
+                },
+                CallerContext::McpAgent,
+            )
             .await
             .unwrap_err();
         assert_eq!(bad_date.code(), "BAD_REQUEST");
@@ -1914,7 +2088,10 @@ mod tests {
                     valid_until: None,
                     supersedes: None,
                     depends_on: None,
-                    repo: None,
+                    domain: None,
+                    scope: None,
+                    library: None,
+                    version_range: None,
                     source_url: None,
                 },
                 true,
@@ -1946,7 +2123,10 @@ mod tests {
                     valid_until: None,
                     supersedes: None,
                     depends_on: None,
-                    repo: None,
+                    domain: Some("architecture".into()),
+                    scope: None,
+                    library: None,
+                    version_range: None,
                     source_url: None,
                 },
                 true,
@@ -1956,38 +2136,21 @@ mod tests {
         let written = std::fs::read_to_string(dir.path().join(&created.path)).unwrap();
         assert_eq!(written.matches("\n---\n").count(), 1);
         assert!(written.contains("Body line."));
-
-        // 4. import_scip_json MUST persist durably across BrainEngine restart!
-        let scip_file = dir.path().join("scip.json");
-        std::fs::write(
-            &scip_file,
-            r#"[{"src_symbol":"AlphaFn","dst_symbol":"BetaFn","kind":"calls"}]"#,
-        )
-        .unwrap();
-        assert_eq!(engine.import_scip_json(&scip_file).unwrap(), 1);
-        drop(engine);
-
-        let engine_reopened = BrainEngine::open(cfg, true).unwrap();
-        let expanded = engine_reopened
-            .kb_graph(&GraphRequest {
-                seed_ids: vec!["AlphaFn".into()],
-                direction: "out".into(),
-                edge_types: vec!["calls".into()],
-                hops: 1,
-                as_of: None,
-            })
-            .unwrap();
-        assert_eq!(expanded.edges.len(), 1);
-        assert_eq!(expanded.edges[0].dst, "sym:BetaFn");
+        assert!(written.contains("domain: architecture"));
     }
 
     #[tokio::test]
-    async fn git_cochange_and_synonymy_edges_persist_across_restarts_without_duplication() {
+    async fn git_cochange_is_gated_by_default_and_persists_when_enabled() {
         let dir = TempDir::new().unwrap();
         let mut cfg = BrainEngine::init_vault(dir.path()).unwrap();
         cfg.cloud.enabled = false;
+        assert!(
+            !cfg.storage.enable_git_cochange,
+            "enable_git_cochange must default to false"
+        );
 
-        // Create two co-changed notes across 2 git commits + a canonical claim for entity synonymy
+        // Create two co-changed public notes + a secret & proposed note across 2 git commits
+        std::fs::create_dir_all(dir.path().join("secrets")).unwrap();
         std::fs::write(
             dir.path().join("wiki/alpha.md"),
             "---\ntitle: Alpha\nstatus: active\n---\n# Alpha\nRevision 1.\n",
@@ -1996,6 +2159,16 @@ mod tests {
         std::fs::write(
             dir.path().join("wiki/beta.md"),
             "---\ntitle: Beta\nstatus: active\n---\n# Beta\nRevision 1.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("secrets/cochange-secret.md"),
+            "---\ntitle: Secret Cochange\nstatus: active\n---\n# Secret\nRevision 1.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("proposed/cochange-draft.md"),
+            "---\ntitle: Proposed Cochange\nstatus: proposed\n---\n# Draft\nRevision 1.\n",
         )
         .unwrap();
         std::fs::write(
@@ -2028,7 +2201,13 @@ mod tests {
         git(&["init"]);
         git(&["config", "user.email", "test@example.com"]);
         git(&["config", "user.name", "Test User"]);
-        git(&["add", "wiki/alpha.md", "wiki/beta.md"]);
+        git(&[
+            "add",
+            "wiki/alpha.md",
+            "wiki/beta.md",
+            "secrets/cochange-secret.md",
+            "proposed/cochange-draft.md",
+        ]);
         git(&["commit", "-m", "cochange 1"]);
 
         std::fs::write(
@@ -2041,14 +2220,38 @@ mod tests {
             "---\ntitle: Beta\nstatus: active\n---\n# Beta\nRevision 2.\n",
         )
         .unwrap();
-        git(&["add", "wiki/alpha.md", "wiki/beta.md"]);
+        std::fs::write(
+            dir.path().join("secrets/cochange-secret.md"),
+            "---\ntitle: Secret Cochange\nstatus: active\n---\n# Secret\nRevision 2.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("proposed/cochange-draft.md"),
+            "---\ntitle: Proposed Cochange\nstatus: proposed\n---\n# Draft\nRevision 2.\n",
+        )
+        .unwrap();
+        git(&[
+            "add",
+            "wiki/alpha.md",
+            "wiki/beta.md",
+            "secrets/cochange-secret.md",
+            "proposed/cochange-draft.md",
+        ]);
         git(&["commit", "-m", "cochange 2"]);
 
+        // With default `enable_git_cochange == false`, 0 git cochange edges are mined!
+        let default_engine = BrainEngine::open(cfg.clone(), true).unwrap();
+        let s0 = default_engine.reindex_all().await.unwrap();
+        assert_eq!(s0.git_cochange_edges, 0);
+        drop(default_engine);
+
+        // Now enable `enable_git_cochange = true`: only public alpha <-> beta edge is mined!
+        cfg.storage.enable_git_cochange = true;
         let engine = BrainEngine::open(cfg.clone(), true).unwrap();
         let s1 = engine.reindex_all().await.unwrap();
-        assert!(
-            s1.git_cochange_edges >= 1,
-            "expected >=1 git_cochange edge, got {}",
+        assert_eq!(
+            s1.git_cochange_edges, 1,
+            "expected ONLY 1 public git_cochange edge (excluding secrets/ and proposed/), got {}",
             s1.git_cochange_edges
         );
         assert!(
@@ -2165,6 +2368,12 @@ mod tests {
                 })
             }
         }
+        // Write a fresh unembedded note so failing Ollama embedder runs cleanly despite Merkle CDC
+        std::fs::write(
+            dir.path().join("wiki/force-embed-fail.md"),
+            "---\ntitle: Force Embed Fail\nstatus: active\n---\n# Fail\nTriggers embedder 404 during reindex.\n",
+        )
+        .unwrap();
         let mut failing_engine = BrainEngine::open(cfg.clone(), true).unwrap();
         Arc::get_mut(&mut failing_engine).unwrap().embedder = EmbedderBackend::Ollama(Arc::new(
             OllamaEmbedder::new(cfg.embedder.clone())
@@ -2250,7 +2459,10 @@ mod tests {
             valid_until: None,
             supersedes: None,
             depends_on: None,
-            repo: None,
+            domain: None,
+            scope: None,
+            library: None,
+            version_range: None,
             source_url: None,
         };
 
@@ -2455,7 +2667,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn p0_ingest_hardening_allowlist_privacy_provenance_and_repo_snapshot() {
+    async fn p0_ingest_hardening_allowlist_privacy_provenance_and_rejects_repo_snapshot() {
         let dir = TempDir::new().unwrap();
         let host_dir = TempDir::new().unwrap();
         let host_secret_dir = host_dir.path().join("secrets");
@@ -2481,7 +2693,10 @@ mod tests {
                     title: None,
                     privacy: None,
                     tags: vec![],
-                    repo: None,
+                    domain: None,
+                    scope: None,
+                    library: None,
+                    version_range: None,
                 },
                 true,
             )
@@ -2489,25 +2704,30 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), "POLICY_PRIVACY_BLOCKED");
 
-        // 2. MCP kb_ingest with repo_snapshot is REJECTED!
-        let err = engine
-            .kb_ingest(
-                &IngestRequest {
-                    source_kind: "repo_snapshot".into(),
-                    target_name: "core/evil.rs".into(),
-                    content: Some("pub fn evil() {}".into()),
-                    source_path: None,
-                    source_url: None,
-                    title: None,
-                    privacy: None,
-                    tags: vec![],
-                    repo: None,
-                },
-                true,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), "INVALID_PATH");
+        // 2. Removed `repo_snapshot` source_kind is REJECTED cleanly for both MCP and CLI!
+        for is_mcp in [true, false] {
+            let err = engine
+                .kb_ingest(
+                    &IngestRequest {
+                        source_kind: "repo_snapshot".into(),
+                        target_name: "core/evil.rs".into(),
+                        content: Some("pub fn evil() {}".into()),
+                        source_path: None,
+                        source_url: None,
+                        title: None,
+                        privacy: None,
+                        tags: vec![],
+                        domain: None,
+                        scope: None,
+                        library: None,
+                        version_range: None,
+                    },
+                    is_mcp,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "BAD_REQUEST");
+        }
 
         // 3. When host_dir is explicitly allowlisted, symlinked/external secrets are fenced LocalOnly
         //    and local_file landing in raw/ is ALWAYS locked to UntrustedExternal!
@@ -2533,7 +2753,10 @@ mod tests {
                     title: Some("Imported Public".into()),
                     privacy: None,
                     tags: vec![],
-                    repo: None,
+                    domain: Some("research".into()),
+                    scope: Some("external".into()),
+                    library: Some("sqlite".into()),
+                    version_range: Some(">=3.45".into()),
                 },
                 true,
             )
@@ -2546,6 +2769,10 @@ mod tests {
             .unwrap();
         assert_eq!(pub_doc.trust_tier, TrustTier::UntrustedExternal);
         assert_eq!(pub_doc.privacy, PrivacyLevel::Standard);
+        assert_eq!(pub_doc.domain.as_deref(), Some("research"));
+        assert_eq!(pub_doc.scope.as_deref(), Some("external"));
+        assert_eq!(pub_doc.library.as_deref(), Some("sqlite"));
+        assert_eq!(pub_doc.version_range.as_deref(), Some(">=3.45"));
 
         #[cfg(unix)]
         {
@@ -2560,7 +2787,10 @@ mod tests {
                         title: Some("Imported Secret".into()),
                         privacy: Some("standard".into()),
                         tags: vec![],
-                        repo: None,
+                        domain: None,
+                        scope: None,
+                        library: None,
+                        version_range: None,
                     },
                     true,
                 )
@@ -2575,34 +2805,35 @@ mod tests {
             assert_eq!(sec_doc.trust_tier, TrustTier::UntrustedExternal);
         }
 
-        // 4. CLI repo_snapshot with source_url lands in raw/repos/, stays UntrustedExternal across reindex,
-        //    and emits ZERO lsp_hints!
-        let ext_code = engine_allow
+        // 4. Web clip with source_url lands in raw/, stays UntrustedExternal across `rm index.db && reindex`
+        let ext_doc = engine_allow
             .kb_ingest(
                 &IngestRequest {
-                    source_kind: "repo_snapshot".into(),
-                    target_name: "extlib/solver.rs".into(),
-                    content: Some("pub fn external_untrusted_solver() -> usize { 42 }\n".into()),
+                    source_kind: "web_clip".into(),
+                    target_name: "extlib-spec".into(),
+                    content: Some("# External Spec\nexternal_untrusted_solver specification details.\n".into()),
                     source_path: None,
-                    source_url: Some("https://github.com/untrusted/extlib".into()),
-                    title: None,
+                    source_url: Some("https://example.com/extlib-spec".into()),
+                    title: Some("External Spec".into()),
                     privacy: None,
                     tags: vec![],
-                    repo: Some("extlib".into()),
+                    domain: Some("specs".into()),
+                    scope: None,
+                    library: Some("extlib".into()),
+                    version_range: None,
                 },
                 false,
             )
             .await
             .unwrap();
-        assert_eq!(ext_code.path, "raw/repos/extlib/solver.rs");
-        let code_doc = engine_allow
+        assert_eq!(ext_doc.path, "raw/extlib-spec.md");
+        let stored_ext = engine_allow
             .store
-            .get_document(&ext_code.path)
+            .get_document(&ext_doc.path)
             .unwrap()
             .unwrap();
-        assert_eq!(code_doc.trust_tier, TrustTier::UntrustedExternal);
+        assert_eq!(stored_ext.trust_tier, TrustTier::UntrustedExternal);
 
-        // Survives `rm .kb/index.db && reindex` from scratch and emits zero lsp_hints
         drop(engine_allow);
         std::fs::remove_file(dir.path().join(".kb/index.db")).unwrap();
         let mut cfg_reopen = cfg.clone();
@@ -2612,30 +2843,24 @@ mod tests {
         assert_eq!(
             engine_reopen
                 .store
-                .get_document("raw/repos/extlib/solver.rs")
+                .get_document("raw/extlib-spec.md")
                 .unwrap()
                 .unwrap()
                 .trust_tier,
             TrustTier::UntrustedExternal
         );
         let q = engine_reopen
-            .kb_query(&QueryRequest {
-                query: "external_untrusted_solver".into(),
-                local_only: true,
-                ..Default::default()
-            })
+            .kb_query(
+                &QueryRequest {
+                    query: "external_untrusted_solver".into(),
+                    local_only: true,
+                    ..Default::default()
+                },
+                CallerContext::McpAgent,
+            )
             .await
             .unwrap();
-        assert!(
-            q.hits
-                .iter()
-                .any(|h| h.path == "raw/repos/extlib/solver.rs")
-        );
-        assert!(
-            q.frontier.lsp_hints.is_empty(),
-            "untrusted_external code must NEVER emit lsp_hints: {:?}",
-            q.frontier.lsp_hints
-        );
+        assert!(q.hits.iter().any(|h| h.path == "raw/extlib-spec.md"));
     }
 
     #[tokio::test]
@@ -2945,24 +3170,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn p0_review_remediation_kb_graph_blocks_path_none_secret_entities_symbols_and_conflicts()
-    {
+    async fn p0_review_remediation_kb_graph_blocks_path_none_secret_entities_and_conflicts() {
         let dir = TempDir::new().unwrap();
         let mut cfg = BrainEngine::init_vault(dir.path()).unwrap();
         cfg.cloud.enabled = false;
-        std::fs::create_dir_all(dir.path().join("repos/core")).unwrap();
         std::fs::create_dir_all(dir.path().join("secrets")).unwrap();
 
-        std::fs::write(
-            dir.path().join("repos/core/main.rs"),
-            "pub fn run() { public_helper(); }\npub fn public_helper() {}\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("secrets/creds.rs"),
-            "pub fn run() { unlock_hsm_master_key(); }\n",
-        )
-        .unwrap();
         std::fs::write(
             dir.path().join("secrets/vault-keys.md"),
             "---\ntitle: Vault Keys\nstatus: deprecated\n---\n# Keys\nVaultMasterKey uses RootHsmKey.\n",
@@ -2987,7 +3200,7 @@ mod tests {
         let engine = BrainEngine::open(cfg, true).unwrap();
         engine.reindex_all().await.unwrap();
 
-        // Also inject a secret claim edge directly into graph to test path: None Entity blocking
+        // Inject a secret claim edge directly into graph to test path: None Entity blocking
         let secret_claim_edges = vec![kb_store::GraphEdgeInput {
             src_key: "ent:vaultmasterkey".into(),
             src_kind: kb_store::NodeKind::Entity,
@@ -3007,40 +3220,7 @@ mod tests {
             .graph
             .apply_doc_delta("secrets/vault-keys.md", secret_claim_edges);
 
-        // 1. Shared symbol `sym:run` MUST traverse repos/core/main.rs -> public_helper,
-        //    and MUST NOT traverse secrets/creds.rs -> unlock_hsm_master_key!
-        let sym_exp = engine
-            .kb_graph(&GraphRequest {
-                seed_ids: vec!["sym:run".into()],
-                direction: "out".into(),
-                edge_types: vec!["calls".into()],
-                hops: 1,
-                as_of: None,
-            })
-            .unwrap();
-        assert!(sym_exp.nodes.iter().any(|n| n.key == "sym:public_helper"));
-        assert!(
-            !sym_exp
-                .nodes
-                .iter()
-                .any(|n| n.key == "sym:unlock_hsm_master_key"),
-            "kb_graph leaked secret symbol via shared caller edge: {:?}",
-            sym_exp.nodes
-        );
-
-        // 2. Direct seed of secret path: None symbol or entity MUST return empty!
-        let direct_sym = engine
-            .kb_graph(&GraphRequest {
-                seed_ids: vec!["sym:unlock_hsm_master_key".into()],
-                direction: "both".into(),
-                edge_types: vec![],
-                hops: 1,
-                as_of: None,
-            })
-            .unwrap();
-        assert!(direct_sym.nodes.is_empty());
-        assert!(direct_sym.edges.is_empty());
-
+        // 1. Direct seed of secret path: None entity MUST return empty!
         let direct_ent = engine
             .kb_graph(&GraphRequest {
                 seed_ids: vec!["ent:vaultmasterkey".into()],
@@ -3053,7 +3233,7 @@ mod tests {
         assert!(direct_ent.nodes.is_empty());
         assert!(direct_ent.edges.is_empty());
 
-        // 3. Public entity still expands cleanly
+        // 2. Public entity still expands cleanly
         let pub_ent = engine
             .kb_graph(&GraphRequest {
                 seed_ids: vec!["ent:publicengine".into()],
@@ -3065,7 +3245,7 @@ mod tests {
             .unwrap();
         assert!(pub_ent.nodes.iter().any(|n| n.key == "ent:publicengine"));
 
-        // 4. kb_admin(action="conflicts") excludes secrets/ and proposed/ conflicts
+        // 3. kb_admin(action="conflicts") excludes secrets/ and proposed/ conflicts
         let conflicts = engine
             .kb_admin(&AdminRequest {
                 action: "conflicts".into(),
@@ -3209,7 +3389,10 @@ mod tests {
                     title: None,
                     privacy: None,
                     tags: vec![],
-                    repo: None,
+                    domain: None,
+                    scope: None,
+                    library: None,
+                    version_range: None,
                 },
                 true,
             )
@@ -3221,26 +3404,6 @@ mod tests {
             .unwrap()
             .expect("ingested doc");
         assert_eq!(doc.privacy, PrivacyLevel::LocalOnly);
-
-        // CLI repo_snapshot with privacy=local_only outside .kb/local_only.ignore MUST fail closed
-        let cli_priv_err = engine
-            .kb_ingest(
-                &IngestRequest {
-                    source_kind: "repo_snapshot".into(),
-                    target_name: "core/secret.rs".into(),
-                    content: Some("pub fn s() {}".into()),
-                    source_path: None,
-                    source_url: None,
-                    title: None,
-                    privacy: Some("local_only".into()),
-                    tags: vec![],
-                    repo: Some("core".into()),
-                },
-                false,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(cli_priv_err.code(), "POLICY_PRIVACY_BLOCKED");
 
         // Concurrent non-CAS kb_write(action="append") calls MUST serialize with zero lost updates
         std::fs::write(
@@ -3271,7 +3434,10 @@ mod tests {
                         valid_until: None,
                         supersedes: None,
                         depends_on: None,
-                        repo: None,
+                        domain: None,
+                        scope: None,
+                        library: None,
+                        version_range: None,
                         source_url: None,
                     },
                     true,
@@ -3290,5 +3456,612 @@ mod tests {
                 "lost concurrent kb_write append line-{i} in:\n{log_body}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn p0_mcp_kb_query_blocks_static_and_live_local_only_ignore_race_and_reconciles_db() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = BrainEngine::init_vault(dir.path()).unwrap();
+        cfg.cloud.enabled = false;
+
+        std::fs::create_dir_all(dir.path().join("secrets")).unwrap();
+        std::fs::create_dir_all(dir.path().join("wiki/confidential")).unwrap();
+
+        // 1. Static built-in fenced secret doc
+        std::fs::write(
+            dir.path().join("secrets/static-api-key.md"),
+            "---\ntitle: Static API Keys\nstatus: active\n---\n# Static Keys\nSTATIC_SECRET_TOKEN_ALPHA_111 production credentials.\n",
+        )
+        .unwrap();
+        // 2. Frontmatter `privacy: local_only` doc
+        std::fs::write(
+            dir.path().join("wiki/fm-local-only.md"),
+            "---\ntitle: Frontmatter Secret\nstatus: deprecated\nprivacy: local_only\n---\n# FM Private\nFRONTMATTER_SECRET_BETA_222 private diary.\n",
+        )
+        .unwrap();
+        // 3. Initially public doc that will be added to `.kb/local_only.ignore` LIVE without reindexing!
+        std::fs::write(
+            dir.path().join("wiki/confidential/live-race-doc.md"),
+            "---\ntitle: Live Race Doc\nstatus: deprecated\n---\n# Confidential Strategy\nLIVE_RACE_TOKEN_GAMMA_333 acquisition strategy details.\n",
+        )
+        .unwrap();
+        // 4. Permanently public doc
+        std::fs::write(
+            dir.path().join("wiki/public-guide.md"),
+            "---\ntitle: Public Guide\nstatus: active\n---\n# Public Architecture\nPUBLIC_GUIDE_DELTA_444 references [[wiki/confidential/live-race-doc]] and [[secrets/static-api-key]].\n",
+        )
+        .unwrap();
+
+        let engine = BrainEngine::open(cfg.clone(), true).unwrap();
+        engine.reindex_all().await.unwrap();
+
+        // Verify initially `wiki/confidential/live-race-doc.md` IS indexed as Standard and visible to MCP
+        assert_eq!(
+            engine
+                .store
+                .get_document("wiki/confidential/live-race-doc.md")
+                .unwrap()
+                .unwrap()
+                .privacy,
+            PrivacyLevel::Standard
+        );
+        let before_edit = engine
+            .kb_query(
+                &QueryRequest {
+                    query: "LIVE_RACE_TOKEN_GAMMA_333".into(),
+                    mode: kb_core::QueryMode::Hybrid,
+                    local_only: true,
+                    ..Default::default()
+                },
+                CallerContext::McpAgent,
+            )
+            .await
+            .unwrap();
+        assert!(
+            before_edit
+                .hits
+                .iter()
+                .any(|h| h.path == "wiki/confidential/live-race-doc.md"),
+            "doc should be visible before being added to .kb/local_only.ignore"
+        );
+
+        // Static check: MCP MUST get 0 hits for BOTH `secrets/static-api-key.md` and `wiki/fm-local-only.md`
+        // across ALL query modes (Auto/Stage0, Lexical, Hybrid, Tree)!
+        for (q, mode) in [
+            ("secrets/static-api-key.md", kb_core::QueryMode::Auto),
+            ("[[fm-local-only]]", kb_core::QueryMode::Auto),
+            ("STATIC_SECRET_TOKEN_ALPHA_111", kb_core::QueryMode::Lexical),
+            ("STATIC_SECRET_TOKEN_ALPHA_111", kb_core::QueryMode::Hybrid),
+            ("Static Keys", kb_core::QueryMode::Tree),
+            ("FRONTMATTER_SECRET_BETA_222", kb_core::QueryMode::Lexical),
+            ("FRONTMATTER_SECRET_BETA_222", kb_core::QueryMode::Hybrid),
+            ("FM Private", kb_core::QueryMode::Tree),
+        ] {
+            let res = engine
+                .kb_query(
+                    &QueryRequest {
+                        query: q.into(),
+                        mode,
+                        local_only: true,
+                        ..Default::default()
+                    },
+                    CallerContext::McpAgent,
+                )
+                .await
+                .unwrap();
+            assert!(
+                res.hits.iter().all(|h| {
+                    h.path != "secrets/static-api-key.md" && h.path != "wiki/fm-local-only.md"
+                }),
+                "MCP leaked static local_only doc on query=`{q}` mode={mode:?}: {:?}",
+                res.hits
+            );
+            assert!(
+                res.conflicts.iter().all(|c| {
+                    c.path != "secrets/static-api-key.md" && c.path != "wiki/fm-local-only.md"
+                }),
+                "MCP leaked static local_only conflict: {:?}",
+                res.conflicts
+            );
+        }
+
+        // LIVE RACE TEST: Edit `.kb/local_only.ignore` to fence `wiki/confidential/**` WITHOUT reindexing
+        // and WITHOUT calling `reconcile_privacy_fence()` yet!
+        let existing_ignore = std::fs::read_to_string(cfg.local_only_ignore_path()).unwrap();
+        std::fs::write(
+            cfg.local_only_ignore_path(),
+            format!("{existing_ignore}\nwiki/confidential/**\n"),
+        )
+        .unwrap();
+
+        // DB STILL has stale `Standard` privacy (simulating immediate query before FSEvents debounce!)
+        assert_eq!(
+            engine
+                .store
+                .get_document("wiki/confidential/live-race-doc.md")
+                .unwrap()
+                .unwrap()
+                .privacy,
+            PrivacyLevel::Standard
+        );
+
+        // Immediately query via MCP across EVERY mode (Stage 0 exact path, wikilink, Lexical, Hybrid, Tree):
+        // Live disk freshness check + post-filter MUST return 0 hits, 0 conflicts, 0 frontier entries!
+        for (q, mode) in [
+            ("wiki/confidential/live-race-doc.md", kb_core::QueryMode::Auto),
+            ("[[live-race-doc]]", kb_core::QueryMode::Auto),
+            ("LIVE_RACE_TOKEN_GAMMA_333", kb_core::QueryMode::Lexical),
+            ("LIVE_RACE_TOKEN_GAMMA_333", kb_core::QueryMode::Hybrid),
+            ("Confidential Strategy", kb_core::QueryMode::Tree),
+            ("PUBLIC_GUIDE_DELTA_444", kb_core::QueryMode::Hybrid),
+        ] {
+            let res = engine
+                .kb_query(
+                    &QueryRequest {
+                        query: q.into(),
+                        mode,
+                        max_hops: 2,
+                        local_only: true,
+                        ..Default::default()
+                    },
+                    CallerContext::McpAgent,
+                )
+                .await
+                .unwrap();
+            assert!(
+                !res.hits
+                    .iter()
+                    .any(|h| h.path == "wiki/confidential/live-race-doc.md"),
+                "P0 PRIVACY RACE LEAK: MCP returned newly-ignored doc on query=`{q}` mode={mode:?}: {:?}",
+                res.hits
+            );
+            assert!(
+                !res.conflicts
+                    .iter()
+                    .any(|c| c.path == "wiki/confidential/live-race-doc.md"),
+                "P0 PRIVACY RACE LEAK in conflicts: {:?}",
+                res.conflicts
+            );
+            assert!(
+                !res.frontier
+                    .ppr_next
+                    .iter()
+                    .any(|n| n.path.as_deref() == Some("wiki/confidential/live-race-doc.md")),
+                "P0 PRIVACY RACE LEAK in frontier.ppr_next: {:?}",
+                res.frontier.ppr_next
+            );
+        }
+
+        // LocalCli CAN still retrieve both static and newly-fenced docs locally!
+        let cli_res = engine
+            .kb_query(
+                &QueryRequest {
+                    query: "LIVE_RACE_TOKEN_GAMMA_333".into(),
+                    mode: kb_core::QueryMode::Hybrid,
+                    local_only: true,
+                    ..Default::default()
+                },
+                CallerContext::LocalCli,
+            )
+            .await
+            .unwrap();
+        assert!(
+            cli_res
+                .hits
+                .iter()
+                .any(|h| h.path == "wiki/confidential/live-race-doc.md"),
+            "LocalCli must remain able to search local_only docs locally"
+        );
+
+        // Now run `reconcile_privacy_fence()` and verify SQLite (`documents`, `chunks`, `vec_chunks`)
+        // is upgraded to `PrivacyLevel::LocalOnly`!
+        let sweep = engine.reconcile_privacy_fence().unwrap();
+        assert_eq!(
+            sweep.upgraded_to_local_only,
+            vec!["wiki/confidential/live-race-doc.md".to_string()]
+        );
+        assert_eq!(
+            engine
+                .store
+                .get_document("wiki/confidential/live-race-doc.md")
+                .unwrap()
+                .unwrap()
+                .privacy,
+            PrivacyLevel::LocalOnly
+        );
+        let doc = engine
+            .store
+            .get_document("wiki/confidential/live-race-doc.md")
+            .unwrap()
+            .unwrap();
+        assert!(
+            engine
+                .store
+                .list_doc_chunks(&doc.doc_id)
+                .unwrap()
+                .iter()
+                .all(|c| c.privacy == PrivacyLevel::LocalOnly)
+        );
+
+        // And when `wiki/confidential/**` is removed from `.kb/local_only.ignore`,
+        // `reconcile_privacy_fence()` downgrades it back to `Standard` (since frontmatter is standard),
+        // while keeping `wiki/fm-local-only.md` locked to `LocalOnly`!
+        std::fs::write(cfg.local_only_ignore_path(), existing_ignore).unwrap();
+        let sweep_down = engine.reconcile_privacy_fence().unwrap();
+        assert_eq!(
+            sweep_down.downgraded_to_standard,
+            vec!["wiki/confidential/live-race-doc.md".to_string()]
+        );
+        assert_eq!(
+            engine
+                .store
+                .get_document("wiki/confidential/live-race-doc.md")
+                .unwrap()
+                .unwrap()
+                .privacy,
+            PrivacyLevel::Standard
+        );
+        assert_eq!(
+            engine
+                .store
+                .get_document("wiki/fm-local-only.md")
+                .unwrap()
+                .unwrap()
+                .privacy,
+            PrivacyLevel::LocalOnly
+        );
+    }
+
+    #[tokio::test]
+    async fn background_watcher_reconciles_privacy_fence_automatically_on_ignore_edit() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = BrainEngine::init_vault(dir.path()).unwrap();
+        cfg.cloud.enabled = false;
+        std::fs::create_dir_all(dir.path().join("wiki/hr")).unwrap();
+        std::fs::write(
+            dir.path().join("wiki/hr/compensation.md"),
+            "---\ntitle: Compensation Band\nstatus: active\n---\n# Bands\nExecutive compensation targets.\n",
+        )
+        .unwrap();
+
+        let engine = BrainEngine::open(cfg.clone(), true).unwrap();
+        engine.reindex_all().await.unwrap();
+        assert_eq!(
+            engine
+                .store
+                .get_document("wiki/hr/compensation.md")
+                .unwrap()
+                .unwrap()
+                .privacy,
+            PrivacyLevel::Standard
+        );
+
+        let _watcher = engine.spawn_background_services().unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let existing_ignore = std::fs::read_to_string(cfg.local_only_ignore_path()).unwrap();
+        std::fs::write(
+            cfg.local_only_ignore_path(),
+            format!("{existing_ignore}\nwiki/hr/**\n"),
+        )
+        .unwrap();
+
+        let mut reconciled = false;
+        for _ in 0..80 {
+            if engine
+                .store
+                .get_document("wiki/hr/compensation.md")
+                .unwrap()
+                .is_some_and(|d| d.privacy == PrivacyLevel::LocalOnly)
+            {
+                reconciled = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        engine.shutdown_notify.notify_waiters();
+        assert!(
+            reconciled,
+            "background watcher must reconcile SQLite privacy automatically on .kb/local_only.ignore edit"
+        );
+    }
+
+    #[tokio::test]
+    async fn p0_verifier_remediation_conflict_reason_synonymy_race_git_scrub_and_txt_read() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = BrainEngine::init_vault(dir.path()).unwrap();
+        cfg.cloud.enabled = false;
+        cfg.storage.enable_git_cochange = true;
+
+        // 1. Active doc superseded by a soon-to-be-fenced secret doc, active doc superseded by a
+        //    proposed doc, and deprecated doc superseded by the same secret doc
+        std::fs::write(
+            dir.path().join("wiki/old-plan.md"),
+            "---\ntitle: Old Plan\nstatus: active\n---\n# Old Plan\nOLD_PLAN_ANCHOR_TOKEN legacy roadmap.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("wiki/deprecated-plan.md"),
+            "---\ntitle: Deprecated Plan\nstatus: deprecated\n---\n# Deprecated Plan\nDEPRECATED_PLAN_TOKEN retired roadmap.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("wiki/secret-successor.md"),
+            "---\ntitle: Secret Successor\nstatus: active\nsupersedes:\n  - \"[[wiki/old-plan.md]]\"\n  - \"[[wiki/deprecated-plan.md]]\"\n---\n# Successor\nReplaces old plans.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("wiki/proposed-target.md"),
+            "---\ntitle: Proposed Target\nstatus: active\n---\n# Target\nPROPOSED_TARGET_TOKEN active doc.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("proposed/draft-successor.md"),
+            "---\ntitle: Draft Successor\nstatus: proposed\nsupersedes:\n  - \"[[wiki/proposed-target.md]]\"\n---\n# Draft\nProposed replacement.\n",
+        )
+        .unwrap();
+
+        // 2. Claims doc creating a `_synonymy` edge between `ent:projectblackbird` and
+        //    `ent:project_blackbird`, plus a public hub linking to it (will be fenced live!)
+        std::fs::write(
+            dir.path().join("wiki/claims/blackbird-claims.md"),
+            "---\ntitle: Blackbird Claims\nstatus: active\n---\n# Claims\n- ProjectBlackbird | uses | SecretEngine\n- Project_Blackbird | implements | StealthModule\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("wiki/public-hub-bb.md"),
+            "---\ntitle: Public Hub BB\nstatus: active\n---\n# Hub\nPUBLIC_BB_HUB_TOKEN references [[wiki/claims/blackbird-claims]] and [[wiki/old-plan]].\n",
+        )
+        .unwrap();
+
+        // 3. Git history co-changing `wiki/old-plan.md` with `wiki/secret-successor.md` (2 commits)
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["add", "wiki/old-plan.md", "wiki/secret-successor.md"]);
+        git(&["commit", "-m", "cochange 1"]);
+        std::fs::write(
+            dir.path().join("wiki/old-plan.md"),
+            "---\ntitle: Old Plan\nstatus: active\n---\n# Old Plan\nOLD_PLAN_ANCHOR_TOKEN legacy roadmap v2.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("wiki/secret-successor.md"),
+            "---\ntitle: Secret Successor\nstatus: active\nsupersedes:\n  - \"[[wiki/old-plan.md]]\"\n  - \"[[wiki/deprecated-plan.md]]\"\n---\n# Successor\nReplaces old plans v2.\n",
+        )
+        .unwrap();
+        git(&["add", "wiki/old-plan.md", "wiki/secret-successor.md"]);
+        git(&["commit", "-m", "cochange 2"]);
+
+        let engine = BrainEngine::open(cfg.clone(), true).unwrap();
+        let summary = engine.reindex_all().await.unwrap();
+        assert!(
+            summary.synonymy_edges >= 1,
+            "expected _synonymy edge between ProjectBlackbird and Project_Blackbird"
+        );
+        assert!(
+            summary.git_cochange_edges >= 1,
+            "expected initial _git_cochange edge before fencing"
+        );
+
+        // Sanity: before fencing, `ent:projectblackbird` expands to `ent:project_blackbird` via `_synonymy`
+        let before_syn = engine
+            .kb_graph(&GraphRequest {
+                seed_ids: vec!["ent:projectblackbird".into()],
+                direction: "both".into(),
+                edge_types: vec!["synonymy".into()],
+                hops: 1,
+                as_of: None,
+            })
+            .unwrap();
+        assert!(
+            before_syn
+                .nodes
+                .iter()
+                .any(|n| n.key == "ent:project_blackbird"),
+            "expected synonymy edge before live fence edit: {before_syn:?}"
+        );
+
+        // LIVE RACE: Add `wiki/secret-successor.md` and `wiki/claims/blackbird-claims.md`
+        // to `.kb/local_only.ignore` WITHOUT reindexing or calling `reconcile_privacy_fence()` yet!
+        let base_ignore = std::fs::read_to_string(cfg.local_only_ignore_path()).unwrap();
+        std::fs::write(
+            cfg.local_only_ignore_path(),
+            format!("{base_ignore}\nwiki/secret-successor.md\nwiki/claims/blackbird-claims.md\n"),
+        )
+        .unwrap();
+
+        // Check 1a: `kb_admin(action="conflicts")` MUST NOT leak `wiki/secret-successor.md` or
+        //           `proposed/draft-successor.md` in `superseded_by` OR `reason`, MUST drop active
+        //           docs whose only reason was redacted, and MUST preserve `status=deprecated` on
+        //           `wiki/deprecated-plan.md` with clean reason!
+        let admin_conflicts_val = engine
+            .kb_admin(&AdminRequest {
+                action: "conflicts".into(),
+                job_id: None,
+                as_of: None,
+            })
+            .await
+            .unwrap();
+        let admin_conflicts_str = admin_conflicts_val.to_string();
+        assert!(
+            !admin_conflicts_str.contains("secret-successor.md"),
+            "kb_admin conflicts leaked fenced path in reason/superseded_by: {admin_conflicts_str}"
+        );
+        assert!(
+            !admin_conflicts_str.contains("draft-successor.md"),
+            "kb_admin conflicts leaked proposed/ path in reason/superseded_by: {admin_conflicts_str}"
+        );
+        assert!(
+            !admin_conflicts_str.contains("wiki/old-plan.md"),
+            "active doc whose only conflict reason was redacted must be dropped: {admin_conflicts_str}"
+        );
+        assert!(
+            !admin_conflicts_str.contains("wiki/proposed-target.md"),
+            "active doc superseded only by proposed/ doc must be dropped: {admin_conflicts_str}"
+        );
+        let admin_conflicts: Vec<TemporalConflict> =
+            serde_json::from_value(admin_conflicts_val).unwrap();
+        let dep_cf = admin_conflicts
+            .iter()
+            .find(|c| c.path == "wiki/deprecated-plan.md")
+            .expect("deprecated doc should remain with clean status=deprecated reason");
+        assert_eq!(dep_cf.superseded_by, None);
+        assert_eq!(dep_cf.reason, "status=deprecated");
+
+        // Check 1b: `kb_query` (`McpAgent`) `conflicts[]` MUST ALSO redact/drop cleanly on live race!
+        let q_old = engine
+            .kb_query(
+                &QueryRequest {
+                    query: "OLD_PLAN_ANCHOR_TOKEN".into(),
+                    mode: kb_core::QueryMode::Lexical,
+                    local_only: true,
+                    ..Default::default()
+                },
+                CallerContext::McpAgent,
+            )
+            .await
+            .unwrap();
+        assert!(
+            q_old.hits.iter().any(|h| h.path == "wiki/old-plan.md"),
+            "expected wiki/old-plan.md hit: {:?}",
+            q_old.hits
+        );
+        assert!(
+            !q_old
+                .conflicts
+                .iter()
+                .any(|c| c.path == "wiki/old-plan.md" || c.reason.contains("secret-successor")),
+            "kb_query conflicts[] leaked redacted conflict for old-plan.md: {:?}",
+            q_old.conflicts
+        );
+        let q_dep = engine
+            .kb_query(
+                &QueryRequest {
+                    query: "DEPRECATED_PLAN_TOKEN".into(),
+                    mode: kb_core::QueryMode::Lexical,
+                    local_only: true,
+                    ..Default::default()
+                },
+                CallerContext::McpAgent,
+            )
+            .await
+            .unwrap();
+        assert_eq!(q_dep.conflicts.len(), 1);
+        assert_eq!(q_dep.conflicts[0].superseded_by, None);
+        assert_eq!(q_dep.conflicts[0].reason, "status=deprecated");
+        assert!(!q_dep.conflicts[0].reason.contains("secret-successor"));
+
+        // Check 2a: `kb_graph` MUST NOT let `_synonymy` self-authorize newly-fenced `path: None` entities!
+        let live_syn_graph = engine
+            .kb_graph(&GraphRequest {
+                seed_ids: vec!["ent:projectblackbird".into()],
+                direction: "both".into(),
+                edge_types: vec![],
+                hops: 2,
+                as_of: None,
+            })
+            .unwrap();
+        assert!(
+            live_syn_graph.nodes.is_empty() && live_syn_graph.edges.is_empty(),
+            "P0 LIVE RACE LEAK: _synonymy bypassed entity auth in kb_graph: {live_syn_graph:?}"
+        );
+
+        // Check 2b: `kb_query` `frontier.ppr_next` MUST NOT emit newly-fenced `_synonymy` entities!
+        let q_hub = engine
+            .kb_query(
+                &QueryRequest {
+                    query: "PUBLIC_BB_HUB_TOKEN".into(),
+                    mode: kb_core::QueryMode::Hybrid,
+                    max_hops: 2,
+                    local_only: true,
+                    ..Default::default()
+                },
+                CallerContext::McpAgent,
+            )
+            .await
+            .unwrap();
+        for n in &q_hub.frontier.ppr_next {
+            assert!(
+                !n.node_id.contains("projectblackbird")
+                    && !n.node_id.contains("project_blackbird")
+                    && !n.node_id.contains("secretengine")
+                    && !n.node_id.contains("stealthmodule"),
+                "P0 LIVE RACE LEAK: frontier.ppr_next leaked newly-fenced entity: {n:?}"
+            );
+        }
+
+        // Check 3a: `reconcile_privacy_fence()` MUST scrub `_git_cochange` edges touching fenced docs!
+        let sweep = engine.reconcile_privacy_fence().unwrap();
+        assert!(
+            sweep
+                .upgraded_to_local_only
+                .contains(&"wiki/secret-successor.md".to_string())
+        );
+        let all_edges_after = engine.store.load_all_graph_edges().unwrap();
+        assert!(
+            !all_edges_after.iter().any(|e| {
+                e.source_doc_path.as_deref() == Some("_git_cochange")
+                    && (e.src_path.as_deref() == Some("wiki/secret-successor.md")
+                        || e.dst_path.as_deref() == Some("wiki/secret-successor.md"))
+            }),
+            "reconcile_privacy_fence must scrub _git_cochange edges referencing fenced docs"
+        );
+
+        // Check 3b: Unindexed `.txt` file declaring `privacy: local_only` in frontmatter MUST be
+        //           blocked on MCP `kb_read` (parity with indexer parsing `.txt` via `parse_markdown`)!
+        std::fs::write(
+            dir.path().join("wiki/unindexed-secret.txt"),
+            "---\ntitle: Secret TXT\nprivacy: local_only\n---\nTOP_SECRET_TXT_BODY\n",
+        )
+        .unwrap();
+        let txt_err = engine
+            .kb_read(&ReadRequest {
+                target: "wiki/unindexed-secret.txt".into(),
+                view: ReadView::Full,
+                section: None,
+                line_start: None,
+                line_end: None,
+            })
+            .unwrap_err();
+        assert_eq!(txt_err.code(), "POLICY_PRIVACY_BLOCKED");
+        // Local CLI human read still works
+        let txt_local = engine
+            .kb_read_local(&ReadRequest {
+                target: "wiki/unindexed-secret.txt".into(),
+                view: ReadView::Full,
+                section: None,
+                line_start: None,
+                line_end: None,
+            })
+            .unwrap();
+        assert!(
+            txt_local
+                .content
+                .as_str()
+                .unwrap()
+                .contains("TOP_SECRET_TXT_BODY")
+        );
     }
 }

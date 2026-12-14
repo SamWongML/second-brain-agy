@@ -25,7 +25,7 @@ fn cli_full_vault_lifecycle_promote_stdio_and_bench() {
     assert!(vault.join("raw").is_dir());
     assert!(vault.join("wiki").is_dir());
     assert!(vault.join("proposed").is_dir());
-    assert!(vault.join("repos").is_dir());
+    assert!(!vault.join("repos").exists());
     assert!(vault.join("wiki/_graph_overrides.yaml").is_file());
     assert!(vault.join(".kb/local_only.ignore").is_file());
     let kb_toml = std::fs::read_to_string(vault.join("kb.toml")).unwrap();
@@ -165,30 +165,7 @@ fn cli_full_vault_lifecycle_promote_stdio_and_bench() {
     assert_eq!(rd_json["content"]["status"], "active");
     assert_eq!(rd_json["hash"].as_str().unwrap().len(), 64);
 
-    // 6. kb import-scip
-    let scip_file = vault.join("scip_sample.json");
-    std::fs::write(
-        &scip_file,
-        r#"[{"src_symbol":"GraphSnapshot::run","dst_symbol":"FrozenCsr::out_edges","kind":"calls"}]"#,
-    )
-    .unwrap();
-    let scip = Command::new(kb_bin())
-        .args([
-            "--vault",
-            vault.to_str().unwrap(),
-            "--offline-embedder",
-            "import-scip",
-            scip_file.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        scip.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&scip.stderr)
-    );
-
-    // 7. kb stdio real process pipe test (MCP 2026-07-28 server/discover + tools/list)
+    // 6. kb stdio real process pipe test (MCP 2026-07-28 server/discover + verify_policy + kb_graph wikilink expansion)
     let mut child = Command::new(kb_bin())
         .args([
             "--vault",
@@ -213,10 +190,10 @@ fn cli_full_vault_lifecycle_promote_stdio_and_bench() {
             r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"kb_admin","arguments":{{"action":"verify_policy"}}}}}}"#
         )
         .unwrap();
-        // Verify SCIP edges imported by previous one-shot `kb import-scip` process persisted across restarts!
+        // Verify promoted wikilink edges persisted across process restarts!
         writeln!(
             stdin,
-            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"kb_graph","arguments":{{"seed_ids":["GraphSnapshot::run"],"direction":"out","hops":1}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"kb_graph","arguments":{{"seed_ids":["doc:wiki/index-note.md"],"direction":"out","hops":2}}}}}}"#
         )
         .unwrap();
     }
@@ -235,9 +212,12 @@ fn cli_full_vault_lifecycle_promote_stdio_and_bench() {
     let graph_rpc: serde_json::Value = serde_json::from_str(stdio_lines[2]).unwrap();
     assert_eq!(graph_rpc["result"]["isError"], false);
     let graph_text = graph_rpc["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(graph_text.contains("FrozenCsr::out_edges"));
+    assert!(
+        graph_text.contains("wiki/multihop-rag.md"),
+        "expected promoted wikilink target in kb_graph output: {graph_text}"
+    );
 
-    // 8. kb bench --regression --rerank-ab
+    // 7. kb bench --regression --rerank-ab
     let bench = Command::new(kb_bin())
         .args([
             "--vault",
@@ -261,6 +241,16 @@ fn cli_full_vault_lifecycle_promote_stdio_and_bench() {
     assert_eq!(
         bench_json["storage_graph_regression"]["mcp_schema_union_free_passed"],
         true
+    );
+    assert_eq!(
+        bench_json["storage_graph_regression"]["markdown_ast_zero_bisect_passed"],
+        true
+    );
+    assert!(
+        bench_json["storage_graph_regression"]
+            .get("cast_parse_avg_us")
+            .is_none(),
+        "cast_parse_avg_us must be removed from RegressionBenchReport"
     );
     assert_eq!(bench_json["rerank_ab_30q"]["queries_evaluated"], 30);
     assert!(
@@ -295,7 +285,37 @@ fn cli_daemon_lock_local_read_and_clear_billing_paused_end_to_end() {
     )
     .unwrap();
 
-    // 2. Local human CLI `kb read` CAN read `secrets/api-notes.md` via kb_read_local
+    // 2. Reindex so secrets/api-notes.md is indexed, then verify local human CLI `kb read` AND `kb query` CAN access it
+    let reidx_sec = Command::new(kb_bin())
+        .args([
+            "--vault",
+            vault.to_str().unwrap(),
+            "--offline-embedder",
+            "reindex",
+        ])
+        .output()
+        .unwrap();
+    assert!(reidx_sec.status.success());
+
+    let cli_q_sec = Command::new(kb_bin())
+        .args([
+            "--vault",
+            vault.to_str().unwrap(),
+            "--offline-embedder",
+            "query",
+            "LOCAL_HUMAN_ONLY_SECRET_123",
+            "--mode",
+            "lexical",
+            "--local-only",
+        ])
+        .output()
+        .unwrap();
+    assert!(cli_q_sec.status.success());
+    assert!(
+        String::from_utf8_lossy(&cli_q_sec.stdout).contains("secrets/api-notes.md"),
+        "local CLI `kb query` (LocalCli) must allow local_only docs locally"
+    );
+
     let rd = Command::new(kb_bin())
         .args([
             "--vault",
@@ -377,10 +397,15 @@ fn cli_daemon_lock_local_read_and_clear_billing_paused_end_to_end() {
         )
         .unwrap();
         stdin.flush().unwrap();
-        // Also verify MCP `kb_read` over stdio STILL blocks `secrets/api-notes.md`!
+        // Also verify MCP `kb_read` AND `kb_query` over stdio STILL block `secrets/api-notes.md`!
         writeln!(
             stdin,
             r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"kb_read","arguments":{{"target":"secrets/api-notes.md"}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"kb_query","arguments":{{"query":"LOCAL_HUMAN_ONLY_SECRET_123","mode":"lexical","local_only":true}}}}}}"#
         )
         .unwrap();
         stdin.flush().unwrap();
@@ -448,6 +473,10 @@ fn cli_daemon_lock_local_read_and_clear_billing_paused_end_to_end() {
     assert!(
         stdio_stdout.contains("POLICY_PRIVACY_BLOCKED"),
         "MCP kb_read over stdio must reject secrets/api-notes.md: {stdio_stdout}"
+    );
+    assert!(
+        !stdio_stdout.contains("LOCAL_HUMAN_ONLY_SECRET_123"),
+        "MCP kb_query over stdio MUST NOT leak local_only content: {stdio_stdout}"
     );
 
     // After release: `kb reindex` MUST now succeed!

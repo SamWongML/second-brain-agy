@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use kb_core::{KbConfig, QueryMode, ReadView};
+use kb_core::{CallerContext, KbConfig, QueryMode, ReadView};
 use kb_engine::{
     AdminRequest, BrainEngine, IngestRequest, QueryRequest, ReadRequest, WriteRequest,
 };
@@ -33,7 +33,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Initialize vault layout (raw/, wiki/, proposed/, repos/, kb.toml, _graph_overrides.yaml)
+    /// Initialize vault layout (raw/, wiki/, proposed/, kb.toml, _graph_overrides.yaml)
     Init,
 
     /// Run single-writer daemon + FSEvents watcher + 127.0.0.1 Dual-Era MCP Streamable HTTP server
@@ -48,7 +48,7 @@ enum Commands {
         proxy_url: Option<String>,
     },
 
-    /// Full reindex from canonical Markdown, Tree-sitter cAST, Git co-change, and _graph_overrides.yaml
+    /// Full reindex from canonical Markdown, AST chunking, BLAKE3 Merkle CDC, and _graph_overrides.yaml
     Reindex,
 
     /// Compact in-memory CSR DeltaOverlay and SQLite WAL (TRUNCATE)
@@ -73,6 +73,14 @@ enum Commands {
         token_budget: usize,
         #[arg(long)]
         as_of: Option<String>,
+        #[arg(long)]
+        domain: Option<String>,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        library: Option<String>,
+        #[arg(long)]
+        version_range: Option<String>,
         #[arg(long, default_value_t = false)]
         local_only: bool,
         #[arg(long, default_value_t = false)]
@@ -108,9 +116,17 @@ enum Commands {
         title: Option<String>,
         #[arg(long)]
         status: Option<String>,
+        #[arg(long)]
+        domain: Option<String>,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        library: Option<String>,
+        #[arg(long)]
+        version_range: Option<String>,
     },
 
-    /// Ingest a local file, web clip, PDF text, or repo snapshot into raw/ or repos/
+    /// Ingest a local file, web clip, or PDF text into raw/
     Ingest {
         #[arg(long)]
         source_kind: String,
@@ -126,6 +142,14 @@ enum Commands {
         title: Option<String>,
         #[arg(long)]
         privacy: Option<String>,
+        #[arg(long)]
+        domain: Option<String>,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        library: Option<String>,
+        #[arg(long)]
+        version_range: Option<String>,
     },
 
     /// Show daemon health, index stats, and graph counts
@@ -146,9 +170,6 @@ enum Commands {
 
     /// Run fail-closed policy, billing, FP16, and commercial-license verification
     VerifyPolicy,
-
-    /// Offline import of compiler-exact SCIP JSON symbol/call edges
-    ImportScip { scip_json: PathBuf },
 
     /// Run Phase-0 empirical verification & benchmark harness (host check, SQLite/CSR regression, 30-query A/B)
     Bench {
@@ -319,6 +340,10 @@ async fn main() -> Result<()> {
             limit,
             token_budget,
             as_of,
+            domain,
+            scope,
+            library,
+            version_range,
             local_only,
             include_proposed,
         } => {
@@ -334,17 +359,24 @@ async fn main() -> Result<()> {
                 ),
             };
             let resp = engine
-                .kb_query(&QueryRequest {
-                    query,
-                    mode: parsed_mode,
-                    max_hops,
-                    limit,
-                    token_budget,
-                    as_of,
-                    local_only,
-                    include_proposed,
-                    ..Default::default()
-                })
+                .kb_query(
+                    &QueryRequest {
+                        query,
+                        mode: parsed_mode,
+                        max_hops,
+                        limit,
+                        token_budget,
+                        as_of,
+                        domain,
+                        scope,
+                        library,
+                        version_range,
+                        local_only,
+                        include_proposed,
+                        ..Default::default()
+                    },
+                    CallerContext::LocalCli,
+                )
                 .await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
@@ -386,6 +418,10 @@ async fn main() -> Result<()> {
             if_match_hash,
             title,
             status,
+            domain,
+            scope,
+            library,
+            version_range,
         } => {
             let cfg = KbConfig::load_or_default(&cli.vault)?;
             let _lock = DaemonLock::acquire(&cfg, "write")?;
@@ -410,7 +446,10 @@ async fn main() -> Result<()> {
                         valid_until: None,
                         supersedes: None,
                         depends_on: None,
-                        repo: None,
+                        domain,
+                        scope,
+                        library,
+                        version_range,
                         source_url: None,
                     },
                     false, // Human CLI invocation
@@ -427,6 +466,10 @@ async fn main() -> Result<()> {
             source_url,
             title,
             privacy,
+            domain,
+            scope,
+            library,
+            version_range,
         } => {
             let cfg = KbConfig::load_or_default(&cli.vault)?;
             let _lock = DaemonLock::acquire(&cfg, "ingest")?;
@@ -442,7 +485,10 @@ async fn main() -> Result<()> {
                         title,
                         privacy,
                         tags: vec![],
-                        repo: None,
+                        domain,
+                        scope,
+                        library,
+                        version_range,
                     },
                     false, // Human CLI invocation
                 )
@@ -508,19 +554,6 @@ async fn main() -> Result<()> {
             if !report.passed {
                 std::process::exit(2);
             }
-        }
-
-        Commands::ImportScip { scip_json } => {
-            let cfg = KbConfig::load_or_default(&cli.vault)?;
-            let _lock = DaemonLock::acquire(&cfg, "import-scip")?;
-            let engine = BrainEngine::open(cfg, cli.offline_embedder)?;
-            let count = engine.import_scip_json(&scip_json)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "imported_edges": count
-                }))?
-            );
         }
 
         Commands::Bench {

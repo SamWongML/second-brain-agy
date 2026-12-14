@@ -1,6 +1,6 @@
 //! Local embedding layer targeting installed **Ollama v0.40.21 MLX** running
 //! `EmbeddingGemma 2` (`embeddinggemma-2:270m-q8_0-text`, Apache 2.0) with:
-//! - Official asymmetric task prompts (Notes, Code, Triples)
+//! - Official asymmetric task prompts (Notes, Triples)
 //! - Matryoshka truncation (`512d` / `256d`) + mandatory L2 re-normalization
 //! - Runtime NaN/Inf assertion (preventing raw FP16 overflow corruption)
 //! - Cold-wakeup budget (`wakeup_budget_ms = 3000`)
@@ -25,14 +25,6 @@ pub enum EmbedTask<'a> {
         section: &'a str,
         text: &'a str,
     },
-    CodeQuery {
-        query: &'a str,
-    },
-    CodeDocument {
-        filepath: &'a str,
-        symbol: &'a str,
-        code: &'a str,
-    },
     Triple {
         subject: &'a str,
         predicate: &'a str,
@@ -55,12 +47,6 @@ impl<'a> EmbedTask<'a> {
                     format!("title: {title} > {section} | text: {text}")
                 }
             }
-            Self::CodeQuery { query } => format!("task: code retrieval | query: {query}"),
-            Self::CodeDocument {
-                filepath,
-                symbol,
-                code,
-            } => format!("title: {filepath}::{symbol} | text: {code}"),
             Self::Triple {
                 subject,
                 predicate,
@@ -384,7 +370,7 @@ impl DeterministicHashEmbedder {
     pub fn embed_one(&self, text: &str, target_dim: usize) -> Vec<f32> {
         let dim = target_dim.min(self.dim).max(16);
         let mut acc = vec![0.0f32; dim];
-        let pretok = kb_core::pretokenize_code(text);
+        let pretok = kb_core::tokenize_with_identifiers(text);
         for tok in pretok.split_whitespace() {
             if tok.len() < 2 {
                 continue;
@@ -413,20 +399,22 @@ mod tests {
             "task: search result | query: ppr hops"
         );
         assert_eq!(
-            EmbedTask::CodeQuery {
-                query: "GraphSnapshot"
+            EmbedTask::NoteDocument {
+                title: "Architecture",
+                section: "# Overview",
+                text: "Use WAL mode."
             }
             .format_prompt(),
-            "task: code retrieval | query: GraphSnapshot"
+            "title: Architecture > # Overview | text: Use WAL mode."
         );
         assert_eq!(
-            EmbedTask::CodeDocument {
-                filepath: "src/graph.rs",
-                symbol: "run_ppr",
-                code: "fn run_ppr() {}"
+            EmbedTask::NoteDocument {
+                title: "Architecture",
+                section: "",
+                text: "Use WAL mode."
             }
             .format_prompt(),
-            "title: src/graph.rs::run_ppr | text: fn run_ppr() {}"
+            "title: Architecture | text: Use WAL mode."
         );
         assert_eq!(
             EmbedTask::Triple {

@@ -338,8 +338,20 @@ pub fn render_frontmatter(fm: &Frontmatter) -> String {
             FlatYamlValue::List(fm.depends_on.clone()),
         );
     }
-    if let Some(v) = &fm.repo {
-        map.insert("repo".to_string(), FlatYamlValue::String(v.clone()));
+    if let Some(v) = &fm.domain {
+        map.insert("domain".to_string(), FlatYamlValue::String(v.clone()));
+    }
+    if let Some(v) = &fm.scope {
+        map.insert("scope".to_string(), FlatYamlValue::String(v.clone()));
+    }
+    if let Some(v) = &fm.library {
+        map.insert("library".to_string(), FlatYamlValue::String(v.clone()));
+    }
+    if let Some(v) = &fm.version_range {
+        map.insert(
+            "version_range".to_string(),
+            FlatYamlValue::String(v.clone()),
+        );
     }
     if let Some(v) = &fm.source_url {
         map.insert("source_url".to_string(), FlatYamlValue::String(v.clone()));
@@ -367,7 +379,10 @@ pub fn render_frontmatter(fm: &Frontmatter) -> String {
         "valid_until",
         "supersedes",
         "depends_on",
-        "repo",
+        "domain",
+        "scope",
+        "library",
+        "version_range",
         "source_url",
         "created",
         "updated",
@@ -418,14 +433,14 @@ mod tests {
         let doc = "---\ntitle: Original\ntags:\n- rust\n- rag\nstatus: active\n---\nBody\n";
         let mut set = BTreeMap::new();
         set.insert("title".into(), FlatYamlValue::String("Line1\nLine2".into()));
-        set.insert("repo".into(), FlatYamlValue::String("42".into()));
+        set.insert("domain".into(), FlatYamlValue::String("42".into()));
         set.insert("source_url".into(), FlatYamlValue::String("True".into()));
         let updated = patch_frontmatter_lossless(doc, &set, &["tags".to_string()]).unwrap();
         assert!(!updated.contains("- rust"));
         assert!(!updated.contains("- rag"));
         let (fm, body) = parse_frontmatter(&updated).unwrap();
         assert_eq!(fm.title.as_deref(), Some("Line1\nLine2"));
-        assert_eq!(fm.repo.as_deref(), Some("42"));
+        assert_eq!(fm.domain.as_deref(), Some("42"));
         assert_eq!(fm.source_url.as_deref(), Some("True"));
         assert!(fm.tags.is_empty());
         assert_eq!(body, "Body\n");

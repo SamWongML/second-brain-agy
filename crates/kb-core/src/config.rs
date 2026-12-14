@@ -461,6 +461,7 @@ pub struct StorageConfig {
     pub delta_compaction_threshold: usize,
     pub idle_compaction_secs: u64,
     pub synonymy_cosine_threshold: f32,
+    pub enable_git_cochange: bool,
 }
 
 impl Default for StorageConfig {
@@ -470,6 +471,7 @@ impl Default for StorageConfig {
             delta_compaction_threshold: 256,
             idle_compaction_secs: 30,
             synonymy_cosine_threshold: 0.85,
+            enable_git_cochange: false,
         }
     }
 }
@@ -1075,5 +1077,18 @@ mod tests {
             crate::resolve_cloud_api_key_fast(&CloudConfig::default(), Some("  fast-key ")),
             Some("fast-key".to_string())
         );
+    }
+
+    #[test]
+    fn storage_config_git_cochange_defaults_false_and_supports_opt_in() {
+        let def = StorageConfig::default();
+        assert!(!def.enable_git_cochange);
+
+        let parsed_default: KbConfig = toml::from_str("[storage]\n").unwrap();
+        assert!(!parsed_default.storage.enable_git_cochange);
+
+        let parsed_enabled: KbConfig =
+            toml::from_str("[storage]\nenable_git_cochange = true\n").unwrap();
+        assert!(parsed_enabled.storage.enable_git_cochange);
     }
 }

@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+arc-swap.workspace = true
 chrono.workspace = true
 dashmap.workspace = true
 futures.workspace = true
@@ -17,7 +18,6 @@ kb-core.workspace = true
 kb-models.workspace = true
 kb-store.workspace = true
 notify.workspace = true
-ordered-float.workspace = true
 parking_lot.workspace = true
 percent-encoding.workspace = true
 regex.workspace = true

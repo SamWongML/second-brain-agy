@@ -1142,7 +1142,6 @@ mod tests {
             "wiki/_steering.md",
             ".gitignore",
             "repos/core/ppr.rs",
-            "repos/core/README.md",
             "wiki/payload.dylib",
         ] {
             let err = writer

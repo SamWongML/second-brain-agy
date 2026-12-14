@@ -667,7 +667,7 @@ impl LexicalFallbackReranker {
     }
 
     pub fn score(&self, query: &str, candidates: &[LocalCandidate]) -> Vec<LocalRerankScore> {
-        let q_pretok = kb_core::pretokenize_code(query);
+        let q_pretok = kb_core::tokenize_with_identifiers(query);
         let q_toks: HashSet<&str> = q_pretok
             .split_whitespace()
             .filter(|t| t.len() >= 2 && t.chars().any(char::is_alphanumeric))
@@ -676,7 +676,7 @@ impl LexicalFallbackReranker {
         candidates
             .iter()
             .map(|c| {
-                let doc_lower = kb_core::pretokenize_code(&c.text);
+                let doc_lower = kb_core::tokenize_with_identifiers(&c.text);
                 let doc_toks: HashSet<&str> = doc_lower.split_whitespace().collect();
                 let matched = q_toks.iter().filter(|t| doc_toks.contains(*t)).count();
                 let coverage = if q_toks.is_empty() {

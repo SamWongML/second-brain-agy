@@ -143,13 +143,6 @@ pub fn is_markdown_path(norm_path: &str) -> bool {
     lower.ends_with(".md") || lower.ends_with(".markdown")
 }
 
-/// Returns true if the normalized path is `repos` or inside `repos/` (case-insensitive).
-pub fn is_repo_path(norm_path: &str) -> bool {
-    let normalized = norm_path.trim().replace('\\', "/");
-    let lower = normalized.trim_start_matches("./").to_ascii_lowercase();
-    lower == "repos" || lower.starts_with("repos/")
-}
-
 /// Returns true if the path targets protected vault configuration, override,
 /// steering, ignore, or internal metadata files (`.git`, `.obsidian`, `.kb`),
 /// or fails vault path normalization (empty, traversal, absolute).
@@ -168,14 +161,11 @@ pub fn is_forbidden_config_or_override_path(norm_path: &str) -> bool {
     )
 }
 
-/// Enforce MCP write path policy: markdown files only, never inside `repos/**`, and never
-/// protected config/override/steering/internal paths.
+/// Enforce MCP write path policy: markdown files only, and never protected
+/// config/override/steering/internal paths.
 pub fn validate_mcp_write_path(norm_path: &str) -> KbResult<()> {
     let norm = normalize_vault_path(norm_path)?;
-    if is_forbidden_config_or_override_path(&norm)
-        || is_repo_path(&norm)
-        || !is_markdown_path(&norm)
-    {
+    if is_forbidden_config_or_override_path(&norm) || !is_markdown_path(&norm) {
         return Err(KbError::InvalidPath {
             path: norm_path.to_string(),
         });
@@ -184,8 +174,8 @@ pub fn validate_mcp_write_path(norm_path: &str) -> KbResult<()> {
 }
 
 /// Enforce MCP read path policy: blocks protected config/override/steering/internal paths
-/// while permitting normal vault notes and `repos/**` source files (privacy fencing is
-/// enforced separately via `LocalOnlyPrivacyFence`).
+/// while permitting normal vault notes (privacy fencing is enforced separately via
+/// `LocalOnlyPrivacyFence`).
 pub fn validate_mcp_read_path(norm_path: &str) -> KbResult<()> {
     let norm = normalize_vault_path(norm_path)?;
     if is_forbidden_config_or_override_path(&norm) {
@@ -196,74 +186,276 @@ pub fn validate_mcp_read_path(norm_path: &str) -> KbResult<()> {
     Ok(())
 }
 
-/// Safe-Rust code-aware pre-tokenizer for SQLite FTS5 `code_tokens` column.
+/// Domain-agnostic technical identifier pre-tokenizer for SQLite FTS5 `ident_tokens` column.
 ///
-/// Splits `camelCase`, `PascalCase`, `snake_case`, `kebab-case`, `::`, `->`, `.`, `/`
-/// while preserving the exact original identifier token alongside its split parts.
-pub fn pretokenize_code(text: &str) -> String {
+/// Emits **ONLY** compound/technical identifiers and their split sub-tokens (`camelCase`,
+/// `PascalCase`, `snake_case`, `kebab-case`, `::`, `->`, `.`, `/`, ALL-CAPS error codes,
+/// CLI flags like `--offline-embedder`, and version strings like `v2.4.1` / `1.94.0`),
+/// deduplicated against plain body words so FTS5 never duplicates ordinary English prose
+/// already indexed in the `prose` column.
+pub fn pretokenize_identifiers(text: &str) -> String {
+    let mut plain_words = std::collections::HashSet::new();
+    let mut raw_tokens = Vec::new();
+
+    for raw_tok in split_raw_tokens(text) {
+        if let Some(parsed) = classify_token(raw_tok) {
+            if let ClassifiedToken::PlainWord(w) = &parsed {
+                plain_words.insert(w.clone());
+            }
+            raw_tokens.push(parsed);
+        }
+    }
+
     let mut out = Vec::new();
-    for raw_tok in text.split(|c: char| {
+    for tok in raw_tokens {
+        let ClassifiedToken::Identifier {
+            flag_prefix,
+            cleaned,
+        } = tok
+        else {
+            continue;
+        };
+
+        let mut per_tok = Vec::new();
+        expand_identifier_tokens(&cleaned, flag_prefix, &mut per_tok);
+
+        let mut seen_in_tok = std::collections::HashSet::new();
+        for piece in per_tok {
+            if piece.len() < 2 && piece != cleaned.to_ascii_lowercase() {
+                continue;
+            }
+            if plain_words.contains(&piece) {
+                continue;
+            }
+            if seen_in_tok.insert(piece.clone()) {
+                out.push(piece);
+            }
+        }
+    }
+
+    dedup_adjacent(out).join(" ")
+}
+
+/// Full lexical + technical-identifier tokenizer for query parsing, lexical scoring,
+/// entity surface features, and offline feature-hash embeddings.
+///
+/// Emits BOTH plain words (lowercased) AND compound/technical identifiers with all
+/// split sub-tokens (`camelCase`, `PascalCase`, `snake_case`, `kebab-case`, `::`, `->`,
+/// `.`, `/`, error codes, CLI flags, version strings).
+pub fn tokenize_with_identifiers(text: &str) -> String {
+    let mut out = Vec::new();
+    for raw_tok in split_raw_tokens(text) {
+        let Some(parsed) = classify_token(raw_tok) else {
+            continue;
+        };
+        match parsed {
+            ClassifiedToken::PlainWord(w) => out.push(w),
+            ClassifiedToken::Identifier {
+                flag_prefix,
+                cleaned,
+            } => {
+                let mut per_tok = Vec::new();
+                expand_identifier_tokens(&cleaned, flag_prefix, &mut per_tok);
+                let mut seen_in_tok = std::collections::HashSet::new();
+                for piece in per_tok {
+                    if seen_in_tok.insert(piece.clone()) {
+                        out.push(piece);
+                    }
+                }
+            }
+            ClassifiedToken::ShortNumber(n) => out.push(n),
+        }
+    }
+    dedup_adjacent(out).join(" ")
+}
+
+enum ClassifiedToken {
+    PlainWord(String),
+    ShortNumber(String),
+    Identifier {
+        flag_prefix: Option<&'static str>,
+        cleaned: String,
+    },
+}
+
+fn split_raw_tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| {
         c.is_whitespace()
             || matches!(
                 c,
-                '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '"' | '\'' | '`' | '<'
+                '(' | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | ','
+                    | ';'
+                    | '"'
+                    | '\''
+                    | '`'
+                    | '<'
+                    | '='
+                    | '|'
+                    | '+'
+                    | '*'
+                    | '&'
+                    | '!'
+                    | '?'
             )
-    }) {
-        if raw_tok.is_empty() {
-            continue;
-        }
-        // Preserve `->` inside identifiers (e.g. `ptr->next_node`) while stripping stray outer punctuation.
-        let cleaned = raw_tok.trim_matches(|c: char| {
-            !c.is_alphanumeric() && c != '_' && c != ':' && c != '/' && c != '-' && c != '.'
-        });
-        let cleaned = cleaned.trim_matches(|c: char| matches!(c, '-' | '>' | ':' | '.'));
-        if cleaned.is_empty() {
-            continue;
-        }
+    })
+    .filter(|s| !s.is_empty())
+}
 
-        // Preserve exact token (lowercased for FTS5 unicode61 matching)
-        let cleaned_lower = cleaned.to_ascii_lowercase();
-        out.push(cleaned_lower.clone());
+fn classify_token(raw_tok: &str) -> Option<ClassifiedToken> {
+    // Keep `>` inside `->`, keep `-` for CLI flags and kebab-case, keep `::`, `/`, `.`, `_`
+    let outer_trimmed = raw_tok.trim_matches(|c: char| {
+        !c.is_alphanumeric() && !matches!(c, '_' | ':' | '/' | '-' | '.' | '>')
+    });
+    if outer_trimmed.is_empty() || !outer_trimmed.chars().any(char::is_alphanumeric) {
+        return None;
+    }
 
-        // Split path/namespace/arrow delimiters: ->, ::, /, ., -
-        for arrow_seg in cleaned.split("->") {
-            for seg in arrow_seg.split([':', '/', '.', '-', '>']) {
-                if seg.is_empty() {
+    // Detect CLI flags (`--offline-embedder`, `-v`, `-O2`, `-n300`) before stripping leading `-`
+    let flag_prefix = if let Some(rest) = outer_trimmed.strip_prefix("--") {
+        let body = rest.trim_end_matches(['-', '>', ':', '.']);
+        if body.chars().next().is_some_and(char::is_alphabetic) {
+            return Some(ClassifiedToken::Identifier {
+                flag_prefix: Some("--"),
+                cleaned: body.to_string(),
+            });
+        }
+        None
+    } else if let Some(rest) = outer_trimmed.strip_prefix('-') {
+        let body = rest.trim_end_matches(['-', '>', ':', '.']);
+        if body.chars().next().is_some_and(char::is_alphabetic)
+            && !body.contains('/')
+            && !body.contains(':')
+        {
+            return Some(ClassifiedToken::Identifier {
+                flag_prefix: Some("-"),
+                cleaned: body.to_string(),
+            });
+        }
+        None
+    } else {
+        None
+    };
+
+    let cleaned = outer_trimmed.trim_matches(['-', '>', ':', '.']);
+    if cleaned.is_empty() || !cleaned.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+
+    if is_plain_word(cleaned) {
+        return Some(ClassifiedToken::PlainWord(cleaned.to_ascii_lowercase()));
+    }
+
+    // Bare short integers (e.g. "1", "2", "42" in numbered lists / prose) should not bloat ident_tokens,
+    // while 3+ digit codes/ports (404, 500, 8080, 9110) and dotted/prefixed versions (1.94.0, v2) DO qualify.
+    if cleaned.chars().all(|c| c.is_ascii_digit()) && cleaned.len() < 3 {
+        return Some(ClassifiedToken::ShortNumber(cleaned.to_string()));
+    }
+
+    Some(ClassifiedToken::Identifier {
+        flag_prefix,
+        cleaned: cleaned.to_string(),
+    })
+}
+
+fn is_plain_word(cleaned: &str) -> bool {
+    let mut chars = cleaned.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_alphabetic() {
+        return false;
+    }
+    let mut saw_rest = false;
+    for c in chars {
+        saw_rest = true;
+        if !c.is_alphabetic() || !c.is_lowercase() {
+            return false;
+        }
+    }
+    let _ = saw_rest;
+    true
+}
+
+fn expand_identifier_tokens(cleaned: &str, flag_prefix: Option<&'static str>, out: &mut Vec<String>) {
+    let cleaned_lower = cleaned.to_ascii_lowercase();
+    if let Some(prefix) = flag_prefix {
+        out.push(format!("{prefix}{cleaned_lower}"));
+    }
+    out.push(cleaned_lower.clone());
+
+    // Split path/namespace/arrow/kebab/version delimiters: ->, ::, /, ., -, >
+    for arrow_seg in cleaned.split("->") {
+        for seg in arrow_seg.split([':', '/', '.', '-', '>']) {
+            if seg.is_empty() {
+                continue;
+            }
+            let seg_lower = seg.to_ascii_lowercase();
+            if seg_lower != cleaned_lower {
+                out.push(seg_lower.clone());
+            }
+            // Split snake_case
+            for snake_part in seg.split('_') {
+                if snake_part.is_empty() {
                     continue;
                 }
-                let seg_lower = seg.to_ascii_lowercase();
-                if seg_lower != cleaned_lower {
-                    out.push(seg_lower.clone());
+                let sp_lower = snake_part.to_ascii_lowercase();
+                if sp_lower != seg_lower {
+                    out.push(sp_lower);
                 }
-                // Split snake_case
-                for snake_part in seg.split('_') {
-                    if snake_part.is_empty() {
-                        continue;
+                // Split camelCase / PascalCase / acronyms / alpha-digit transitions
+                let camel_parts = split_camel_case(snake_part);
+                if camel_parts.len() > 1 {
+                    // Preserve short letter+digit suffixes like `V2` -> `v2` before numeric split
+                    let alpha_num_groups = split_camel_case_preserve_version_suffix(snake_part);
+                    for grp in alpha_num_groups {
+                        out.push(grp.to_ascii_lowercase());
                     }
-                    let sp_lower = snake_part.to_ascii_lowercase();
-                    if sp_lower != seg_lower {
-                        out.push(sp_lower);
-                    }
-                    // Split camelCase / PascalCase / acronyms (e.g. HTTPServer -> http, server)
-                    let camel_parts = split_camel_case(snake_part);
-                    if camel_parts.len() > 1 {
-                        for part in camel_parts {
-                            out.push(part.to_ascii_lowercase());
-                        }
+                    for part in camel_parts {
+                        out.push(part.to_ascii_lowercase());
                     }
                 }
             }
         }
     }
+}
 
-    // Deduplicate adjacent identical tokens while preserving term frequency signals
-    let mut deduped = Vec::with_capacity(out.len());
-    for tok in out {
+fn split_camel_case_preserve_version_suffix(ident: &str) -> Vec<String> {
+    let chars: Vec<char> = ident.chars().collect();
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for i in 1..chars.len() {
+        let prev = chars[i - 1];
+        let curr = chars[i];
+        let next = chars.get(i + 1).copied();
+        let split_before = (prev.is_lowercase() && curr.is_uppercase())
+            || (prev.is_uppercase()
+                && curr.is_uppercase()
+                && next.is_some_and(|n| n.is_lowercase()));
+        if split_before {
+            parts.push(chars[start..i].iter().collect());
+            start = i;
+        }
+    }
+    parts.push(chars[start..].iter().collect());
+    parts
+}
+
+fn dedup_adjacent(tokens: Vec<String>) -> Vec<String> {
+    let mut deduped = Vec::with_capacity(tokens.len());
+    for tok in tokens {
         if deduped.last().is_none_or(|prev| prev != &tok) {
             deduped.push(tok);
         }
     }
-    deduped.join(" ")
+    deduped
 }
 
 fn split_camel_case(ident: &str) -> Vec<String> {
@@ -329,20 +521,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn code_pretokenizer_preserves_and_splits() {
-        let toks = pretokenize_code("GraphSnapshot::runPprV2(my_node_id) ptr->nextNode HTTPServer");
-        assert!(toks.contains("graphsnapshot::runpprv2"));
-        assert!(toks.contains("graph"));
-        assert!(toks.contains("snapshot"));
-        assert!(toks.contains("ppr"));
-        assert!(toks.contains("my_node_id"));
-        assert!(toks.contains("node"));
-        assert!(toks.contains("ptr->nextnode"));
-        assert!(toks.contains("ptr"));
-        assert!(toks.contains("next"));
-        assert!(!toks.split_whitespace().any(|t| t == "ptr-"));
-        assert!(toks.contains("http"));
-        assert!(toks.contains("server"));
+    fn identifier_pretokenizer_splits_technical_tokens_and_omits_plain_body_words() {
+        let toks = pretokenize_identifiers(
+            "GraphSnapshot::runPprV2(my_node_id) ptr->nextNode HTTPServer",
+        );
+        let parts: Vec<&str> = toks.split_whitespace().collect();
+        assert!(parts.contains(&"graphsnapshot::runpprv2"));
+        assert!(parts.contains(&"graph"));
+        assert!(parts.contains(&"snapshot"));
+        assert!(parts.contains(&"ppr"));
+        assert!(parts.contains(&"v2"));
+        assert!(parts.contains(&"my_node_id"));
+        assert!(parts.contains(&"node"));
+        assert!(parts.contains(&"ptr->nextnode"));
+        assert!(parts.contains(&"ptr"));
+        assert!(parts.contains(&"next"));
+        assert!(!parts.contains(&"ptr-"));
+        assert!(parts.contains(&"http"));
+        assert!(parts.contains(&"server"));
+
+        // Plain English prose produces zero FTS5 ident_tokens bloat
+        assert!(
+            pretokenize_identifiers("The quick brown fox jumps over the lazy dog.").is_empty()
+        );
+
+        // Compound identifiers, error codes, CLI flags, and versions are preserved
+        // while plain body words (`the`, `server`, `runs`, `returns`, `on`) are NOT duplicated!
+        let mixed = pretokenize_identifiers(
+            "The server runs HTTPServer with --offline-embedder on v2.4.1 and returns ECONNRESET or RFC-9110.",
+        );
+        let mixed_parts: Vec<&str> = mixed.split_whitespace().collect();
+        assert!(mixed_parts.contains(&"httpserver"));
+        assert!(mixed_parts.contains(&"http"));
+        assert!(
+            !mixed_parts.contains(&"server"),
+            "plain body word `server` must be deduplicated out of ident_tokens: {mixed}"
+        );
+        assert!(!mixed_parts.contains(&"the"));
+        assert!(!mixed_parts.contains(&"runs"));
+        assert!(!mixed_parts.contains(&"returns"));
+        assert!(mixed_parts.contains(&"--offline-embedder"));
+        assert!(mixed_parts.contains(&"offline-embedder"));
+        assert!(mixed_parts.contains(&"offline"));
+        assert!(mixed_parts.contains(&"embedder"));
+        assert!(mixed_parts.contains(&"v2.4.1"));
+        assert!(mixed_parts.contains(&"econnreset"));
+        assert!(mixed_parts.contains(&"rfc-9110"));
+        assert!(mixed_parts.contains(&"9110"));
+
+        // Full lexical + identifier tokenizer keeps plain words alongside split identifiers
+        let full = tokenize_with_identifiers("How does HTTPServer handle ECONNRESET?");
+        let full_parts: Vec<&str> = full.split_whitespace().collect();
+        assert!(full_parts.contains(&"how"));
+        assert!(full_parts.contains(&"does"));
+        assert!(full_parts.contains(&"httpserver"));
+        assert!(full_parts.contains(&"http"));
+        assert!(full_parts.contains(&"server"));
+        assert!(full_parts.contains(&"handle"));
+        assert!(full_parts.contains(&"econnreset"));
     }
 
     #[test]
@@ -578,11 +814,6 @@ mod tests {
         assert!(!crate::is_markdown_path("wiki/script.sh"));
         assert!(!crate::is_markdown_path("kb.toml"));
 
-        assert!(crate::is_repo_path("repos"));
-        assert!(crate::is_repo_path("REPOS/core/ppr.rs"));
-        assert!(!crate::is_repo_path("wiki/repos.md"));
-        assert!(!crate::is_repo_path("repositories/core/ppr.rs"));
-
         for forbidden in [
             "kb.toml",
             "KB.TOML",
@@ -615,13 +846,8 @@ mod tests {
             );
         }
 
-        // Write additionally rejects repos/** and non-markdown files
-        for write_blocked in [
-            "repos/core/ppr.rs",
-            "repos/core/README.md",
-            "wiki/script.sh",
-            "../outside.md",
-        ] {
+        // Write additionally rejects non-markdown files and traversal
+        for write_blocked in ["wiki/script.rs", "wiki/script.sh", "../outside.md"] {
             assert_eq!(
                 crate::validate_mcp_write_path(write_blocked)
                     .unwrap_err()
@@ -631,15 +857,15 @@ mod tests {
             );
         }
 
-        // Valid write targets
+        // Valid write targets (all normal markdown paths, no special repos/ block)
         assert!(crate::validate_mcp_write_path("wiki/note.md").is_ok());
         assert!(crate::validate_mcp_write_path("proposed/draft.markdown").is_ok());
         assert!(crate::validate_mcp_write_path("wiki/NOTES.MD").is_ok());
+        assert!(crate::validate_mcp_write_path("repos/core/README.md").is_ok());
 
-        // Valid read targets (includes repos/**)
+        // Valid read targets
         assert!(crate::validate_mcp_read_path("wiki/note.md").is_ok());
-        assert!(crate::validate_mcp_read_path("repos/core/ppr.rs").is_ok());
-        assert!(crate::validate_mcp_read_path("repos/core/.gitignore").is_ok());
+        assert!(crate::validate_mcp_read_path("docs/notes.txt").is_ok());
     }
 
     #[test]

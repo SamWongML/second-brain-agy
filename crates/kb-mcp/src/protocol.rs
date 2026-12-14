@@ -210,7 +210,7 @@ impl McpDispatcher {
                     {
                         "uriTemplate": "kb://doc/{path}",
                         "name": "Vault Document",
-                        "description": "Read full Markdown/code content and blake3 hash",
+                        "description": "Read full Markdown content and blake3 hash",
                         "mimeType": "text/markdown"
                     },
                     {
@@ -325,7 +325,11 @@ impl McpDispatcher {
                 "kb_query" => {
                     let req: QueryRequest = serde_json::from_value(args)
                         .map_err(|e| kb_core::KbError::BadRequest(e.to_string()))?;
-                    let resp = self.engine.kb_query(&req).await?;
+                    // MCP calls ALWAYS enforce CallerContext::McpAgent (zero local_only hits!)
+                    let resp = self
+                        .engine
+                        .kb_query(&req, kb_core::CallerContext::McpAgent)
+                        .await?;
                     serde_json::to_value(resp)
                         .map_err(|e| kb_core::KbError::Internal(e.to_string()))
                 }
@@ -397,5 +401,89 @@ impl McpDispatcher {
                 }))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn mcp_dispatcher_kb_query_enforces_mcp_agent_privacy_fence() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = BrainEngine::init_vault(dir.path()).unwrap();
+        cfg.cloud.enabled = false;
+        std::fs::create_dir_all(dir.path().join("secrets")).unwrap();
+        std::fs::write(
+            dir.path().join("secrets/private-creds.md"),
+            "---\ntitle: Private Creds\nstatus: active\n---\n# Creds\nMCP_FORBIDDEN_SECRET_MARKER_001\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("wiki/public-note.md"),
+            "---\ntitle: Public Note\nstatus: active\ndomain: architecture\n---\n# Public\nMCP_PUBLIC_MARKER_002 architecture overview.\n",
+        )
+        .unwrap();
+
+        let engine = BrainEngine::open(cfg.clone(), true).unwrap();
+        engine.reindex_all().await.unwrap();
+        let dispatcher = McpDispatcher::new(engine);
+
+        // 1. Secret query via MCP tools/call MUST return 0 hits!
+        let secret_rpc = dispatcher
+            .dispatch(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(1)),
+                    method: "tools/call".into(),
+                    params: json!({
+                        "name": "kb_query",
+                        "arguments": {
+                            "query": "MCP_FORBIDDEN_SECRET_MARKER_001",
+                            "mode": "lexical",
+                            "local_only": true
+                        }
+                    }),
+                },
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let text = secret_rpc.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!text.contains("MCP_FORBIDDEN_SECRET_MARKER_001"));
+        assert!(!text.contains("secrets/private-creds.md"));
+
+        // 2. Public query with taxonomy `domain` filter succeeds via MCP tools/call
+        let pub_rpc = dispatcher
+            .dispatch(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(2)),
+                    method: "tools/call".into(),
+                    params: json!({
+                        "name": "kb_query",
+                        "arguments": {
+                            "query": "MCP_PUBLIC_MARKER_002",
+                            "domain": "architecture",
+                            "local_only": true
+                        }
+                    }),
+                },
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let pub_text = pub_rpc.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(pub_text.contains("wiki/public-note.md"));
+        assert!(!pub_text.contains("lsp_hints"));
     }
 }

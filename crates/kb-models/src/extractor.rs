@@ -1,5 +1,5 @@
 //! Selective Claim Extraction Pipeline (Zero 4B–8B local LLM swap storms; Reindex-Safe Overrides):
-//! - ~80% of vault = ZERO LLM/ML extraction (code uses Tree-sitter cAST; short notes <= 400 words skipped)
+//! - ~80% of vault = ZERO LLM/ML extraction (short notes <= 400 words skipped)
 //! - Long unlinked prose (>400 words: `paper | adr | research | concept` & `raw/` PDFs/clips):
 //!   - Online (`privacy != local_only` and below `$8.00` soft brake): `gemini-3.1-flash-lite` Standard
 //!     (or Batch for >20 docs)
@@ -87,16 +87,12 @@ impl ExtractionTransport for ReqwestExtractionTransport {
 }
 
 /// Determine whether a document qualifies for selective claim extraction.
-/// Code files are strictly prohibited from LLM/ML claim extraction (Tree-sitter cAST only).
 pub fn qualifies_for_selective_extraction(
     corpus_kind: CorpusKind,
     rel_path: &str,
     doc_type: &str,
     body_word_count: usize,
 ) -> bool {
-    if corpus_kind == CorpusKind::Code {
-        return false;
-    }
     if body_word_count <= 400 {
         return false;
     }
@@ -681,13 +677,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn skips_code_and_short_notes_and_applies_reindex_safe_overrides() {
-        assert!(!qualifies_for_selective_extraction(
-            CorpusKind::Code,
-            "repos/a.rs",
-            "code",
-            1000
-        ));
+    fn skips_short_notes_and_applies_reindex_safe_overrides() {
         assert!(!qualifies_for_selective_extraction(
             CorpusKind::Note,
             "wiki/short.md",

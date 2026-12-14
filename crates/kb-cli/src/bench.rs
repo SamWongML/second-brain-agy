@@ -4,9 +4,10 @@
 //! 1. Host environment (`ollama`, Obsidian 1.15.1 `~/.obsidian-cli.sock`, `llama-server`,
 //!    live macOS `memory_pressure -Q`, `GEMINI_API_KEY` policy)
 //! 2. Crate-pinning & storage regression (bundled SQLite WAL + FTS5 + `vec_chunks`/`vec_triples`
-//!    `DELETE`/`UPDATE`/metadata-filter + Tree-sitter `cAST` + lock-free `ArcSwap` CSR PPR
-//!    `<3 ms` target + union-free MCP schema audit)
-//! 3. 30-query code + research golden set A/B harness (NDCG@10, Spearman `ρ`, p50/p95 ms, RSS MiB)
+//!    `DELETE`/`UPDATE`/metadata-filter + `pulldown-cmark` AST Markdown chunking + lock-free
+//!    `ArcSwap` CSR PPR `<3 ms` target + union-free MCP schema audit)
+//! 3. 30-query domain-agnostic R&D golden set A/B harness (ADRs, RFCs with code/tables, security
+//!    guidelines, postmortems, versioned specs — NDCG@10, Spearman `ρ`, p50/p95 ms, RSS MiB)
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -14,15 +15,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use kb_core::{
-    CorpusKind, DocStatus, KbConfig, KbResult, PrivacyLevel, RelationPredicate, TrustTier,
-    blake3_hex, claim_deterministic_key, pretokenize_code,
+    ChunkContext, ChunkerConfig, CorpusKind, DocStatus, KbConfig, KbResult, PrivacyLevel,
+    RelationPredicate, TrustTier, blake3_hex, chunk_markdown_ast, claim_deterministic_key,
+    pretokenize_identifiers,
 };
 use kb_engine::{BrainEngine, QueryRequest};
 use kb_mcp::{all_tool_definitions, find_forbidden_schema_keywords};
 use kb_models::{LocalCandidate, LocalRerankerEngine, LogisticCalibrator, OllamaSystemOneGate};
 use kb_store::{
-    CodeLanguage, DocumentBundle, EdgeKind, GraphEdgeInput, LiveGraph, NodeKind, RetrievalStore,
-    SearchFilter, SqliteRetrievalStore, parse_code_cast,
+    DocumentBundle, EdgeKind, GraphEdgeInput, LiveGraph, NodeKind, RetrievalStore, SearchFilter,
+    SqliteRetrievalStore,
 };
 use serde::{Deserialize, Serialize};
 
@@ -43,7 +45,8 @@ pub struct RegressionBenchReport {
     pub sqlite_version: String,
     pub sqlite_vec_delete_update_filter_passed: bool,
     pub mcp_schema_union_free_passed: bool,
-    pub cast_parse_avg_us: f64,
+    pub markdown_ast_chunk_avg_us: f64,
+    pub markdown_ast_zero_bisect_passed: bool,
     pub csr_nodes: usize,
     pub csr_edges: usize,
     pub csr_ppr_p50_ms: f64,
@@ -134,7 +137,10 @@ pub fn run_storage_and_graph_regression() -> KbResult<RegressionBenchReport> {
             pinned: false,
             privacy: PrivacyLevel::Standard,
             tags: vec!["acid".into()],
-            repo: Some("kb".into()),
+            domain: Some("storage".into()),
+            scope: Some("core".into()),
+            library: Some("sqlite".into()),
+            version_range: Some(">=3.45".into()),
             source_url: None,
             valid_from_epoch: Some(1000),
             valid_until_epoch: Some(5000),
@@ -152,8 +158,8 @@ pub fn run_storage_and_graph_regression() -> KbResult<RegressionBenchReport> {
             section_path: "# Root".into(),
             line_start: 1,
             line_end: 5,
-            symbols: "SqliteRetrievalStore".into(),
-            code_tokens: pretokenize_code(text),
+            title_headings_tags: "Regression Root acid storage sqlite".into(),
+            ident_tokens: pretokenize_identifiers(text),
             prose: text.into(),
             content_hash: blake3_hex(text.as_bytes()),
             token_count: 80,
@@ -162,10 +168,10 @@ pub fn run_storage_and_graph_regression() -> KbResult<RegressionBenchReport> {
             privacy: PrivacyLevel::Standard,
             valid_from_epoch: Some(1000),
             valid_until_epoch: Some(5000),
+            is_atomic_block: false,
             is_pinned_callout: false,
         }],
         headings: vec![],
-        symbols: vec![],
         edges: vec![],
         claims: vec![kb_core::ClaimTriple {
             claim_key: claim_key.clone(),
@@ -224,21 +230,49 @@ pub fn run_storage_and_graph_regression() -> KbResult<RegressionBenchReport> {
     }
     let mcp_schema_union_free_passed = violations.is_empty();
 
-    // 3. Tree-sitter cAST parse benchmark
-    let sample_rs = "use std::sync::Arc;\npub struct Engine { n: usize }\nimpl Engine {\n    pub fn query(&self, q: &str) -> usize { self.helper(q) }\n    fn helper(&self, q: &str) -> usize { q.len() + self.n }\n}\n";
-    let t_cast = Instant::now();
+    // 3. AST-aware `pulldown-cmark` Markdown chunker benchmark + zero-bisection invariant
+    let sample_rfc = "# RFC Overview\n\n\
+The `FrozenCsr` delta overlay guarantees lock-free graph reads.\n\n\
+> [!important]\n\
+> Never bisect fenced code blocks or GFM tables.\n\n\
+## Reference Pipeline\n\n\
+```rust\n\
+pub fn commit_delta_overlay(csr: &FrozenCsr, edges: &[Edge]) -> usize {\n\
+    csr.apply_batch(edges)\n\
+}\n\
+```\n\n\
+| Stage | Target | Invariant |\n\
+| --- | --- | --- |\n\
+| Tier 1 | <150 ms | Zero bisected code blocks |\n\
+| Tier 2 | Batched | BLAKE3 Merkle CDC reuse |\n";
+    let rfc_tags = vec!["rfc".to_string(), "graph".to_string()];
+    let rfc_ctx = ChunkContext {
+        title: "RFC FrozenCsr",
+        doc_type: "spec",
+        status: "active",
+        domain: Some("graph"),
+        library: Some("kb-store"),
+        scope: Some("core"),
+        tags: &rfc_tags,
+    };
+    let t_ast = Instant::now();
+    let mut last_chunks = Vec::new();
     for _ in 0..20 {
-        let _ = parse_code_cast(
-            "d",
-            "repos/e.rs",
-            sample_rs,
-            CodeLanguage::Rust,
-            DocStatus::Active,
-            TrustTier::TrustedLocal,
-            PrivacyLevel::Standard,
-        )?;
+        last_chunks = chunk_markdown_ast(sample_rfc, 1, &rfc_ctx, &ChunkerConfig::default());
     }
-    let cast_parse_avg_us = (t_cast.elapsed().as_micros() as f64) / 20.0;
+    let markdown_ast_chunk_avg_us = (t_ast.elapsed().as_micros() as f64) / 20.0;
+    let markdown_ast_zero_bisect_passed = !last_chunks.is_empty()
+        && last_chunks.iter().all(|c| {
+            let fences = c
+                .body
+                .lines()
+                .filter(|l| l.trim_start().starts_with("```"))
+                .count();
+            fences % 2 == 0
+        })
+        && last_chunks
+            .iter()
+            .any(|c| c.body.contains("| Stage | Target | Invariant |") && c.body.contains("BLAKE3 Merkle CDC reuse"));
 
     // 4. Lock-free ArcSwap CSR PPR benchmark (2,000 nodes / ~10,000 edges)
     let graph = LiveGraph::new(256);
@@ -309,7 +343,8 @@ pub fn run_storage_and_graph_regression() -> KbResult<RegressionBenchReport> {
         sqlite_version,
         sqlite_vec_delete_update_filter_passed: reg_ok,
         mcp_schema_union_free_passed,
-        cast_parse_avg_us,
+        markdown_ast_chunk_avg_us,
+        markdown_ast_zero_bisect_passed,
         csr_nodes: final_snap.node_count(),
         csr_edges: final_snap.total_live_edges(),
         csr_ppr_p50_ms,
@@ -327,7 +362,7 @@ impl Drop for TempDirGuard {
     }
 }
 
-/// 30-query golden code + research benchmark comparing hybrid RRF vs configured `LocalReranker`.
+/// 30-query golden domain-agnostic R&D benchmark comparing hybrid RRF vs configured `LocalReranker`.
 pub async fn run_rerank_ab_golden_set(config: &KbConfig) -> KbResult<RerankAbReport> {
     static NEXT_RUN_ID: AtomicU64 = AtomicU64::new(0);
     let run_id = NEXT_RUN_ID.fetch_add(1, Ordering::Relaxed);
@@ -339,7 +374,7 @@ pub async fn run_rerank_ab_golden_set(config: &KbConfig) -> KbResult<RerankAbRep
     cfg.local_reranker = config.local_reranker.clone();
     cfg.policy = config.policy.clone();
 
-    // Populate 40 realistic code + research notes (30 golden query targets + 10 hub/open-question notes)
+    // Populate 40 realistic domain-agnostic R&D notes (30 golden query targets + 10 hub/open-question notes)
     let corpus = golden_30_corpus();
     for (rel, body) in &corpus {
         let abs = tmp_dir.join(rel);
@@ -609,67 +644,70 @@ fn golden_30_corpus() -> Vec<(&'static str, &'static str)> {
         ),
         (
             "wiki/epistemic-boundary.md",
-            "---\ntitle: Epistemic Write Boundaries\n---\n# Safety\nUntrusted external notes are barred from triggering mental models or lsp_hints.\n",
+            "---\ntitle: Epistemic Write Boundaries\n---\n# Safety\nUntrusted external notes are barred from triggering mental models or autonomous writes.\n",
+        ),
+        // 15 realistic domain-agnostic R&D documents (ADRs with supersession, RFCs with fenced code
+        // blocks & GFM tables, security guidelines, postmortems, versioned specs) exercising
+        // CamelCase/PascalCase/snake_case technical identifiers in prose!
+        (
+            "wiki/adr-csr-delta-overlay.md",
+            "---\ntitle: ADR-014 Lock-Free FrozenCsr DeltaOverlay\ntype: adr\nstatus: active\ndomain: graph\nscope: core\nlibrary: arc-swap\nversion_range: \">=1.9,<2.0\"\nsupersedes:\n  - \"[[ppr-overview-hub]]\"\ntags:\n  - graph\n  - concurrency\n---\n# Decision\nPart of [[ppr-overview-hub]]. Lock-free `ArcSwap` snapshots isolate read-heavy Personalized PageRank traversals from incremental edits. The `swap_delta_overlay` transition commits per-document graph updates onto `FrozenCsr` without blocking concurrent readers.\n\n```rust\npub fn swap_delta_overlay(csr: &FrozenCsr) -> usize { csr.offsets.len() }\n```\n",
         ),
         (
-            "repos/core/csr.rs",
-            "pub struct FrozenCsr { pub offsets: Vec<usize> }\npub fn swap_delta_overlay(csr: &FrozenCsr) -> usize { csr.offsets.len() }\n",
+            "wiki/rfc-ast-markdown-chunker.md",
+            "---\ntitle: RFC-008 AST-Aware Markdown Chunking\ntype: spec\nstatus: active\ndomain: indexing\nscope: core\nlibrary: pulldown-cmark\nversion_range: \">=0.13,<1.0\"\ntags:\n  - chunking\n  - markdown\n---\n# Structural Invariants\nDocument ingestion uses `chunk_markdown_ast` with a `ChunkerConfig` budget of 1400 to 2200 chars so technical specs remain structurally intact.\n\n| Block Kind | Split Policy | Overlap |\n| --- | --- | --- |\n| Fenced Code | Atomic standalone | 0 chars |\n| GFM Table | Atomic standalone | 0 chars |\n| Prose Paragraph | Sentence boundary | 150 chars |\n",
         ),
         (
-            "repos/core/cast_chunker.rs",
-            "pub fn split_then_merge_ast(max_chars: usize) -> usize { max_chars / 2 }\n",
+            "wiki/rfc-blake3-cas-protocol.md",
+            "---\ntitle: RFC-009 Optimistic BLAKE3 CAS Protocol\ntype: spec\nstatus: active\ndomain: storage\nscope: writer\nversion_range: \">=1.0,<2.0\"\ntags:\n  - cas\n  - blake3\n---\n# Concurrency Control\nEvery `kb_read` returns a 64-hex BLAKE3 digest verified by `Blake3CasValidator` (`verify_cas_blake3`) prior to mutating Markdown buffers so concurrent agent and human edits never silently clobber each other.\n",
         ),
         (
-            "repos/core/blake3_cas.rs",
-            "pub fn verify_cas_blake3(expected: &str, actual: &str) -> bool { expected == actual }\n",
+            "wiki/spec-spend-ledger-caps.md",
+            "---\ntitle: Spend Ledger Soft and Hard Cap Specification\ntype: spec\nstatus: active\ndomain: billing\nscope: cloud-gate\nversion_range: \">=1.0,<2.0\"\ntags:\n  - billing\n  - safety\n---\n# Budget Thresholds\nPart of [[billing-overview]]. The local `SpendLedger` enforces `check_soft_hard_caps` with an $8.00 monthly soft brake, $9.50 hard rerank cutoff, and $2.00 10-minute burst guard.\n\n| Threshold | USD Cap | Action |\n| --- | --- | --- |\n| Soft Brake | 8.00 | Disable Phase 2b gate |\n| Hard Cap | 9.50 | Fail closed to local reranker |\n",
         ),
         (
-            "repos/core/spend_ledger.rs",
-            "pub fn check_soft_hard_caps(usd: f64) -> bool { usd >= 8.0 && usd < 9.5 }\n",
+            "wiki/spec-identifier-pretokenization.md",
+            "---\ntitle: Identifier Pretokenization for FTS5 BM25\ntype: spec\nstatus: active\ndomain: retrieval\nscope: lexical\nversion_range: \">=2.0,<3.0\"\ntags:\n  - fts5\n  - tokenization\n---\n# CamelCase and SnakeCase Splitting\nThe `IdentifierPretokenizer` (`pretokenize_identifiers`) splits `CamelCase`, `PascalCase`, `snake_case`, CLI flags, and error codes into the 1.5x weighted `ident_tokens` FTS5 column without duplicating ordinary body prose.\n",
         ),
         (
-            "repos/core/fts_tokens.rs",
-            "pub fn pretokenize_camel_snake(s: &str) -> String { s.to_lowercase() }\n",
+            "wiki/sec-mcp-origin-csrf.md",
+            "---\ntitle: Security Guideline — MCP Loopback Origin CSRF Guard\ntype: spec\nstatus: active\ndomain: security\nscope: mcp-http\nversion_range: \">=1.0,<2.0\"\ntags:\n  - security\n  - csrf\n---\n# DNS Rebinding Protection\nPart of [[mcp-protocol-hub]]. Loopback Streamable HTTP endpoints invoke `validate_origin_csrf` to reject cross-origin browser requests unless `Origin` and `Host` resolve strictly to `127.0.0.1` or `localhost`.\n",
         ),
         (
-            "repos/mcp/dns_guard.rs",
-            "pub fn validate_origin_csrf(origin: &str) -> bool { origin.starts_with(\"http://127.0.0.1\") }\n",
+            "wiki/pm-sse-disconnect-cancellation.md",
+            "---\ntitle: Postmortem — SSE Disconnect Request Cancellation\ntype: note\nstatus: active\ndomain: reliability\nscope: mcp-http\ntags:\n  - postmortem\n  - sse\n---\n# Root Cause and Remediation\nDuring client timeouts, orphaned rerank jobs continued consuming cloud quota. Wiring `close_to_cancel_sse` to a Tokio `CancellationToken` aborts in-flight retrieval immediately when the HTTP stream closes.\n",
         ),
         (
-            "repos/mcp/sse_cancel.rs",
-            "pub fn close_to_cancel_sse(disconnected: bool) -> bool { disconnected }\n",
+            "wiki/sec-union-free-mcp-schema.md",
+            "---\ntitle: Security & Interop — Union-Free MCP Tool Schemas\ntype: spec\nstatus: active\ndomain: security\nscope: mcp-schema\ntags:\n  - mcp\n  - schema\n---\n# Schema Audit Policy\nAll six MCP tool definitions pass `forbid_anyof_oneof` (`find_forbidden_schema_keywords`) so zero `anyOf`, `oneOf`, or `allOf` combinators ever reach Gemini or Anthropic clients.\n",
         ),
         (
-            "repos/mcp/union_free.rs",
-            "pub fn forbid_anyof_oneof(schema_key: &str) -> bool { schema_key != \"anyOf\" }\n",
+            "wiki/rfc-mrl-int8-quantization.md",
+            "---\ntitle: RFC-010 Matryoshka MRL Int8 Vector Quantization\ntype: spec\nstatus: active\ndomain: storage\nscope: vectors\nlibrary: sqlite-vec\nversion_range: \">=0.1,<1.0\"\ntags:\n  - vectors\n  - quantization\n---\n# Asymmetric Quantization\nPart of [[embedding-fp16-notes]]. Vector storage applies `quantize_mrl_int8` scaling unit-normalized Matryoshka projections by 127.0 for fast int8 coarse recall before f32 rescoring.\n\n```yaml\nmrl_dim_default: 512\nint8_scale: 127.0\n```\n",
         ),
         (
-            "repos/store/vec_quant.rs",
-            "pub fn quantize_mrl_int8(v: f32) -> i8 { (v * 127.0) as i8 }\n",
+            "wiki/rfc-wal-truncate-compaction.md",
+            "---\ntitle: RFC-011 Idle SQLite WAL Truncate Compaction\ntype: spec\nstatus: active\ndomain: storage\nscope: sqlite\nlibrary: rusqlite\nversion_range: \">=0.32,<1.0\"\ntags:\n  - sqlite\n  - compaction\n---\n# Checkpoint Scheduling\nAfter 30 seconds of daemon inactivity, `run_wal_truncate_checkpoint` executes `PRAGMA wal_checkpoint(TRUNCATE)` alongside CSR delta compaction to bound disk footprint cleanly.\n",
         ),
         (
-            "repos/store/wal_checkpoint.rs",
-            "pub fn run_wal_truncate_checkpoint() -> &'static str { \"PRAGMA wal_checkpoint(TRUNCATE)\" }\n",
+            "wiki/adr-git-cochange-opt-in.md",
+            "---\ntitle: ADR-015 Opt-In Privacy-Filtered Git Co-Change Mining\ntype: adr\nstatus: active\ndomain: graph\nscope: indexing\nsupersedes:\n  - \"[[graph-overrides]]\"\ntags:\n  - git\n  - privacy\n---\n# Lockless Subprocess Isolation\nWhen enabled via `enable_git_cochange`, `mineGitCochangeNoLocks` sets `GIT_OPTIONAL_LOCKS=0` and strips `proposed/` and `local_only` paths before emitting Jaccard-weighted co-change edges.\n",
         ),
         (
-            "repos/git/cochange.ts",
-            "export function mineGitCochangeNoLocks(): string { return 'GIT_OPTIONAL_LOCKS=0'; }\n",
+            "wiki/pm-git-worktree-lock-contention.md",
+            "---\ntitle: Postmortem — Git Worktree Lock Contention During Rebase\ntype: note\nstatus: active\ndomain: reliability\nscope: watcher\ntags:\n  - postmortem\n  - git\n---\n# Worktree Resolution\nLinked Git worktrees store a `.git` file pointing to `gitdir:`. Implementing `resolveWorktreeGitdirLock` detects `index.lock` and `rebase-merge` inside linked worktrees so the watcher delays bursts cleanly.\n",
         ),
         (
-            "repos/git/worktree_lock.ts",
-            "export function resolveWorktreeGitdirLock(dotGit: string): boolean { return dotGit.includes('gitdir:'); }\n",
+            "wiki/spec-logistic-bce-calibration.md",
+            "---\ntitle: Shadow Logistic BCE Score Calibration Specification\ntype: spec\nstatus: active\ndomain: evaluation\nscope: reranker\nversion_range: \">=1.0,<2.0\"\ntags:\n  - calibration\n  - evaluation\n---\n# Fractional Binary Cross-Entropy\nPart of [[reranker-eval-hub]]. Five percent of cloud rerank calls record shadow samples for `fit_fractional_logistic_bce`, aligning local z-scores against `cloud_targets` via `sigmoid(a * z + b)`.\n",
         ),
         (
-            "repos/eval/calibration.py",
-            "def fit_fractional_logistic_bce(z_scores, cloud_targets):\n    return len(z_scores) == len(cloud_targets)\n",
+            "wiki/spec-spearman-ndcg-eval.md",
+            "---\ntitle: Offline Retrieval Evaluation — Spearman Rho and NDCG@10\ntype: spec\nstatus: active\ndomain: evaluation\nscope: benchmarks\nversion_range: \">=1.0,<2.0\"\ntags:\n  - benchmarks\n  - evaluation\n---\n# Ranking Metrics\nThe `kb bench --rerank-ab` harness runs `compute_spearman_rank_correlation` alongside `ndcg_at_10` to verify genuine positive reranker lift over hybrid RRF baselines.\n",
         ),
         (
-            "repos/eval/spearman_eval.py",
-            "def compute_spearman_rank_correlation(a, b):\n    return sum(a) + sum(b)\n",
-        ),
-        (
-            "repos/watch/fsevents.go",
-            "package watch\nfunc CoalesceFseventsBurst(debounceMs int) int { return debounceMs }\n",
+            "wiki/pm-fsevents-burst-coalescing.md",
+            "---\ntitle: Postmortem — macOS FSEvents Burst Coalescing\ntype: note\nstatus: active\ndomain: reliability\nscope: watcher\ntags:\n  - postmortem\n  - watcher\n---\n# Debounce Window Tuning\nRapid branch switches triggered redundant reindex storms. Tuning `CoalesceFseventsBurst` with a 75ms `debounceMs` window up to a 2000ms cap coalesces multi-file bursts and emits `PrivacyFenceChanged` for `.kb/local_only.ignore` edits.\n",
         ),
         // Realistic Maps of Content (MOCs), overview hubs, and open-question notes linked by leaf ADRs.
         // Domain tags + concise topical headings + incoming wikilink PPR mass cause pre-rerank RRF
@@ -777,50 +815,68 @@ fn golden_30_queries() -> Vec<(&'static str, &'static str)> {
             "wiki/hub-normalization.md",
         ),
         (
-            "untrusted external barred mental models lsp_hints",
+            "untrusted external barred mental models autonomous writes",
             "wiki/epistemic-boundary.md",
         ),
-        ("swap_delta_overlay FrozenCsr", "repos/core/csr.rs"),
         (
-            "split_then_merge_ast max_chars",
-            "repos/core/cast_chunker.rs",
+            "FrozenCsr DeltaOverlay swap_delta_overlay ArcSwap",
+            "wiki/adr-csr-delta-overlay.md",
         ),
         (
-            "verify_cas_blake3 expected actual",
-            "repos/core/blake3_cas.rs",
-        ),
-        ("check_soft_hard_caps 8.0 9.5", "repos/core/spend_ledger.rs"),
-        ("pretokenize_camel_snake", "repos/core/fts_tokens.rs"),
-        ("validate_origin_csrf 127.0.0.1", "repos/mcp/dns_guard.rs"),
-        (
-            "close_to_cancel_sse disconnected",
-            "repos/mcp/sse_cancel.rs",
-        ),
-        ("forbid_anyof_oneof schema_key", "repos/mcp/union_free.rs"),
-        ("quantize_mrl_int8 127.0", "repos/store/vec_quant.rs"),
-        (
-            "run_wal_truncate_checkpoint PRAGMA",
-            "repos/store/wal_checkpoint.rs",
+            "ChunkerConfig chunk_markdown_ast GFM Table Atomic standalone",
+            "wiki/rfc-ast-markdown-chunker.md",
         ),
         (
-            "mineGitCochangeNoLocks GIT_OPTIONAL_LOCKS",
-            "repos/git/cochange.ts",
+            "Blake3CasValidator verify_cas_blake3 optimistic concurrency",
+            "wiki/rfc-blake3-cas-protocol.md",
         ),
         (
-            "resolveWorktreeGitdirLock gitdir",
-            "repos/git/worktree_lock.ts",
+            "SpendLedger check_soft_hard_caps 8.00 9.50 burst guard",
+            "wiki/spec-spend-ledger-caps.md",
         ),
         (
-            "fit_fractional_logistic_bce cloud_targets",
-            "repos/eval/calibration.py",
+            "IdentifierPretokenizer CamelCase PascalCase ident_tokens",
+            "wiki/spec-identifier-pretokenization.md",
         ),
         (
-            "compute_spearman_rank_correlation",
-            "repos/eval/spearman_eval.py",
+            "validate_origin_csrf 127.0.0.1 DNS rebinding",
+            "wiki/sec-mcp-origin-csrf.md",
         ),
         (
-            "CoalesceFseventsBurst debounceMs",
-            "repos/watch/fsevents.go",
+            "close_to_cancel_sse CancellationToken HTTP stream closes",
+            "wiki/pm-sse-disconnect-cancellation.md",
+        ),
+        (
+            "forbid_anyof_oneof find_forbidden_schema_keywords union-free",
+            "wiki/sec-union-free-mcp-schema.md",
+        ),
+        (
+            "quantize_mrl_int8 Matryoshka 127.0 coarse recall",
+            "wiki/rfc-mrl-int8-quantization.md",
+        ),
+        (
+            "run_wal_truncate_checkpoint PRAGMA wal_checkpoint TRUNCATE",
+            "wiki/rfc-wal-truncate-compaction.md",
+        ),
+        (
+            "mineGitCochangeNoLocks GIT_OPTIONAL_LOCKS enable_git_cochange",
+            "wiki/adr-git-cochange-opt-in.md",
+        ),
+        (
+            "resolveWorktreeGitdirLock gitdir rebase-merge linked worktrees",
+            "wiki/pm-git-worktree-lock-contention.md",
+        ),
+        (
+            "fit_fractional_logistic_bce cloud_targets shadow samples",
+            "wiki/spec-logistic-bce-calibration.md",
+        ),
+        (
+            "compute_spearman_rank_correlation ndcg_at_10 rerank-ab",
+            "wiki/spec-spearman-ndcg-eval.md",
+        ),
+        (
+            "CoalesceFseventsBurst debounceMs PrivacyFenceChanged",
+            "wiki/pm-fsevents-burst-coalescing.md",
         ),
     ]
 }

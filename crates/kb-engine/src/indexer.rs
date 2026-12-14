@@ -1,25 +1,27 @@
 //! Two-tier vault indexer:
-//! - Tier 1 (<150 ms): Markdown + Tree-sitter cAST + FTS5 + deterministic CSR edges + `_graph_overrides.yaml`
+//! - Tier 1 (<150 ms): AST-aware `pulldown-cmark` Markdown chunking + 2-level BLAKE3 Merkle CDC
+//!   + FTS5 + deterministic CSR edges + `_graph_overrides.yaml`
 //! - Tier 2 (batched): `EmbeddingGemma 2` `vec_chunks` + `vec_triples` + selective prose extraction
-//!   + `GIT_OPTIONAL_LOCKS=0` Git co-change + offline entity synonymy (`cos >= 0.85`).
+//!   + optional `GIT_OPTIONAL_LOCKS=0` Git co-change + offline entity synonymy (`cos >= 0.85`).
 
 use std::collections::HashSet;
 use std::path::Path;
 
 use chrono::Utc;
 use kb_core::{
-    ChunkRecord, ClaimTriple, CorpusKind, DocStatus, DocumentRecord, GraphOverrides, KbConfig,
-    KbResult, LocalOnlyPrivacyFence, PrivacyLevel, TrustTier, blake3_hex, canonical_vault_rel_path,
-    estimate_tokens, is_forbidden_config_or_override_path, normalize_vault_path, parse_markdown,
-    pretokenize_code, resolve_vault_path,
+    ChunkContext, ChunkRecord, ChunkerConfig, ClaimTriple, CorpusKind, DocStatus, DocumentRecord,
+    GraphOverrides, KbConfig, KbResult, LocalOnlyPrivacyFence, PrivacyLevel, TrustTier, blake3_hex,
+    canonical_vault_rel_path, chunk_markdown_ast, estimate_tokens,
+    is_forbidden_config_or_override_path, normalize_vault_path, parse_frontmatter, parse_markdown,
+    resolve_vault_path,
 };
 use kb_models::{
     EmbedOutcome, EmbedTask, EmbedderBackend, SelectiveExtractor, apply_graph_overrides,
     load_graph_overrides, parse_canonical_claims_markdown, qualifies_for_selective_extraction,
 };
 use kb_store::{
-    CodeLanguage, DocumentBundle, EdgeKind, GraphEdgeInput, LiveGraph, NodeKind, RetrievalStore,
-    SqliteRetrievalStore, mine_git_cochange_edges, parse_code_cast, should_ignore_path,
+    DocumentBundle, EdgeKind, GraphEdgeInput, LiveGraph, NodeKind, RetrievalStore,
+    SqliteRetrievalStore, mine_git_cochange_edges, should_ignore_path,
 };
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -28,11 +30,20 @@ use walkdir::WalkDir;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexSummary {
     pub docs_indexed: usize,
+    #[serde(default)]
+    pub docs_skipped_unchanged: usize,
     pub docs_removed: usize,
     pub chunks_embedded: usize,
     pub triples_embedded: usize,
     pub git_cochange_edges: usize,
     pub synonymy_edges: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SingleFileIndexOutcome {
+    Indexed,
+    SkippedUnchanged,
+    RemovedOrIgnored,
 }
 
 /// Index a single file (Tier 1 lexical/AST/graph commit + lock-free DeltaOverlay swap).
@@ -47,7 +58,7 @@ pub async fn index_single_file(
 ) -> KbResult<bool> {
     let fence =
         LocalOnlyPrivacyFence::load_for_vault(&config.vault_root, &config.local_only_ignore_path());
-    index_single_file_with_fence(
+    let outcome = index_single_file_with_fence(
         config,
         store,
         graph,
@@ -57,7 +68,8 @@ pub async fn index_single_file(
         rel_path,
         is_bulk_batch,
     )
-    .await
+    .await?;
+    Ok(matches!(outcome, SingleFileIndexOutcome::Indexed))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -70,7 +82,7 @@ async fn index_single_file_with_fence(
     privacy_fence: &LocalOnlyPrivacyFence,
     rel_path: &str,
     is_bulk_batch: bool,
-) -> KbResult<bool> {
+) -> KbResult<SingleFileIndexOutcome> {
     let norm = normalize_vault_path(rel_path)?;
     let abs = resolve_vault_path(&config.vault_root, &norm)?;
     let canon_rel = canonical_vault_rel_path(&config.vault_root, &abs)?;
@@ -79,69 +91,68 @@ async fn index_single_file_with_fence(
         if removed {
             graph.apply_doc_delta(&norm, Vec::new());
         }
-        return Ok(false);
+        return Ok(SingleFileIndexOutcome::RemovedOrIgnored);
     }
 
     // Skip non-text/binary/internal config, override, and steering files
     if is_forbidden_config_or_override_path(&norm)
         || is_forbidden_config_or_override_path(&canon_rel)
     {
-        return Ok(false);
+        return Ok(SingleFileIndexOutcome::RemovedOrIgnored);
     }
 
+    let lower = norm.to_ascii_lowercase();
     let is_markdown =
-        norm.ends_with(".md") || norm.ends_with(".markdown") || norm.ends_with(".txt");
-    let code_lang = CodeLanguage::from_path(&norm);
-    if !is_markdown && code_lang.is_none() {
-        return Ok(false);
+        lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".txt");
+    if !is_markdown {
+        return Ok(SingleFileIndexOutcome::RemovedOrIgnored);
     }
 
     let raw = match std::fs::read_to_string(&abs) {
         Ok(s) => s,
-        Err(_) => return Ok(false),
+        Err(_) => return Ok(SingleFileIndexOutcome::RemovedOrIgnored),
     };
     let content_hash = blake3_hex(raw.as_bytes());
     let doc_id = blake3_hex(norm.as_bytes());
 
-    let bundle = if let Some(lang) = code_lang {
-        let privacy = privacy_fence.effective_privacy(
-            &canon_rel,
-            privacy_fence.effective_privacy(&norm, PrivacyLevel::Standard),
-        );
-        let trust_tier = if norm.to_ascii_lowercase().starts_with("raw/")
-            || canon_rel.to_ascii_lowercase().starts_with("raw/")
-        {
-            TrustTier::UntrustedExternal
-        } else {
-            TrustTier::TrustedLocal
-        };
-        build_code_bundle(
-            &doc_id,
-            &norm,
-            &raw,
-            &content_hash,
-            lang,
-            trust_tier,
-            privacy,
-        )?
-    } else {
-        build_markdown_bundle(
-            &doc_id,
-            &norm,
-            &canon_rel,
-            &raw,
-            &content_hash,
-            extractor,
-            overrides,
-            privacy_fence,
-            is_bulk_batch,
-        )
-        .await?
-    };
+    // Level 1 BLAKE3 Merkle CDC: skip immediately with 0 SQLite writes & 0 re-embeds when
+    // `(content_hash, privacy)` is unchanged for a non-symlinked vault file.
+    if canon_rel == norm
+        && let Some((stored_hash, stored_privacy)) = store.get_doc_index_state(&norm)?
+        && stored_hash == content_hash
+    {
+        let current_privacy =
+            if privacy_fence.is_local_only(&norm) || privacy_fence.is_local_only(&canon_rel) {
+                PrivacyLevel::LocalOnly
+            } else if stored_privacy == PrivacyLevel::Standard {
+                PrivacyLevel::Standard
+            } else {
+                match parse_frontmatter(&raw) {
+                    Ok((fm, _)) => fm.effective_privacy(),
+                    Err(_) => PrivacyLevel::LocalOnly,
+                }
+            };
+        if current_privacy == stored_privacy {
+            return Ok(SingleFileIndexOutcome::SkippedUnchanged);
+        }
+    }
+
+    let bundle = build_markdown_bundle(
+        &doc_id,
+        &norm,
+        &canon_rel,
+        &raw,
+        &content_hash,
+        extractor,
+        overrides,
+        privacy_fence,
+        is_bulk_batch,
+    )
+    .await?;
 
     store.upsert_document_bundle(&bundle)?;
     graph.apply_doc_delta(&norm, bundle.edges);
-    Ok(true)
+    Ok(SingleFileIndexOutcome::Indexed)
 }
 
 /// Full vault reindex (`rm .kb/index.db && kb reindex` loses zero human data or overrides).
@@ -204,13 +215,14 @@ pub async fn reindex_vault_cancellable(
         }
     }
 
-    // Tier 1: Parse & commit every file
+    // Tier 1: Parse & commit modified/new Markdown files (Level 1 BLAKE3 Merkle CDC skips unchanged)
     let mut docs_indexed = 0usize;
+    let mut docs_skipped_unchanged = 0usize;
     for rel in &discovered_paths {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(kb_core::KbError::Internal("reindex cancelled".into()));
         }
-        if index_single_file_with_fence(
+        match index_single_file_with_fence(
             config,
             store,
             graph,
@@ -222,7 +234,9 @@ pub async fn reindex_vault_cancellable(
         )
         .await?
         {
-            docs_indexed += 1;
+            SingleFileIndexOutcome::Indexed => docs_indexed += 1,
+            SingleFileIndexOutcome::SkippedUnchanged => docs_skipped_unchanged += 1,
+            SingleFileIndexOutcome::RemovedOrIgnored => {}
         }
     }
 
@@ -230,36 +244,59 @@ pub async fn reindex_vault_cancellable(
         return Err(kb_core::KbError::Internal("reindex cancelled".into()));
     }
 
-    // Tier 2: Embed pending chunks and triples (defer error propagation until after
-    // persisting deterministic git co-change edges and rebuilding CSR so Tier 1 stays usable)
-    let embed_res = embed_pending_vectors(config, store, embedder, 5000).await;
+    // Tier 2: Drain ALL pending chunks & triples in batches (no silent 5000 cap).
+    // Defer non-cancellation error propagation until after persisting deterministic graph edges
+    // and rebuilding CSR so Tier 1 stays usable even if Ollama is unavailable.
+    let embed_res = embed_pending_vectors(config, store, embedder, None, cancel).await;
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(kb_core::KbError::Internal("reindex cancelled".into()));
+    }
 
-    // Persist mined Git co-change + offline entity synonymy edges to SQLite before rebuilding CSR
-    // so subsequent processes hydrate identical edges from SQLite without duplication.
-    // Offload synchronous `git log` subprocess to `spawn_blocking` so Tokio workers never stall.
-    let vault_root_for_git = config.vault_root.clone();
-    let mined_cochange =
-        tokio::task::spawn_blocking(move || mine_git_cochange_edges(&vault_root_for_git, 300, 15))
-            .await
-            .map_err(|e| kb_core::KbError::Internal(format!("git co-change task failed: {e}")))?;
-    let git_edges: Vec<GraphEdgeInput> = mined_cochange
-        .into_iter()
-        .map(|ge| GraphEdgeInput {
-            src_key: format!("doc:{}", ge.path_a),
-            src_kind: NodeKind::Document,
-            src_label: ge.path_a.clone(),
-            src_path: Some(ge.path_a),
-            dst_key: format!("doc:{}", ge.path_b),
-            dst_kind: NodeKind::Document,
-            dst_label: ge.path_b.clone(),
-            dst_path: Some(ge.path_b),
-            kind: EdgeKind::GitCochange,
-            weight: ge.weight,
-            valid_from_epoch: None,
-            valid_until_epoch: None,
-            source_doc_path: Some("_git_cochange".to_string()),
+    // Optional Git co-change mining gated behind `config.storage.enable_git_cochange` (default false),
+    // strictly excluding `proposed/` and `local_only` (both fence-matched and frontmatter-declared).
+    let git_edges: Vec<GraphEdgeInput> = if config.storage.enable_git_cochange {
+        let excluded_paths: HashSet<String> = store
+            .list_all_documents()?
+            .into_iter()
+            .filter(|d| {
+                d.privacy == PrivacyLevel::LocalOnly
+                    || d.status == DocStatus::Proposed
+                    || d.rel_path.to_ascii_lowercase().starts_with("proposed/")
+            })
+            .map(|d| d.rel_path)
+            .collect();
+        let vault_root_for_git = config.vault_root.clone();
+        let fence_for_git = privacy_fence.clone();
+        let mined_cochange = tokio::task::spawn_blocking(move || {
+            mine_git_cochange_edges(&vault_root_for_git, 300, 15, &fence_for_git, |p| {
+                !p.to_ascii_lowercase().starts_with("proposed/")
+                    && !fence_for_git.is_local_only(p)
+                    && !excluded_paths.contains(p)
+            })
         })
-        .collect();
+        .await
+        .map_err(|e| kb_core::KbError::Internal(format!("git co-change task failed: {e}")))?;
+        mined_cochange
+            .into_iter()
+            .map(|ge| GraphEdgeInput {
+                src_key: format!("doc:{}", ge.path_a),
+                src_kind: NodeKind::Document,
+                src_label: ge.path_a.clone(),
+                src_path: Some(ge.path_a),
+                dst_key: format!("doc:{}", ge.path_b),
+                dst_kind: NodeKind::Document,
+                dst_label: ge.path_b.clone(),
+                dst_path: Some(ge.path_b),
+                kind: EdgeKind::GitCochange,
+                weight: ge.weight,
+                valid_from_epoch: None,
+                valid_until_epoch: None,
+                source_doc_path: Some("_git_cochange".to_string()),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let git_cochange_edges = git_edges.len();
     store.replace_source_graph_edges("_git_cochange", &git_edges)?;
 
@@ -275,6 +312,7 @@ pub async fn reindex_vault_cancellable(
 
     Ok(IndexSummary {
         docs_indexed,
+        docs_skipped_unchanged,
         docs_removed,
         chunks_embedded,
         triples_embedded,
@@ -283,13 +321,17 @@ pub async fn reindex_vault_cancellable(
     })
 }
 
-/// Tier 2 vector embedding worker: embeds pending `vec_chunks` and `vec_triples` in batches
+/// Tier 2 vector embedding worker: drains pending `vec_chunks` and `vec_triples` in batches
 /// using official asymmetric `EmbeddingGemma 2` prompts.
+///
+/// When `max_items` is `None`, drains ALL pending chunks and triples across arbitrarily many
+/// batches until none remain (no silent cap), honoring `cancel` between every batch.
 pub async fn embed_pending_vectors(
     config: &KbConfig,
     store: &SqliteRetrievalStore,
     embedder: &EmbedderBackend,
-    max_items: usize,
+    max_items: Option<usize>,
+    cancel: Option<&CancellationToken>,
 ) -> KbResult<(usize, usize)> {
     let stats = store.stats()?;
     let dim = embedder.target_dim(stats.chunk_count);
@@ -297,23 +339,33 @@ pub async fn embed_pending_vectors(
     let mut chunks_done = 0usize;
     let mut triples_done = 0usize;
 
-    let pending_chunks = store.list_pending_embedding_chunks(max_items)?;
-    for batch in pending_chunks.chunks(batch_size) {
+    loop {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(kb_core::KbError::Internal("embedding cancelled".into()));
+        }
+        let fetch_limit = match max_items {
+            Some(cap) => {
+                let remaining = cap.saturating_sub(chunks_done);
+                if remaining == 0 {
+                    break;
+                }
+                remaining.min(batch_size)
+            }
+            None => batch_size,
+        };
+        let batch = store.list_pending_embedding_chunks(fetch_limit)?;
+        if batch.is_empty() {
+            break;
+        }
         let prompts: Vec<String> = batch
             .iter()
-            .map(|c| match c.corpus_kind {
-                CorpusKind::Code => EmbedTask::CodeDocument {
-                    filepath: &c.rel_path,
-                    symbol: c.symbols.split_whitespace().next().unwrap_or("module"),
-                    code: &c.prose,
-                }
-                .format_prompt(),
-                _ => EmbedTask::NoteDocument {
+            .map(|c| {
+                EmbedTask::NoteDocument {
                     title: &c.rel_path,
                     section: &c.section_path,
                     text: &c.prose,
                 }
-                .format_prompt(),
+                .format_prompt()
             })
             .collect();
 
@@ -322,6 +374,13 @@ pub async fn embed_pending_vectors(
             .await?
         {
             EmbedOutcome::Ready(vecs) => {
+                if vecs.len() != batch.len() {
+                    return Err(kb_core::KbError::Internal(format!(
+                        "embedder returned {} vectors for {} chunks",
+                        vecs.len(),
+                        batch.len()
+                    )));
+                }
                 let pairs: Vec<(String, CorpusKind, Vec<f32>)> = batch
                     .iter()
                     .zip(vecs)
@@ -344,8 +403,24 @@ pub async fn embed_pending_vectors(
         }
     }
 
-    let pending_triples = store.list_pending_embedding_triples(max_items)?;
-    for batch in pending_triples.chunks(batch_size) {
+    loop {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(kb_core::KbError::Internal("embedding cancelled".into()));
+        }
+        let fetch_limit = match max_items {
+            Some(cap) => {
+                let remaining = cap.saturating_sub(triples_done);
+                if remaining == 0 {
+                    break;
+                }
+                remaining.min(batch_size)
+            }
+            None => batch_size,
+        };
+        let batch = store.list_pending_embedding_triples(fetch_limit)?;
+        if batch.is_empty() {
+            break;
+        }
         let prompts: Vec<String> = batch
             .iter()
             .map(|t| {
@@ -362,6 +437,13 @@ pub async fn embed_pending_vectors(
             .await?
         {
             EmbedOutcome::Ready(vecs) => {
+                if vecs.len() != batch.len() {
+                    return Err(kb_core::KbError::Internal(format!(
+                        "embedder returned {} vectors for {} triples",
+                        vecs.len(),
+                        batch.len()
+                    )));
+                }
                 let pairs: Vec<(String, Vec<f32>)> = batch
                     .iter()
                     .zip(vecs)
@@ -385,159 +467,6 @@ pub async fn embed_pending_vectors(
     }
 
     Ok((chunks_done, triples_done))
-}
-
-fn build_code_bundle(
-    doc_id: &str,
-    rel_path: &str,
-    source: &str,
-    content_hash: &str,
-    lang: CodeLanguage,
-    trust_tier: TrustTier,
-    privacy: PrivacyLevel,
-) -> KbResult<DocumentBundle> {
-    let cast = parse_code_cast(
-        doc_id,
-        rel_path,
-        source,
-        lang,
-        DocStatus::Active,
-        trust_tier,
-        privacy,
-    )?;
-
-    let repo = rel_path
-        .strip_prefix("repos/")
-        .or_else(|| rel_path.strip_prefix("raw/repos/"))
-        .and_then(|rest| rest.split('/').next())
-        .map(str::to_string);
-
-    let sym_names: Vec<&str> = cast
-        .symbols
-        .iter()
-        .take(6)
-        .map(|s| s.name.as_str())
-        .collect();
-    let l0 = if sym_names.is_empty() {
-        format!("{} source file ({})", lang.as_str(), rel_path)
-    } else {
-        format!(
-            "{} ({}): defines {}",
-            rel_path,
-            lang.as_str(),
-            sym_names.join(", ")
-        )
-    };
-
-    let doc = DocumentRecord {
-        doc_id: doc_id.to_string(),
-        rel_path: rel_path.to_string(),
-        title: Path::new(rel_path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(rel_path)
-            .to_string(),
-        corpus_kind: CorpusKind::Code,
-        doc_type: "code".to_string(),
-        status: DocStatus::Active,
-        trust_tier,
-        pinned: false,
-        privacy,
-        tags: vec![lang.as_str().to_string()],
-        repo,
-        source_url: None,
-        valid_from_epoch: None,
-        valid_until_epoch: None,
-        supersedes: Vec::new(),
-        content_hash: content_hash.to_string(),
-        token_count: estimate_tokens(source),
-        l0_abstract: l0,
-        updated_at: Utc::now(),
-    };
-
-    let mut edges = Vec::new();
-    let doc_key = format!("doc:{rel_path}");
-
-    for imp in &cast.file_imports {
-        edges.push(GraphEdgeInput {
-            src_key: doc_key.clone(),
-            src_kind: NodeKind::Document,
-            src_label: doc.title.clone(),
-            src_path: Some(rel_path.to_string()),
-            dst_key: format!("ent:{}", imp.to_ascii_lowercase()),
-            dst_kind: NodeKind::Entity,
-            dst_label: imp.clone(),
-            dst_path: None,
-            kind: EdgeKind::Imports,
-            weight: 1.0,
-            valid_from_epoch: None,
-            valid_until_epoch: None,
-            source_doc_path: Some(rel_path.to_string()),
-        });
-    }
-
-    for sym in &cast.symbols {
-        let sym_key = format!("sym:{}", sym.name);
-        edges.push(GraphEdgeInput {
-            src_key: doc_key.clone(),
-            src_kind: NodeKind::Document,
-            src_label: doc.title.clone(),
-            src_path: Some(rel_path.to_string()),
-            dst_key: sym_key.clone(),
-            dst_kind: NodeKind::Symbol,
-            dst_label: sym.name.clone(),
-            dst_path: Some(rel_path.to_string()),
-            kind: EdgeKind::Defines,
-            weight: 1.0,
-            valid_from_epoch: None,
-            valid_until_epoch: None,
-            source_doc_path: Some(rel_path.to_string()),
-        });
-        for callee in &sym.calls {
-            edges.push(GraphEdgeInput {
-                src_key: sym_key.clone(),
-                src_kind: NodeKind::Symbol,
-                src_label: sym.name.clone(),
-                src_path: Some(rel_path.to_string()),
-                dst_key: format!("sym:{callee}"),
-                dst_kind: NodeKind::Symbol,
-                dst_label: callee.clone(),
-                dst_path: None,
-                kind: EdgeKind::Calls,
-                weight: 1.0,
-                valid_from_epoch: None,
-                valid_until_epoch: None,
-                source_doc_path: Some(rel_path.to_string()),
-            });
-        }
-    }
-
-    for ch in &cast.chunks {
-        edges.push(GraphEdgeInput {
-            src_key: doc_key.clone(),
-            src_kind: NodeKind::Document,
-            src_label: doc.title.clone(),
-            src_path: Some(rel_path.to_string()),
-            dst_key: format!("chunk:{}", ch.chunk_id),
-            dst_kind: NodeKind::Chunk,
-            dst_label: ch.section_path.clone(),
-            dst_path: Some(rel_path.to_string()),
-            kind: EdgeKind::DocChunk,
-            weight: 1.0,
-            valid_from_epoch: None,
-            valid_until_epoch: None,
-            source_doc_path: Some(rel_path.to_string()),
-        });
-    }
-
-    Ok(DocumentBundle {
-        doc,
-        chunks: cast.chunks,
-        headings: Vec::new(),
-        symbols: cast.symbols,
-        edges,
-        claims: Vec::new(), // Code NEVER undergoes LLM extraction
-    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -625,7 +554,10 @@ async fn build_markdown_bundle(
         pinned: fm.is_pinned(),
         privacy,
         tags: fm.tags.clone(),
-        repo: fm.repo.clone(),
+        domain: fm.domain.clone(),
+        scope: fm.scope.clone(),
+        library: fm.library.clone(),
+        version_range: fm.version_range.clone(),
         source_url: fm.source_url.clone(),
         valid_from_epoch: valid_from,
         valid_until_epoch: valid_until,
@@ -636,8 +568,55 @@ async fn build_markdown_bundle(
         updated_at: Utc::now(),
     };
 
-    // Build section-aligned Markdown chunks (preserving line spans & callout pin metadata)
-    let chunks = chunk_markdown_document(doc_id, rel_path, raw, &parsed, &doc);
+    // Build AST-aware structurally intact Markdown chunks via `pulldown-cmark`
+    // (zero bisected fenced code blocks/tables/callouts + deterministic breadcrumbs + stable chunk hashes)
+    let chunk_ctx = ChunkContext {
+        title: &doc.title,
+        doc_type: &doc.doc_type,
+        status: doc.status.as_str(),
+        domain: doc.domain.as_deref(),
+        library: doc.library.as_deref(),
+        scope: doc.scope.as_deref(),
+        tags: &doc.tags,
+    };
+    let md_chunks = chunk_markdown_ast(
+        &parsed.body,
+        parsed.body_start_line,
+        &chunk_ctx,
+        &ChunkerConfig::default(),
+    );
+    let chunks: Vec<ChunkRecord> = md_chunks
+        .into_iter()
+        .enumerate()
+        .map(|(idx, mc)| {
+            let is_pinned_callout = mc.is_pinned_callout
+                || parsed
+                    .pin_callouts
+                    .iter()
+                    .any(|p| p.line_start <= mc.line_end && p.line_end >= mc.line_start);
+            ChunkRecord {
+                chunk_id: format!("{doc_id}#c{idx}"),
+                doc_id: doc_id.to_string(),
+                rel_path: rel_path.to_string(),
+                corpus_kind: doc.corpus_kind,
+                section_path: mc.section_path,
+                line_start: mc.line_start,
+                line_end: mc.line_end,
+                title_headings_tags: mc.title_headings_tags,
+                ident_tokens: mc.ident_tokens,
+                prose: mc.searchable_text,
+                content_hash: mc.chunk_hash,
+                token_count: mc.token_count,
+                status: doc.status,
+                trust_tier: doc.trust_tier,
+                privacy: doc.privacy,
+                valid_from_epoch: doc.valid_from_epoch,
+                valid_until_epoch: doc.valid_until_epoch,
+                is_atomic_block: mc.is_atomic_block,
+                is_pinned_callout,
+            }
+        })
+        .collect();
 
     // Selective claim extraction ONLY on canonical wiki/claims/*.md OR long unlinked prose (>400 words)
     let word_count = parsed.body.split_whitespace().count();
@@ -838,47 +817,18 @@ async fn build_markdown_bundle(
         doc,
         chunks,
         headings: parsed.headings,
-        symbols: Vec::new(),
         edges,
         claims,
     })
 }
 
 fn has_recognized_file_extension(path: &str) -> bool {
-    if CodeLanguage::from_path(path).is_some() {
-        return true;
-    }
     let Some(ext) = Path::new(path).extension().and_then(|s| s.to_str()) else {
         return false;
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "md" | "markdown"
-            | "txt"
-            | "rs"
-            | "ts"
-            | "tsx"
-            | "js"
-            | "jsx"
-            | "py"
-            | "go"
-            | "json"
-            | "yaml"
-            | "yml"
-            | "toml"
-            | "sh"
-            | "sql"
-            | "html"
-            | "css"
-            | "c"
-            | "h"
-            | "cpp"
-            | "hpp"
-            | "java"
-            | "rb"
-            | "swift"
-            | "kt"
-            | "zig"
+        "md" | "markdown" | "txt" | "json" | "yaml" | "yml" | "toml" | "html" | "pdf" | "csv"
     )
 }
 
@@ -913,149 +863,16 @@ fn infer_path_from_wikilink(target: &str) -> Option<String> {
     }
 }
 
-fn chunk_markdown_document(
-    doc_id: &str,
-    rel_path: &str,
-    raw: &str,
-    parsed: &kb_core::ParsedMarkdown,
-    doc: &DocumentRecord,
-) -> Vec<ChunkRecord> {
-    let all_lines: Vec<&str> = raw.lines().collect();
-    if all_lines.is_empty() {
-        return Vec::new();
-    }
-
-    let mut sections: Vec<(String, usize, usize)> = Vec::new();
-    if parsed.headings.is_empty() {
-        sections.push((
-            doc.title.clone(),
-            parsed.body_start_line.min(all_lines.len()),
-            all_lines.len(),
-        ));
-    } else {
-        // Optional intro before first heading
-        let first_h = parsed.headings[0].line_start;
-        if first_h > parsed.body_start_line {
-            sections.push((
-                format!("{} (Intro)", doc.title),
-                parsed.body_start_line,
-                first_h - 1,
-            ));
-        }
-        // Leaf-level spans between consecutive headings
-        for idx in 0..parsed.headings.len() {
-            let start = parsed.headings[idx].line_start;
-            let end = if idx + 1 < parsed.headings.len() {
-                parsed.headings[idx + 1]
-                    .line_start
-                    .saturating_sub(1)
-                    .max(start)
-            } else {
-                all_lines.len()
-            };
-            sections.push((parsed.headings[idx].disambiguated_path.clone(), start, end));
-        }
-    }
-
-    let max_chunk_chars = 2200usize;
-    let mut chunks = Vec::new();
-    for (sec_path, l_start, l_end) in sections {
-        let s_idx = l_start.saturating_sub(1).min(all_lines.len());
-        let e_idx = l_end.min(all_lines.len());
-        if s_idx >= e_idx {
-            continue;
-        }
-        let sec_lines = &all_lines[s_idx..e_idx];
-        let mut cur_start = l_start;
-        let mut buf = String::new();
-        let mut cur_end = l_start;
-
-        for (offset, line) in sec_lines.iter().enumerate() {
-            let abs_l = l_start + offset;
-            if !buf.is_empty() && buf.len() + line.len() + 1 > max_chunk_chars {
-                push_md_chunk(
-                    &mut chunks,
-                    doc_id,
-                    rel_path,
-                    &sec_path,
-                    cur_start,
-                    cur_end,
-                    &buf,
-                    parsed,
-                    doc,
-                );
-                buf.clear();
-                cur_start = abs_l;
-            }
-            if !buf.is_empty() {
-                buf.push('\n');
-            }
-            buf.push_str(line);
-            cur_end = abs_l;
-        }
-        if !buf.trim().is_empty() {
-            push_md_chunk(
-                &mut chunks,
-                doc_id,
-                rel_path,
-                &sec_path,
-                cur_start,
-                cur_end,
-                &buf,
-                parsed,
-                doc,
-            );
-        }
-    }
-    chunks
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_md_chunk(
-    chunks: &mut Vec<ChunkRecord>,
-    doc_id: &str,
-    rel_path: &str,
-    sec_path: &str,
-    line_start: usize,
-    line_end: usize,
-    text: &str,
-    parsed: &kb_core::ParsedMarkdown,
-    doc: &DocumentRecord,
-) {
-    let idx = chunks.len();
-    let is_pinned_callout = parsed
-        .pin_callouts
-        .iter()
-        .any(|p| p.line_start <= line_end && p.line_end >= line_start);
-    let symbols = doc.tags.join(" ");
-    chunks.push(ChunkRecord {
-        chunk_id: format!("{doc_id}#c{idx}"),
-        doc_id: doc_id.to_string(),
-        rel_path: rel_path.to_string(),
-        corpus_kind: doc.corpus_kind,
-        section_path: sec_path.to_string(),
-        line_start,
-        line_end,
-        symbols,
-        code_tokens: pretokenize_code(text),
-        prose: text.to_string(),
-        content_hash: blake3_hex(text.as_bytes()),
-        token_count: estimate_tokens(text),
-        status: doc.status,
-        trust_tier: doc.trust_tier,
-        privacy: doc.privacy,
-        valid_from_epoch: doc.valid_from_epoch,
-        valid_until_epoch: doc.valid_until_epoch,
-        is_pinned_callout,
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use kb_core::SpendLedger;
-    use kb_models::{DeterministicHashEmbedder, EmbedderBackend, SelectiveExtractor};
+    use kb_models::{
+        DeterministicHashEmbedder, EmbedTransport, EmbedTransportFuture, EmbedderBackend,
+        OllamaEmbedder, SelectiveExtractor,
+    };
     use kb_store::{EdgeKind, LiveGraph, RetrievalStore, SqliteRetrievalStore};
     use parking_lot::Mutex;
     use tempfile::TempDir;
@@ -1063,15 +880,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wikilink_normalization_preserves_code_and_markdown_extensions() {
-        assert_eq!(
-            normalize_wikilink_to_key("repos/core/ppr.rs"),
-            "doc:repos/core/ppr.rs"
-        );
-        assert_eq!(
-            infer_path_from_wikilink("repos/core/ppr.rs"),
-            Some("repos/core/ppr.rs".to_string())
-        );
+    fn wikilink_normalization_preserves_markdown_and_document_extensions() {
         assert_eq!(
             normalize_wikilink_to_key("wiki/adr-001"),
             "doc:wiki/adr-001.md"
@@ -1096,33 +905,47 @@ mod tests {
             infer_path_from_wikilink("wiki/notes.markdown"),
             Some("wiki/notes.markdown".to_string())
         );
+        assert_eq!(
+            normalize_wikilink_to_key("raw/paper.txt"),
+            "doc:raw/paper.txt"
+        );
+        assert_eq!(
+            infer_path_from_wikilink("raw/paper.txt"),
+            Some("raw/paper.txt".to_string())
+        );
         assert_eq!(normalize_wikilink_to_key("NoteName"), "doc:notename");
         assert_eq!(infer_path_from_wikilink("NoteName"), None);
     }
 
     #[tokio::test]
-    async fn indexer_connects_code_wikilinks_scopes_stem_aliases_and_tags_raw_code_untrusted() {
+    async fn indexer_connects_markdown_wikilinks_skips_code_files_and_scopes_stem_aliases() {
         let dir = TempDir::new().unwrap();
         let mut cfg = crate::BrainEngine::init_vault(dir.path()).unwrap();
         cfg.cloud.enabled = false;
 
-        std::fs::create_dir_all(dir.path().join("repos/core")).unwrap();
-        std::fs::create_dir_all(dir.path().join("raw/repos/ext")).unwrap();
+        std::fs::create_dir_all(dir.path().join("wiki/specs")).unwrap();
+        std::fs::create_dir_all(dir.path().join("raw/clips")).unwrap();
         std::fs::create_dir_all(dir.path().join("secrets")).unwrap();
 
         std::fs::write(
             dir.path().join("wiki/graph-architecture.md"),
-            "---\ntitle: Graph Arch\nstatus: active\n---\n# Graph\nSee [[repos/core/ppr.rs]] and [[foo]].\n",
+            "---\ntitle: Graph Arch\nstatus: active\ndomain: graph\n---\n# Graph\nSee [[wiki/specs/ppr-design]] and [[foo]].\n",
         )
         .unwrap();
         std::fs::write(
-            dir.path().join("repos/core/ppr.rs"),
-            "pub fn run_ppr() -> f32 { 1.0 }\n",
+            dir.path().join("wiki/specs/ppr-design.md"),
+            "---\ntitle: PPR Design\nstatus: active\n---\n# PPR\nDual-node PersonalizedPageRank.\n",
+        )
+        .unwrap();
+        // Source code files MUST be ignored (Code Intelligence removed in Phase 0)
+        std::fs::write(
+            dir.path().join("wiki/ignored-code.rs"),
+            "pub fn should_not_be_indexed() -> usize { 7 }\n",
         )
         .unwrap();
         std::fs::write(
-            dir.path().join("raw/repos/ext/untrusted.rs"),
-            "pub fn external_snippet() -> usize { 7 }\n",
+            dir.path().join("raw/clips/external-note.md"),
+            "---\ntitle: External Clip\nstatus: active\n---\n# Clip\nUntrusted external source.\n",
         )
         .unwrap();
         std::fs::write(
@@ -1174,7 +997,7 @@ mod tests {
             .await
             .unwrap();
 
-        // 1. [[repos/core/ppr.rs]] connects graph-architecture.md -> doc:repos/core/ppr.rs (NOT .rs.md)
+        // 1. [[wiki/specs/ppr-design]] connects graph-architecture.md -> doc:wiki/specs/ppr-design.md
         let snap = graph.snapshot();
         let exp = snap.expand_hops(
             &["doc:wiki/graph-architecture.md".into()],
@@ -1184,19 +1007,17 @@ mod tests {
             None,
         );
         assert!(
-            exp.edges.iter().any(|e| e.dst == "doc:repos/core/ppr.rs"),
-            "expected wikilink edge to doc:repos/core/ppr.rs, got {:?}",
             exp.edges
-        );
-        assert!(
-            !exp.edges
                 .iter()
-                .any(|e| e.dst == "doc:repos/core/ppr.rs.md"),
-            "must NOT emit bogus .rs.md edge: {:?}",
+                .any(|e| e.dst == "doc:wiki/specs/ppr-design.md"),
+            "expected wikilink edge to doc:wiki/specs/ppr-design.md, got {:?}",
             exp.edges
         );
 
-        // 2. Bare stem alias `doc:foo` connects ONLY to `wiki/foo.md`, never proposed/raw/secrets
+        // 2. Source code `.rs` files MUST NOT be indexed
+        assert!(store.get_document("wiki/ignored-code.rs").unwrap().is_none());
+
+        // 3. Bare stem alias `doc:foo` connects ONLY to `wiki/foo.md`, never proposed/raw/secrets
         let foo_exp = snap.expand_hops(&["doc:foo".into()], "out", &[EdgeKind::Wikilink], 1, None);
         let foo_dsts: Vec<&str> = foo_exp.edges.iter().map(|e| e.dst.as_str()).collect();
         assert_eq!(
@@ -1205,31 +1026,26 @@ mod tests {
             "doc:foo stem alias must not collide with proposed/raw/secrets: {foo_dsts:?}"
         );
 
-        // 3. raw/repos/ext/untrusted.rs MUST be indexed with TrustTier::UntrustedExternal
-        let raw_code = store
-            .get_document("raw/repos/ext/untrusted.rs")
+        // 4. raw/clips/external-note.md MUST be indexed with TrustTier::UntrustedExternal
+        let raw_doc = store
+            .get_document("raw/clips/external-note.md")
             .unwrap()
-            .expect("raw code doc should be indexed");
-        assert_eq!(raw_code.trust_tier, TrustTier::UntrustedExternal);
-        let raw_chunks = store.list_doc_chunks(&raw_code.doc_id).unwrap();
+            .expect("raw doc should be indexed");
+        assert_eq!(raw_doc.trust_tier, TrustTier::UntrustedExternal);
+        let raw_chunks = store.list_doc_chunks(&raw_doc.doc_id).unwrap();
         assert!(!raw_chunks.is_empty());
         assert!(
             raw_chunks
                 .iter()
                 .all(|c| c.trust_tier == TrustTier::UntrustedExternal)
         );
-        let trusted_code = store
-            .get_document("repos/core/ppr.rs")
-            .unwrap()
-            .expect("trusted code doc should be indexed");
-        assert_eq!(trusted_code.trust_tier, TrustTier::TrustedLocal);
 
-        // 4. Protected config/override/steering files are skipped during indexing
+        // 5. Protected config/override/steering files are skipped during indexing
         assert!(store.get_document("wiki/_steering.md").unwrap().is_none());
         assert!(store.get_document("kb.toml").unwrap().is_none());
         assert!(store.get_document(".gitignore").unwrap().is_none());
 
-        // 5. Vault-aware privacy fence detects symlinks into secrets/ when indexed
+        // 6. Vault-aware privacy fence detects symlinks into secrets/ when indexed
         #[cfg(unix)]
         {
             let overrides = load_graph_overrides(&cfg.graph_overrides_path());
@@ -1250,6 +1066,340 @@ mod tests {
                 .expect("in-vault symlink indexed");
             assert_eq!(linked.privacy, PrivacyLevel::LocalOnly);
         }
+    }
+
+    struct CountingEmbedTransport {
+        calls: AtomicUsize,
+        items_embedded: AtomicUsize,
+        dim: usize,
+    }
+
+    impl CountingEmbedTransport {
+        fn new(dim: usize) -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                items_embedded: AtomicUsize::new(0),
+                dim,
+            })
+        }
+
+        fn reset(&self) {
+            self.calls.store(0, Ordering::SeqCst);
+            self.items_embedded.store(0, Ordering::SeqCst);
+        }
+    }
+
+    impl EmbedTransport for CountingEmbedTransport {
+        fn post_embed_json<'a>(
+            &'a self,
+            _url: &'a str,
+            body: &'a serde_json::Value,
+        ) -> EmbedTransportFuture<'a> {
+            let count = body
+                .get("input")
+                .and_then(|v| v.as_array())
+                .map_or(1, Vec::len);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.items_embedded.fetch_add(count, Ordering::SeqCst);
+            let dim = self.dim;
+            Box::pin(async move {
+                let mut vecs = Vec::with_capacity(count);
+                for idx in 0..count {
+                    let mut v = vec![0.0f32; dim];
+                    v[idx % dim] = 1.0;
+                    vecs.push(v);
+                }
+                Ok((200, serde_json::json!({ "embeddings": vecs }).to_string()))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn two_level_blake3_merkle_cdc_skips_unchanged_and_reuses_unchanged_chunk_vectors() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = crate::BrainEngine::init_vault(dir.path()).unwrap();
+        cfg.cloud.enabled = false;
+        cfg.server.wakeup_budget_ms = 5_000;
+        cfg.embedder.mrl_dim_default = 16;
+
+        let sec_a = "Alpha section describes deterministic BLAKE3 Merkle CDC content addressing across stable heading boundaries. ".repeat(6);
+        let sec_b_v1 = "Beta section describes original retry backoff policy with exponential jitter and bounded queues. ".repeat(6);
+        let sec_c = "Gamma section describes storage durability guarantees with SQLite WAL truncate checkpoints. ".repeat(6);
+
+        let multi_sec_path = dir.path().join("wiki/rfc-cdc.md");
+        std::fs::write(
+            &multi_sec_path,
+            format!(
+                "---\ntitle: RFC Merkle CDC\ntype: spec\nstatus: active\ndomain: indexing\nlibrary: kb-engine\n---\n# Overview\n\n{sec_a}\n\n## Retry Policy\n\n{sec_b_v1}\n\n## Storage Durability\n\n{sec_c}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("wiki/unchanged-note.md"),
+            "---\ntitle: Unchanged Sibling\nstatus: active\n---\n# Stable\nThis sibling file never changes.\n",
+        )
+        .unwrap();
+
+        let store = SqliteRetrievalStore::open(&cfg.index_db_path(), None).unwrap();
+        let graph = LiveGraph::new(256);
+        let spend = Arc::new(Mutex::new(
+            SpendLedger::open(&cfg.spend_db_path(), 8.0, 9.5, 2.0).unwrap(),
+        ));
+        let counter = CountingEmbedTransport::new(16);
+        let embedder = EmbedderBackend::Ollama(Arc::new(
+            OllamaEmbedder::new(cfg.embedder.clone())
+                .unwrap()
+                .with_transport(counter.clone()),
+        ));
+        let extractor =
+            SelectiveExtractor::new(cfg.cloud.clone(), spend, cfg.extraction_cache_path());
+
+        // 1. Cold initial reindex: indexes both files and embeds all 4 chunks (3 in rfc-cdc + 1 in unchanged-note)
+        let s1 = reindex_vault(&cfg, &store, &graph, &embedder, &extractor)
+            .await
+            .unwrap();
+        assert_eq!(s1.docs_indexed, 2);
+        assert_eq!(s1.docs_skipped_unchanged, 0);
+        let rfc_doc = store.get_document("wiki/rfc-cdc.md").unwrap().unwrap();
+        let initial_chunks = store.list_doc_chunks(&rfc_doc.doc_id).unwrap();
+        assert_eq!(initial_chunks.len(), 3, "expected 3 heading-aligned chunks");
+        assert_eq!(s1.chunks_embedded, initial_chunks.len() + 1);
+        assert_eq!(counter.items_embedded.load(Ordering::SeqCst), 4);
+
+        // 2. Level 1 Merkle CDC: unchanged reindex MUST skip both files with 0 re-embeds & 0 embedder calls!
+        counter.reset();
+        let s2 = reindex_vault(&cfg, &store, &graph, &embedder, &extractor)
+            .await
+            .unwrap();
+        assert_eq!(s2.docs_indexed, 0, "unchanged files must be skipped at Level 1");
+        assert_eq!(s2.docs_skipped_unchanged, 2);
+        assert_eq!(s2.chunks_embedded, 0);
+        assert_eq!(counter.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(counter.items_embedded.load(Ordering::SeqCst), 0);
+
+        // 3. Level 2 Merkle CDC: edit ONLY the middle `## Retry Policy` section of `wiki/rfc-cdc.md`!
+        //    `unchanged-note.md` skips at Level 1; in `rfc-cdc.md`, `# Overview` & `## Storage Durability`
+        //    keep identical `chunk_hash` so SQLite restores their vectors and ONLY 1 modified chunk re-embeds!
+        counter.reset();
+        let sec_b_v2 = "Beta section UPDATED retry policy with circuit breaker threshold and adaptive token bucket pacing. ".repeat(6);
+        std::fs::write(
+            &multi_sec_path,
+            format!(
+                "---\ntitle: RFC Merkle CDC\ntype: spec\nstatus: active\ndomain: indexing\nlibrary: kb-engine\n---\n# Overview\n\n{sec_a}\n\n## Retry Policy\n\n{sec_b_v2}\n\n## Storage Durability\n\n{sec_c}\n"
+            ),
+        )
+        .unwrap();
+        let s3 = reindex_vault(&cfg, &store, &graph, &embedder, &extractor)
+            .await
+            .unwrap();
+        assert_eq!(s3.docs_indexed, 1, "only modified file should re-index");
+        assert_eq!(s3.docs_skipped_unchanged, 1, "sibling file skipped at Level 1");
+        assert_eq!(
+            s3.chunks_embedded, 1,
+            "Level 2 CDC must preserve 2 unchanged chunk vectors and re-embed ONLY the 1 modified chunk"
+        );
+        assert_eq!(counter.items_embedded.load(Ordering::SeqCst), 1);
+        assert_eq!(store.stats().unwrap().vec_pending_docs, 0);
+        assert_eq!(store.stats().unwrap().vec_chunk_count, 4);
+    }
+
+    #[tokio::test]
+    async fn embed_pending_vectors_drains_all_batches_without_cap_and_respects_cancellation() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = crate::BrainEngine::init_vault(dir.path()).unwrap();
+        cfg.cloud.enabled = false;
+        cfg.embedder.batch_size = 7; // Force many batches across >50 chunks
+        cfg.embedder.mrl_dim_default = 16;
+        cfg.server.wakeup_budget_ms = 5_000;
+
+        // Create 60 docs -> 60 chunks -> ceil(60 / 7) = 9 batches
+        for i in 0..60 {
+            std::fs::write(
+                dir.path().join(format!("wiki/drain-{i:03}.md")),
+                format!(
+                    "---\ntitle: Drain Note {i}\nstatus: active\n---\n# Section {i}\nBatch drain verification document number {i}.\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        let store = SqliteRetrievalStore::open(&cfg.index_db_path(), None).unwrap();
+        let graph = LiveGraph::new(256);
+        let spend = Arc::new(Mutex::new(
+            SpendLedger::open(&cfg.spend_db_path(), 8.0, 9.5, 2.0).unwrap(),
+        ));
+        let counter = CountingEmbedTransport::new(16);
+        let embedder = EmbedderBackend::Ollama(Arc::new(
+            OllamaEmbedder::new(cfg.embedder.clone())
+                .unwrap()
+                .with_transport(counter.clone()),
+        ));
+        let extractor =
+            SelectiveExtractor::new(cfg.cloud.clone(), spend, cfg.extraction_cache_path());
+
+        let summary = reindex_vault(&cfg, &store, &graph, &embedder, &extractor)
+            .await
+            .unwrap();
+        assert_eq!(summary.docs_indexed, 60);
+        assert_eq!(summary.chunks_embedded, 60);
+        assert_eq!(counter.calls.load(Ordering::SeqCst), 9); // ceil(60/7) = 9 batches
+        assert_eq!(store.stats().unwrap().vec_pending_docs, 0);
+        assert!(store.list_pending_embedding_chunks(10).unwrap().is_empty());
+
+        // Also verify pre-cancelled token aborts cleanly before embedding pending docs
+        std::fs::write(
+            dir.path().join("wiki/cancelled-note.md"),
+            "---\ntitle: Cancelled\nstatus: active\n---\n# Cancelled\nShould not embed when cancelled.\n",
+        )
+        .unwrap();
+        let overrides = load_graph_overrides(&cfg.graph_overrides_path());
+        index_single_file(
+            &cfg,
+            &store,
+            &graph,
+            &extractor,
+            &overrides,
+            "wiki/cancelled-note.md",
+            false,
+        )
+        .await
+        .unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = embed_pending_vectors(&cfg, &store, &embedder, None, Some(&cancel))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn rfc_markdown_ingestion_preserves_intact_code_blocks_tables_and_breadcrumbs() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = crate::BrainEngine::init_vault(dir.path()).unwrap();
+        cfg.cloud.enabled = false;
+
+        let big_code_lines: String = (0..45)
+            .map(|i| format!("    let step_{i:02} = compute_merkle_node(state_{i:02}, &ctx);\n"))
+            .collect();
+        let big_table_rows: String = (0..35)
+            .map(|i| format!("| `phase_{i:02}` | `v2.{i}.0` | Active invariant row {i} with detailed throughput notes |\n"))
+            .collect();
+        let rfc_md = format!(
+            "---\n\
+             title: RFC-042 Merkle Sync Engine\n\
+             type: spec\n\
+             status: active\n\
+             domain: distributed-systems\n\
+             library: merkle-sync\n\
+             scope: platform\n\
+             version_range: \">=2.0,<3.0\"\n\
+             tags:\n\
+               - rfc\n\
+               - merkle\n\
+             ---\n\
+             # Architecture Overview\n\n\
+             The `MerkleSyncEngine` coordinates incremental index updates using `Blake3ChunkHasher`.\n\n\
+             > [!important]\n\
+             > Never bisect fenced code blocks or markdown tables during chunking.\n\n\
+             ## Reference Implementation\n\n\
+             ```rust\n\
+             pub fn sync_merkle_tree(state: &mut SyncState) -> Result<(), SyncError> {{\n\
+             {big_code_lines}\
+                 Ok(())\n\
+             }}\n\
+             ```\n\n\
+             ## Throughput Matrix\n\n\
+             | Stage | Version | Notes |\n\
+             | --- | --- | --- |\n\
+             {big_table_rows}"
+        );
+        std::fs::write(dir.path().join("wiki/rfc-042-merkle-sync.md"), rfc_md).unwrap();
+
+        let store = SqliteRetrievalStore::open(&cfg.index_db_path(), None).unwrap();
+        let graph = LiveGraph::new(256);
+        let spend = Arc::new(Mutex::new(
+            SpendLedger::open(&cfg.spend_db_path(), 8.0, 9.5, 2.0).unwrap(),
+        ));
+        let embedder =
+            EmbedderBackend::DeterministicLocal(Arc::new(DeterministicHashEmbedder::new(128)));
+        let extractor =
+            SelectiveExtractor::new(cfg.cloud.clone(), spend, cfg.extraction_cache_path());
+
+        reindex_vault(&cfg, &store, &graph, &embedder, &extractor)
+            .await
+            .unwrap();
+
+        let doc = store
+            .get_document("wiki/rfc-042-merkle-sync.md")
+            .unwrap()
+            .expect("RFC indexed");
+        assert_eq!(doc.domain.as_deref(), Some("distributed-systems"));
+        assert_eq!(doc.library.as_deref(), Some("merkle-sync"));
+        assert_eq!(doc.scope.as_deref(), Some("platform"));
+        assert_eq!(doc.version_range.as_deref(), Some(">=2.0,<3.0"));
+
+        let chunks = store.list_doc_chunks(&doc.doc_id).unwrap();
+        assert!(chunks.len() >= 3, "expected >=3 chunks, got {}", chunks.len());
+
+        // 1. Every chunk carries deterministic contextual breadcrumb in `prose` AND populated `title_headings_tags`
+        for ch in &chunks {
+            assert!(
+                ch.prose
+                    .starts_with("[spec | active | distributed-systems/merkle-sync/platform] RFC-042 Merkle Sync Engine"),
+                "missing contextual breadcrumb in chunk {}: {:?}",
+                ch.chunk_id,
+                ch.prose
+            );
+            assert!(
+                ch.title_headings_tags.contains("RFC-042 Merkle Sync Engine"),
+                "missing title in title_headings_tags: {}",
+                ch.title_headings_tags
+            );
+            // Every fenced code block in any chunk MUST have balanced opening & closing ``` fences (0 bisections!)
+            let fence_count = ch
+                .prose
+                .lines()
+                .filter(|l| l.trim_start().starts_with("```"))
+                .count();
+            assert_eq!(
+                fence_count % 2,
+                0,
+                "BISECTED FENCED CODE BLOCK in chunk {}: {}",
+                ch.chunk_id,
+                ch.prose
+            );
+        }
+
+        // 2. Oversized Rust code block is stored intact as a single standalone atomic chunk
+        let code_chunks: Vec<_> = chunks
+            .iter()
+            .filter(|c| c.prose.contains("pub fn sync_merkle_tree"))
+            .collect();
+        assert_eq!(code_chunks.len(), 1);
+        assert!(code_chunks[0].is_atomic_block);
+        assert!(code_chunks[0].prose.contains("step_00"));
+        assert!(code_chunks[0].prose.contains("step_44"));
+        assert!(code_chunks[0].prose.contains("Ok(())"));
+
+        // 3. Oversized GFM table is stored intact as a single standalone atomic chunk (0 bisected tables!)
+        let table_chunks: Vec<_> = chunks
+            .iter()
+            .filter(|c| c.prose.contains("| Stage | Version | Notes |"))
+            .collect();
+        assert_eq!(table_chunks.len(), 1);
+        assert!(table_chunks[0].is_atomic_block);
+        assert!(table_chunks[0].prose.contains("phase_00"));
+        assert!(table_chunks[0].prose.contains("phase_34"));
+
+        // 4. Important callout marked `is_pinned_callout == true` and compound identifiers extracted into `ident_tokens`
+        assert!(chunks.iter().any(|c| c.is_pinned_callout));
+        assert!(
+            chunks
+                .iter()
+                .any(|c| c.ident_tokens.contains("merklesyncengine") || c.ident_tokens.contains("merkle")),
+            "expected compound identifier tokens in ident_tokens: {:?}",
+            chunks.iter().map(|c| &c.ident_tokens).collect::<Vec<_>>()
+        );
     }
 
     #[cfg(unix)]

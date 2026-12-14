@@ -1,4 +1,5 @@
 pub mod blake3;
+pub mod chunker;
 pub mod config;
 pub mod error;
 pub mod frontmatter;
@@ -10,6 +11,9 @@ pub mod tokens;
 pub mod types;
 
 pub use blake3::{Blake3Hasher, blake3_bytes, blake3_hex};
+pub use chunker::{
+    ChunkContext, ChunkerConfig, MarkdownChunk, chunk_markdown_ast, format_chunk_breadcrumb,
+};
 pub use config::{
     CloudConfig, EmbedderConfig, KbConfig, LocalRerankerConfig, LocalRerankerProvider,
     PolicyConfig, PolicyVerificationReport, ServerConfig, StorageConfig, WriterConfig,
@@ -32,7 +36,8 @@ pub use spend::{SpendLedger, SpendStatus};
 pub use telemetry::{QueryTelemetryEvent, TelemetryStore};
 pub use tokens::{
     canonical_vault_rel_path, estimate_tokens, is_forbidden_config_or_override_path,
-    is_markdown_path, is_repo_path, normalize_vault_path, pretokenize_code, resolve_vault_path,
-    truncate_to_token_budget, validate_mcp_read_path, validate_mcp_write_path,
+    is_markdown_path, normalize_vault_path, pretokenize_identifiers, resolve_vault_path,
+    tokenize_with_identifiers, truncate_to_token_budget, validate_mcp_read_path,
+    validate_mcp_write_path,
 };
 pub use types::*;

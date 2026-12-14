@@ -1,6 +1,6 @@
 //! Primary cloud decision model client for **`gemini-decision-1`** (`POST /v1beta/decisions`)
 //! strictly implementing the official OpenAPI v1beta schema and every optimization & safety guardrail:
-//! - Pointwise parallel fan-out (`K=12` adaptive / `K=8` code / `K=16` deep) over HTTP/2
+//! - Pointwise parallel fan-out (`K=12` adaptive / `K=16` deep) over HTTP/2
 //! - Same-doc micro-batching (`m <= 4` contiguous chunks of ONE `trusted_local` file, `<= 3,000` tok)
 //! - Linear `0..4` rubric (`ScoreQuestion`), Rust-computed temporal tags, zero positional "none_of_the_above"
 //! - Corrected early-exit gate: `S1 >= 0.75 && P(>=3) >= 0.75 && P(<=1) <= 0.05` (fixing `confidence=p_max` bug)
@@ -398,7 +398,7 @@ impl GeminiDecisionClient {
         resolve_cloud_api_key_async(&self.config, self.api_key_override.as_deref()).await
     }
 
-    /// Rerank candidates using pointwise parallel fan-out (`K=12` adaptive / `K=8` code / `K=16` deep)
+    /// Rerank candidates using pointwise parallel fan-out (`K=12` adaptive / `K=16` deep)
     /// and same-doc micro-batching (`m <= 4` contiguous `trusted_local` chunks, `<= 3,000` tokens).
     /// Respects `privacy: local_only` per-chunk, `.kb/local_only.ignore`, fail-closed Paid-Tier gate,
     /// `$9.50` cap, `$2.00` 10-min burst guard, and all 4 failover paths.
@@ -1142,7 +1142,7 @@ impl GeminiDecisionClient {
 }
 
 fn score_headings_lexical(query: &str, headings: &[HeadingNode]) -> Vec<(HeadingNode, f32)> {
-    let q_pretok = kb_core::pretokenize_code(query);
+    let q_pretok = kb_core::tokenize_with_identifiers(query);
     let q_toks: HashSet<&str> = q_pretok
         .split_whitespace()
         .filter(|t| t.len() >= 2 && t.chars().any(char::is_alphanumeric))
@@ -1153,7 +1153,7 @@ fn score_headings_lexical(query: &str, headings: &[HeadingNode]) -> Vec<(Heading
             if q_toks.is_empty() {
                 return (h.clone(), 0.0);
             }
-            let h_pretok = kb_core::pretokenize_code(&h.disambiguated_path);
+            let h_pretok = kb_core::tokenize_with_identifiers(&h.disambiguated_path);
             let h_toks: HashSet<&str> = h_pretok.split_whitespace().collect();
             let m = q_toks.iter().filter(|t| h_toks.contains(*t)).count();
             (h.clone(), m as f32 / q_toks.len() as f32)

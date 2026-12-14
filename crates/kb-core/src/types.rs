@@ -6,7 +6,6 @@ use sha2::{Digest, Sha256};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CorpusKind {
-    Code,
     Note,
     Paper,
 }
@@ -14,7 +13,6 @@ pub enum CorpusKind {
 impl CorpusKind {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::Code => "code",
             Self::Note => "note",
             Self::Paper => "paper",
         }
@@ -22,10 +20,27 @@ impl CorpusKind {
 
     pub fn parse(s: &str) -> Self {
         match s {
-            "code" => Self::Code,
             "paper" => Self::Paper,
             _ => Self::Note,
         }
+    }
+}
+
+/// Execution caller context for defense-in-depth privacy and policy enforcement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallerContext {
+    McpAgent,
+    LocalCli,
+}
+
+impl CallerContext {
+    pub fn is_mcp_agent(self) -> bool {
+        matches!(self, Self::McpAgent)
+    }
+
+    pub fn allows_local_only(self) -> bool {
+        matches!(self, Self::LocalCli)
     }
 }
 
@@ -162,7 +177,13 @@ pub struct Frontmatter {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub repo: Option<String>,
+    pub domain: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version_range: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -409,7 +430,10 @@ pub struct DocumentRecord {
     pub pinned: bool,
     pub privacy: PrivacyLevel,
     pub tags: Vec<String>,
-    pub repo: Option<String>,
+    pub domain: Option<String>,
+    pub scope: Option<String>,
+    pub library: Option<String>,
+    pub version_range: Option<String>,
     pub source_url: Option<String>,
     pub valid_from_epoch: Option<i64>,
     pub valid_until_epoch: Option<i64>,
@@ -429,8 +453,8 @@ pub struct ChunkRecord {
     pub section_path: String,
     pub line_start: usize,
     pub line_end: usize,
-    pub symbols: String,
-    pub code_tokens: String,
+    pub title_headings_tags: String,
+    pub ident_tokens: String,
     pub prose: String,
     pub content_hash: String,
     pub token_count: usize,
@@ -439,21 +463,9 @@ pub struct ChunkRecord {
     pub privacy: PrivacyLevel,
     pub valid_from_epoch: Option<i64>,
     pub valid_until_epoch: Option<i64>,
+    #[serde(default)]
+    pub is_atomic_block: bool,
     pub is_pinned_callout: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SymbolRecord {
-    pub symbol_id: String,
-    pub doc_id: String,
-    pub rel_path: String,
-    pub name: String,
-    pub kind: String,
-    pub language: String,
-    pub line_start: usize,
-    pub line_end: usize,
-    pub calls: Vec<String>,
-    pub imports: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -501,20 +513,11 @@ pub struct FrontierTocStub {
     pub top_headings: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FrontierLspHint {
-    pub path: String,
-    pub symbol: String,
-    pub line: usize,
-    pub suggested_op: String,
-}
-
 /// Compact frontier handles returned so the outer coding agent drives hops 3–4 cleanly.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FrontierHandles {
     pub ppr_next: Vec<FrontierPprNode>,
     pub l1_toc: Vec<FrontierTocStub>,
-    pub lsp_hints: Vec<FrontierLspHint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

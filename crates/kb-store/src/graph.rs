@@ -23,10 +23,8 @@ pub const DEFAULT_EXPAND_MAX_EDGES: usize = 128;
 pub enum NodeKind {
     Document,
     Chunk,
-    Symbol,
     Entity,
     BipartiteClaim,
-    MentalModel,
 }
 
 impl NodeKind {
@@ -34,20 +32,16 @@ impl NodeKind {
         match self {
             Self::Document => "document",
             Self::Chunk => "chunk",
-            Self::Symbol => "symbol",
             Self::Entity => "entity",
             Self::BipartiteClaim => "bipartite_claim",
-            Self::MentalModel => "mental_model",
         }
     }
 
     pub fn parse(s: &str) -> Self {
         match s {
             "chunk" => Self::Chunk,
-            "symbol" => Self::Symbol,
             "entity" => Self::Entity,
             "bipartite_claim" => Self::BipartiteClaim,
-            "mental_model" => Self::MentalModel,
             _ => Self::Document,
         }
     }
@@ -59,9 +53,6 @@ pub enum EdgeKind {
     Wikilink,
     Supersedes,
     DependsOn,
-    Imports,
-    Calls,
-    Defines,
     GitCochange,
     Synonymy,
     ClaimRole,
@@ -76,9 +67,6 @@ impl EdgeKind {
             Self::Wikilink => "wikilink",
             Self::Supersedes => "supersedes",
             Self::DependsOn => "depends_on",
-            Self::Imports => "imports",
-            Self::Calls => "calls",
-            Self::Defines => "defines",
             Self::GitCochange => "git_cochange",
             Self::Synonymy => "synonymy",
             Self::ClaimRole => "claim_role",
@@ -92,9 +80,6 @@ impl EdgeKind {
         match s {
             "supersedes" => Self::Supersedes,
             "depends_on" => Self::DependsOn,
-            "imports" => Self::Imports,
-            "calls" => Self::Calls,
-            "defines" => Self::Defines,
             "git_cochange" => Self::GitCochange,
             "synonymy" => Self::Synonymy,
             "claim_role" => Self::ClaimRole,
@@ -302,7 +287,7 @@ impl GraphSnapshot {
     /// Dual-node Personalized PageRank with:
     /// 1. Pre-PPR bi-temporal edge masking (`valid_until < as_of` excluded BEFORE out-degree calc)
     /// 2. Hub degree normalization (`1 / deg(v)^0.6`) to stop high-degree hubs swallowing mass
-    /// 3. Undirected/bidirectional propagation across heterogeneous Passage/Symbol/Entity/Claim nodes
+    /// 3. Undirected/bidirectional propagation across heterogeneous Passage/Entity/Claim nodes
     pub fn personalized_pagerank(
         &self,
         seeds: &[(NodeId, f32)],
@@ -702,10 +687,6 @@ impl GraphSnapshot {
         if let Some(id) = self.key_to_id.get(&doc_key) {
             return Some(*id);
         }
-        let sym_key = format!("sym:{key_or_path}");
-        if let Some(id) = self.key_to_id.get(&sym_key) {
-            return Some(*id);
-        }
         let ent_key = format!("ent:{}", key_or_path.to_ascii_lowercase());
         if let Some(id) = self.key_to_id.get(&ent_key) {
             return Some(*id);
@@ -1081,7 +1062,7 @@ mod tests {
         let g = LiveGraph::new(256);
         g.rebuild_from_edges(vec![
             mk_edge("doc:A", "doc:B", EdgeKind::Wikilink, None, "A"),
-            mk_edge("doc:B", "doc:C", EdgeKind::Calls, None, "B"),
+            mk_edge("doc:B", "doc:C", EdgeKind::DependsOn, None, "B"),
             mk_edge("doc:C", "doc:D", EdgeKind::ExtractedClaim, None, "C"),
             // Expired edge from A -> ExpiredNode (valid_until = 1000)
             mk_edge("doc:A", "doc:OLD", EdgeKind::Wikilink, Some(1000), "A"),
@@ -1396,54 +1377,54 @@ mod tests {
         let g = LiveGraph::new(64);
         g.rebuild_from_edges(vec![
             GraphEdgeInput {
-                src_key: "sym:run".into(),
-                src_kind: NodeKind::Symbol,
-                src_label: "run".into(),
-                src_path: Some("repos/core/main.rs".into()),
-                dst_key: "sym:public_helper".into(),
-                dst_kind: NodeKind::Symbol,
+                src_key: "ent:gateway".into(),
+                src_kind: NodeKind::Entity,
+                src_label: "gateway".into(),
+                src_path: Some("wiki/gateway.md".into()),
+                dst_key: "ent:public_helper".into(),
+                dst_kind: NodeKind::Entity,
                 dst_label: "public_helper".into(),
                 dst_path: None,
-                kind: EdgeKind::Calls,
+                kind: EdgeKind::ExtractedClaim,
                 weight: 1.0,
                 valid_from_epoch: None,
                 valid_until_epoch: None,
-                source_doc_path: Some("repos/core/main.rs".into()),
+                source_doc_path: Some("wiki/gateway.md".into()),
             },
             GraphEdgeInput {
-                src_key: "sym:run".into(),
-                src_kind: NodeKind::Symbol,
-                src_label: "run".into(),
-                src_path: Some("repos/core/main.rs".into()),
-                dst_key: "sym:unlock_hsm_master_key".into(),
-                dst_kind: NodeKind::Symbol,
-                dst_label: "unlock_hsm_master_key".into(),
+                src_key: "ent:gateway".into(),
+                src_kind: NodeKind::Entity,
+                src_label: "gateway".into(),
+                src_path: Some("wiki/gateway.md".into()),
+                dst_key: "ent:hsm_master_key".into(),
+                dst_kind: NodeKind::Entity,
+                dst_label: "hsm_master_key".into(),
                 dst_path: None,
-                kind: EdgeKind::Calls,
+                kind: EdgeKind::ExtractedClaim,
                 weight: 1.0,
                 valid_from_epoch: None,
                 valid_until_epoch: None,
-                source_doc_path: Some("secrets/creds.rs".into()),
+                source_doc_path: Some("secrets/creds.md".into()),
             },
         ]);
 
         // Also add a delta edge from a private source and tombstone nothing yet
         g.apply_doc_delta(
-            "secrets/delta.rs",
+            "secrets/delta.md",
             vec![GraphEdgeInput {
-                src_key: "sym:run".into(),
-                src_kind: NodeKind::Symbol,
-                src_label: "run".into(),
-                src_path: Some("repos/core/main.rs".into()),
-                dst_key: "sym:delta_secret_callee".into(),
-                dst_kind: NodeKind::Symbol,
-                dst_label: "delta_secret_callee".into(),
+                src_key: "ent:gateway".into(),
+                src_kind: NodeKind::Entity,
+                src_label: "gateway".into(),
+                src_path: Some("wiki/gateway.md".into()),
+                dst_key: "ent:delta_secret_target".into(),
+                dst_kind: NodeKind::Entity,
+                dst_label: "delta_secret_target".into(),
                 dst_path: None,
-                kind: EdgeKind::Calls,
+                kind: EdgeKind::ExtractedClaim,
                 weight: 1.0,
                 valid_from_epoch: None,
                 valid_until_epoch: None,
-                source_doc_path: Some("secrets/delta.rs".into()),
+                source_doc_path: Some("secrets/delta.md".into()),
             }],
         );
 
@@ -1456,7 +1437,7 @@ mod tests {
 
         // Even when allow_node permits all `path: None` nodes, allow_edge MUST block secret source edges
         let res = snap.expand_hops_filtered(
-            &["sym:run".into()],
+            &["ent:gateway".into()],
             &ExpandOptions {
                 max_hops: 1,
                 ..Default::default()
@@ -1465,20 +1446,20 @@ mod tests {
             allow_non_secret_edge,
         );
         let keys: HashSet<&str> = res.nodes.iter().map(|n| n.key.as_str()).collect();
-        assert!(keys.contains("sym:run"));
-        assert!(keys.contains("sym:public_helper"));
-        assert!(!keys.contains("sym:unlock_hsm_master_key"));
-        assert!(!keys.contains("sym:delta_secret_callee"));
+        assert!(keys.contains("ent:gateway"));
+        assert!(keys.contains("ent:public_helper"));
+        assert!(!keys.contains("ent:hsm_master_key"));
+        assert!(!keys.contains("ent:delta_secret_target"));
 
-        let pub_id = snap.get_node_id("sym:public_helper").unwrap();
-        let sec_id = snap.get_node_id("sym:unlock_hsm_master_key").unwrap();
-        let delta_sec_id = snap.get_node_id("sym:delta_secret_callee").unwrap();
+        let pub_id = snap.get_node_id("ent:public_helper").unwrap();
+        let sec_id = snap.get_node_id("ent:hsm_master_key").unwrap();
+        let delta_sec_id = snap.get_node_id("ent:delta_secret_target").unwrap();
         assert!(snap.has_live_edge_matching(pub_id, allow_non_secret_edge));
         assert!(!snap.has_live_edge_matching(sec_id, allow_non_secret_edge));
         assert!(!snap.has_live_edge_matching(delta_sec_id, allow_non_secret_edge));
 
         // Tombstoning the public source edge makes `has_live_edge_matching` return false
-        g.apply_doc_delta("repos/core/main.rs", Vec::new());
+        g.apply_doc_delta("wiki/gateway.md", Vec::new());
         let snap2 = g.snapshot();
         assert!(!snap2.has_live_edge_matching(pub_id, allow_non_secret_edge));
     }
