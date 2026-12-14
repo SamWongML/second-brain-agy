@@ -21,7 +21,7 @@ pub enum KbError {
     PrivacyBlocked { reason: String },
 
     #[error(
-        "POLICY_LICENSE_BLOCKED: model `{model}` requires personal non-commercial opt-in (`vault_profile = personal_non_commercial` AND `allow_non_commercial_models = true`)"
+        "POLICY_LICENSE_BLOCKED: `{model}` is blocked by commercial-safe license policy (requires explicit non-commercial or restricted-ETL opt-in in kb.toml)"
     )]
     LicenseBlocked { model: String },
 
