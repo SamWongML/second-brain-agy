@@ -1,0 +1,51 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "kb-sidecar"
+version = "0.1.0"
+description = "Optional lazy-reaped uv Python sidecar for second-brain-agy (Docling ETL, Crawl4AI, Apple Silicon MLX)"
+requires-python = ">=3.11"
+# Pure stdlib baseline so server startup is instant and low-RSS.
+dependencies = []
+
+[project.scripts]
+kb-sidecar = "kb_sidecar.server:main"
+
+[project.optional-dependencies]
+etl = [
+    "docling>=2.0",
+    "crawl4ai>=0.6",
+]
+mlx = [
+    "mlx-embeddings>=0.1.0",
+    "mlx-lm>=0.20.0",
+]
+dev = [
+    "pytest>=8.0",
+    "fpdf2>=2.8",
+    "python-docx>=1.1",
+]
+all = [
+    "docling>=2.0",
+    "crawl4ai>=0.6",
+    "mlx-embeddings>=0.1.0",
+    "mlx-lm>=0.20.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "fpdf2>=2.8",
+    "python-docx>=1.1",
+    "docling>=2.0",
+    "crawl4ai>=0.6",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["kb_sidecar"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
