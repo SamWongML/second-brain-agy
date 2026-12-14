@@ -13,7 +13,8 @@ pub use blake3::{Blake3Hasher, blake3_bytes, blake3_hex};
 pub use config::{
     CloudConfig, EmbedderConfig, KbConfig, LocalRerankerConfig, LocalRerankerProvider,
     PolicyConfig, PolicyVerificationReport, ServerConfig, StorageConfig, WriterConfig,
-    is_banned_fp16_model, lookup_macos_keychain_secret, resolve_cloud_api_key,
+    is_banned_fp16_model, is_valid_keychain_service_name, lookup_macos_keychain_secret,
+    resolve_cloud_api_key, resolve_cloud_api_key_fast,
 };
 pub use error::{KbError, KbResult};
 pub use frontmatter::{
@@ -30,7 +31,8 @@ pub use privacy::{
 pub use spend::{SpendLedger, SpendStatus};
 pub use telemetry::{QueryTelemetryEvent, TelemetryStore};
 pub use tokens::{
-    estimate_tokens, normalize_vault_path, pretokenize_code, resolve_vault_path,
-    truncate_to_token_budget,
+    canonical_vault_rel_path, estimate_tokens, is_forbidden_config_or_override_path,
+    is_markdown_path, is_repo_path, normalize_vault_path, pretokenize_code, resolve_vault_path,
+    truncate_to_token_budget, validate_mcp_read_path, validate_mcp_write_path,
 };
 pub use types::*;

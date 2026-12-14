@@ -12,6 +12,12 @@ use serde::{Deserialize, Serialize};
 
 pub type NodeId = u32;
 
+/// Default hard cap on nodes returned by `GraphSnapshot::expand_hops`.
+pub const DEFAULT_EXPAND_MAX_NODES: usize = 64;
+
+/// Default hard cap on edges returned by `GraphSnapshot::expand_hops`.
+pub const DEFAULT_EXPAND_MAX_EDGES: usize = 128;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeKind {
@@ -488,7 +494,7 @@ impl GraphSnapshot {
             .collect()
     }
 
-    /// Bounded 1–2 hop neighborhood expansion for `kb_graph`.
+    /// Bounded 1–2 hop neighborhood expansion for `kb_graph` using default node/edge caps.
     pub fn expand_hops(
         &self,
         seed_keys: &[String],
@@ -497,134 +503,195 @@ impl GraphSnapshot {
         max_hops: usize,
         as_of_epoch: Option<i64>,
     ) -> GraphExpansionResult {
-        let hops = max_hops.clamp(1, 2);
-        let allow_out = matches!(direction, "out" | "both" | "");
-        let allow_in = matches!(direction, "in" | "both" | "");
+        let opts = ExpandOptions {
+            direction: direction.to_string(),
+            edge_filter: edge_filter.to_vec(),
+            max_hops,
+            as_of_epoch,
+            max_nodes: DEFAULT_EXPAND_MAX_NODES,
+            max_edges: DEFAULT_EXPAND_MAX_EDGES,
+        };
+        self.expand_hops_filtered(seed_keys, &opts, |_| true, |_| true)
+    }
 
-        let mut visited: HashSet<NodeId> = HashSet::new();
-        let mut seen_edges: HashSet<(String, String, &'static str)> = HashSet::new();
-        let mut queue: VecDeque<(NodeId, usize)> = VecDeque::new();
-        let mut out_nodes: Vec<NodeMeta> = Vec::new();
-        let mut out_edges: Vec<ExpandedEdge> = Vec::new();
+    /// Bounded 1–2 hop neighborhood expansion with explicit node/edge caps, per-node visibility
+    /// predicate (`allow_node`, enforced on BOTH seeds and traversed neighbors), and per-edge
+    /// visibility predicate (`allow_edge`, enforced on BOTH CSR and delta edges).
+    pub fn expand_hops_filtered<FN, FE>(
+        &self,
+        seed_keys: &[String],
+        opts: &ExpandOptions,
+        allow_node: FN,
+        allow_edge: FE,
+    ) -> GraphExpansionResult
+    where
+        FN: Fn(&NodeMeta) -> bool,
+        FE: Fn(&CsrEdge) -> bool,
+    {
+        let hops = opts.max_hops.clamp(1, 2);
+        let allow_out = matches!(opts.direction.as_str(), "out" | "both" | "");
+        let allow_in = matches!(opts.direction.as_str(), "in" | "both" | "");
+
+        let mut acc = ExpandAccumulator::new(opts.max_nodes, opts.max_edges);
 
         for key in seed_keys.iter().take(5) {
+            if acc.out_nodes.len() >= opts.max_nodes {
+                break;
+            }
             if let Some(id) = self.find_node_fuzzy(key)
-                && visited.insert(id)
+                && let Some(meta) = self.nodes.get(id as usize)
+                && allow_node(meta)
+                && acc.visited.insert(id)
             {
-                queue.push_back((id, 0));
-                out_nodes.push(self.nodes[id as usize].clone());
+                acc.queue.push_back((id, 0));
+                acc.out_nodes.push(meta.clone());
             }
         }
 
-        while let Some((u, depth)) = queue.pop_front() {
+        while let Some((u, depth)) = acc.queue.pop_front() {
+            if acc.out_edges.len() >= opts.max_edges {
+                break;
+            }
             if depth >= hops {
                 continue;
             }
             let u_key = self.nodes[u as usize].key.clone();
+            let next_depth = depth + 1;
 
             if allow_out {
                 let (base, slice) = self.frozen_csr.out_edges(u);
                 for (off, e) in slice.iter().enumerate() {
+                    if acc.out_edges.len() >= opts.max_edges {
+                        break;
+                    }
                     if self.delta.tombstones.contains(&(u, base + off))
-                        || !e.is_valid_at(as_of_epoch)
-                        || (!edge_filter.is_empty() && !edge_filter.contains(&e.kind))
+                        || !e.is_valid_at(opts.as_of_epoch)
+                        || (!opts.edge_filter.is_empty() && !opts.edge_filter.contains(&e.kind))
+                        || !allow_edge(e)
                     {
                         continue;
                     }
-                    let dst_meta = &self.nodes[e.dst as usize];
-                    if seen_edges.insert((u_key.clone(), dst_meta.key.clone(), e.kind.as_str())) {
-                        out_edges.push(ExpandedEdge {
-                            src: u_key.clone(),
-                            dst: dst_meta.key.clone(),
-                            kind: e.kind.as_str().to_string(),
-                            weight: e.weight,
-                            hop: depth + 1,
-                        });
-                    }
-                    if visited.insert(e.dst) {
-                        out_nodes.push(dst_meta.clone());
-                        queue.push_back((e.dst, depth + 1));
-                    }
+                    acc.try_visit(
+                        &self.nodes,
+                        VisitStep {
+                            neighbor_id: e.dst,
+                            is_outgoing: true,
+                            u_key: &u_key,
+                            edge: e,
+                            next_depth,
+                        },
+                        &allow_node,
+                    );
                 }
                 for (src, e) in &self.delta.added_edges {
+                    if acc.out_edges.len() >= opts.max_edges {
+                        break;
+                    }
                     if *src != u
-                        || !e.is_valid_at(as_of_epoch)
-                        || (!edge_filter.is_empty() && !edge_filter.contains(&e.kind))
+                        || !e.is_valid_at(opts.as_of_epoch)
+                        || (!opts.edge_filter.is_empty() && !opts.edge_filter.contains(&e.kind))
+                        || !allow_edge(e)
                     {
                         continue;
                     }
-                    let dst_meta = &self.nodes[e.dst as usize];
-                    if seen_edges.insert((u_key.clone(), dst_meta.key.clone(), e.kind.as_str())) {
-                        out_edges.push(ExpandedEdge {
-                            src: u_key.clone(),
-                            dst: dst_meta.key.clone(),
-                            kind: e.kind.as_str().to_string(),
-                            weight: e.weight,
-                            hop: depth + 1,
-                        });
-                    }
-                    if visited.insert(e.dst) {
-                        out_nodes.push(dst_meta.clone());
-                        queue.push_back((e.dst, depth + 1));
-                    }
+                    acc.try_visit(
+                        &self.nodes,
+                        VisitStep {
+                            neighbor_id: e.dst,
+                            is_outgoing: true,
+                            u_key: &u_key,
+                            edge: e,
+                            next_depth,
+                        },
+                        &allow_node,
+                    );
                 }
             }
 
             if allow_in {
                 for &(src, g_idx) in self.frozen_csr.in_edges(u) {
+                    if acc.out_edges.len() >= opts.max_edges {
+                        break;
+                    }
                     if self.delta.tombstones.contains(&(src, g_idx)) {
                         continue;
                     }
                     let e = &self.frozen_csr.edges[g_idx];
-                    if !e.is_valid_at(as_of_epoch)
-                        || (!edge_filter.is_empty() && !edge_filter.contains(&e.kind))
+                    if !e.is_valid_at(opts.as_of_epoch)
+                        || (!opts.edge_filter.is_empty() && !opts.edge_filter.contains(&e.kind))
+                        || !allow_edge(e)
                     {
                         continue;
                     }
-                    let src_meta = &self.nodes[src as usize];
-                    if seen_edges.insert((src_meta.key.clone(), u_key.clone(), e.kind.as_str())) {
-                        out_edges.push(ExpandedEdge {
-                            src: src_meta.key.clone(),
-                            dst: u_key.clone(),
-                            kind: e.kind.as_str().to_string(),
-                            weight: e.weight,
-                            hop: depth + 1,
-                        });
-                    }
-                    if visited.insert(src) {
-                        out_nodes.push(src_meta.clone());
-                        queue.push_back((src, depth + 1));
-                    }
+                    acc.try_visit(
+                        &self.nodes,
+                        VisitStep {
+                            neighbor_id: src,
+                            is_outgoing: false,
+                            u_key: &u_key,
+                            edge: e,
+                            next_depth,
+                        },
+                        &allow_node,
+                    );
                 }
                 for (src, e) in &self.delta.added_edges {
+                    if acc.out_edges.len() >= opts.max_edges {
+                        break;
+                    }
                     if e.dst != u
-                        || !e.is_valid_at(as_of_epoch)
-                        || (!edge_filter.is_empty() && !edge_filter.contains(&e.kind))
+                        || !e.is_valid_at(opts.as_of_epoch)
+                        || (!opts.edge_filter.is_empty() && !opts.edge_filter.contains(&e.kind))
+                        || !allow_edge(e)
                     {
                         continue;
                     }
-                    let src_meta = &self.nodes[*src as usize];
-                    if seen_edges.insert((src_meta.key.clone(), u_key.clone(), e.kind.as_str())) {
-                        out_edges.push(ExpandedEdge {
-                            src: src_meta.key.clone(),
-                            dst: u_key.clone(),
-                            kind: e.kind.as_str().to_string(),
-                            weight: e.weight,
-                            hop: depth + 1,
-                        });
-                    }
-                    if visited.insert(*src) {
-                        out_nodes.push(src_meta.clone());
-                        queue.push_back((*src, depth + 1));
-                    }
+                    acc.try_visit(
+                        &self.nodes,
+                        VisitStep {
+                            neighbor_id: *src,
+                            is_outgoing: false,
+                            u_key: &u_key,
+                            edge: e,
+                            next_depth,
+                        },
+                        &allow_node,
+                    );
                 }
             }
         }
 
         GraphExpansionResult {
-            nodes: out_nodes,
-            edges: out_edges,
+            nodes: acc.out_nodes,
+            edges: acc.out_edges,
         }
+    }
+
+    /// Returns `true` iff `node_id` has at least one live (non-tombstoned CSR or delta)
+    /// incident edge (incoming or outgoing) satisfying `allow_edge`.
+    pub fn has_live_edge_matching<FE>(&self, node_id: NodeId, allow_edge: FE) -> bool
+    where
+        FE: Fn(&CsrEdge) -> bool,
+    {
+        let (base, out_slice) = self.frozen_csr.out_edges(node_id);
+        for (off, e) in out_slice.iter().enumerate() {
+            if !self.delta.tombstones.contains(&(node_id, base + off)) && allow_edge(e) {
+                return true;
+            }
+        }
+        for &(src, g_idx) in self.frozen_csr.in_edges(node_id) {
+            if !self.delta.tombstones.contains(&(src, g_idx))
+                && allow_edge(&self.frozen_csr.edges[g_idx])
+            {
+                return true;
+            }
+        }
+        for (src, e) in &self.delta.added_edges {
+            if (*src == node_id || e.dst == node_id) && allow_edge(e) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn find_node_fuzzy(&self, key_or_path: &str) -> Option<NodeId> {
@@ -647,6 +714,30 @@ impl GraphSnapshot {
     }
 }
 
+/// Traversal options for `GraphSnapshot::expand_hops_filtered`.
+#[derive(Debug, Clone)]
+pub struct ExpandOptions {
+    pub direction: String,
+    pub edge_filter: Vec<EdgeKind>,
+    pub max_hops: usize,
+    pub as_of_epoch: Option<i64>,
+    pub max_nodes: usize,
+    pub max_edges: usize,
+}
+
+impl Default for ExpandOptions {
+    fn default() -> Self {
+        Self {
+            direction: "both".to_string(),
+            edge_filter: Vec::new(),
+            max_hops: 1,
+            as_of_epoch: None,
+            max_nodes: DEFAULT_EXPAND_MAX_NODES,
+            max_edges: DEFAULT_EXPAND_MAX_EDGES,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExpandedEdge {
     pub src: String,
@@ -660,6 +751,78 @@ pub struct ExpandedEdge {
 pub struct GraphExpansionResult {
     pub nodes: Vec<NodeMeta>,
     pub edges: Vec<ExpandedEdge>,
+}
+
+struct VisitStep<'a> {
+    neighbor_id: NodeId,
+    is_outgoing: bool,
+    u_key: &'a str,
+    edge: &'a CsrEdge,
+    next_depth: usize,
+}
+
+struct ExpandAccumulator {
+    visited: HashSet<NodeId>,
+    seen_edges: HashSet<(String, String, &'static str)>,
+    queue: VecDeque<(NodeId, usize)>,
+    out_nodes: Vec<NodeMeta>,
+    out_edges: Vec<ExpandedEdge>,
+    max_nodes: usize,
+    max_edges: usize,
+}
+
+impl ExpandAccumulator {
+    fn new(max_nodes: usize, max_edges: usize) -> Self {
+        Self {
+            visited: HashSet::new(),
+            seen_edges: HashSet::new(),
+            queue: VecDeque::new(),
+            out_nodes: Vec::new(),
+            out_edges: Vec::new(),
+            max_nodes,
+            max_edges,
+        }
+    }
+
+    fn try_visit<F>(&mut self, nodes: &[NodeMeta], step: VisitStep<'_>, allow_node: &F)
+    where
+        F: Fn(&NodeMeta) -> bool,
+    {
+        if self.out_edges.len() >= self.max_edges {
+            return;
+        }
+        let Some(neighbor_meta) = nodes.get(step.neighbor_id as usize) else {
+            return;
+        };
+        if !allow_node(neighbor_meta) {
+            return;
+        }
+        let already_visited = self.visited.contains(&step.neighbor_id);
+        if !already_visited && self.out_nodes.len() >= self.max_nodes {
+            return;
+        }
+        let (src, dst) = if step.is_outgoing {
+            (step.u_key, neighbor_meta.key.as_str())
+        } else {
+            (neighbor_meta.key.as_str(), step.u_key)
+        };
+        if self
+            .seen_edges
+            .insert((src.to_string(), dst.to_string(), step.edge.kind.as_str()))
+        {
+            self.out_edges.push(ExpandedEdge {
+                src: src.to_string(),
+                dst: dst.to_string(),
+                kind: step.edge.kind.as_str().to_string(),
+                weight: step.edge.weight,
+                hop: step.next_depth,
+            });
+        }
+        if !already_visited && self.visited.insert(step.neighbor_id) {
+            self.out_nodes.push(neighbor_meta.clone());
+            self.queue.push_back((step.neighbor_id, step.next_depth));
+        }
+    }
 }
 
 /// Thread-safe lock-free graph manager using `ArcSwap<GraphSnapshot>`.
@@ -992,5 +1155,331 @@ mod tests {
         let specific_score = res.iter().find(|(m, _)| m.key == "doc:Specific").unwrap().1;
         let hub_score = res.iter().find(|(m, _)| m.key == "doc:Hub").unwrap().1;
         assert!(specific_score > hub_score);
+    }
+
+    #[test]
+    fn expand_hops_caps_large_synthetic_graph_to_default_limits() {
+        let g = LiveGraph::new(1024);
+        let mut edges = Vec::new();
+        for i in 0..100 {
+            edges.push(mk_edge(
+                "doc:Hub",
+                &format!("doc:N{i}"),
+                EdgeKind::Wikilink,
+                None,
+                "Hub",
+            ));
+            edges.push(mk_edge(
+                &format!("doc:N{i}"),
+                &format!("doc:Leaf{i}"),
+                EdgeKind::Wikilink,
+                None,
+                &format!("N{i}"),
+            ));
+        }
+        g.rebuild_from_edges(edges);
+        let snap = g.snapshot();
+        let res = snap.expand_hops(&["doc:Hub".into()], "both", &[], 2, None);
+        assert!(
+            res.nodes.len() <= DEFAULT_EXPAND_MAX_NODES,
+            "expected nodes <= {}, got {}",
+            DEFAULT_EXPAND_MAX_NODES,
+            res.nodes.len()
+        );
+        assert!(
+            res.edges.len() <= DEFAULT_EXPAND_MAX_EDGES,
+            "expected edges <= {}, got {}",
+            DEFAULT_EXPAND_MAX_EDGES,
+            res.edges.len()
+        );
+        assert_eq!(res.nodes.len(), DEFAULT_EXPAND_MAX_NODES);
+    }
+
+    #[test]
+    fn expand_hops_filtered_enforces_caps_across_csr_and_delta_and_filters_seeds_and_neighbors() {
+        let g = LiveGraph::new(1024);
+        let mut edges = vec![
+            mk_edge(
+                "doc:PublicSeed",
+                "doc:PublicA",
+                EdgeKind::Wikilink,
+                None,
+                "PublicSeed",
+            ),
+            mk_edge(
+                "doc:PublicSeed",
+                "doc:SecretMid",
+                EdgeKind::Wikilink,
+                None,
+                "PublicSeed",
+            ),
+            mk_edge(
+                "doc:SecretMid",
+                "doc:PublicBehindSecret",
+                EdgeKind::Wikilink,
+                None,
+                "SecretMid",
+            ),
+            mk_edge(
+                "doc:SecretInbound",
+                "doc:PublicSeed",
+                EdgeKind::Wikilink,
+                None,
+                "SecretInbound",
+            ),
+            mk_edge(
+                "doc:PublicInbound",
+                "doc:PublicSeed",
+                EdgeKind::Wikilink,
+                None,
+                "PublicInbound",
+            ),
+            mk_edge(
+                "doc:SecretSeed",
+                "doc:PublicFromSecretSeed",
+                EdgeKind::Wikilink,
+                None,
+                "SecretSeed",
+            ),
+        ];
+        // Add many public neighbors in frozen CSR
+        for i in 0..30 {
+            edges.push(mk_edge(
+                "doc:PublicSeed",
+                &format!("doc:Frozen{i}"),
+                EdgeKind::Wikilink,
+                None,
+                "FrozenBulk",
+            ));
+        }
+        g.rebuild_from_edges(edges);
+
+        // Also add live delta edges (both public and secret, both outgoing and incoming)
+        let mut delta_edges = vec![
+            mk_edge(
+                "doc:PublicSeed",
+                "doc:SecretDelta",
+                EdgeKind::Wikilink,
+                None,
+                "DeltaDoc",
+            ),
+            mk_edge(
+                "doc:SecretDeltaIn",
+                "doc:PublicSeed",
+                EdgeKind::Wikilink,
+                None,
+                "DeltaDoc",
+            ),
+        ];
+        for i in 0..20 {
+            delta_edges.push(mk_edge(
+                "doc:PublicSeed",
+                &format!("doc:Delta{i}"),
+                EdgeKind::Wikilink,
+                None,
+                "DeltaDoc",
+            ));
+        }
+        g.apply_doc_delta("DeltaDoc", delta_edges);
+
+        let snap = g.snapshot();
+        let allow_public = |m: &NodeMeta| !m.key.contains("Secret");
+        let allow_all_edges = |_: &CsrEdge| true;
+
+        // 1. Disallowed seed MUST be filtered out and never traversed
+        let secret_seed_res = snap.expand_hops_filtered(
+            &["doc:SecretSeed".into()],
+            &ExpandOptions {
+                max_hops: 2,
+                ..Default::default()
+            },
+            allow_public,
+            allow_all_edges,
+        );
+        assert!(secret_seed_res.nodes.is_empty());
+        assert!(secret_seed_res.edges.is_empty());
+
+        // 2. Disallowed neighbors (in CSR & delta, out & in) MUST be excluded and never traversed through
+        let filtered_res = snap.expand_hops_filtered(
+            &["doc:PublicSeed".into()],
+            &ExpandOptions {
+                max_hops: 2,
+                max_nodes: 100,
+                max_edges: 200,
+                ..Default::default()
+            },
+            allow_public,
+            allow_all_edges,
+        );
+        let node_keys: HashSet<&str> = filtered_res.nodes.iter().map(|n| n.key.as_str()).collect();
+        assert!(node_keys.contains("doc:PublicSeed"));
+        assert!(node_keys.contains("doc:PublicA"));
+        assert!(node_keys.contains("doc:PublicInbound"));
+        assert!(!node_keys.contains("doc:SecretMid"));
+        assert!(!node_keys.contains("doc:SecretInbound"));
+        assert!(!node_keys.contains("doc:SecretDelta"));
+        assert!(!node_keys.contains("doc:SecretDeltaIn"));
+        assert!(
+            !node_keys.contains("doc:PublicBehindSecret"),
+            "must NOT traverse through disallowed intermediate node"
+        );
+        for e in &filtered_res.edges {
+            assert!(!e.src.contains("Secret") && !e.dst.contains("Secret"));
+        }
+
+        // 3. Strict custom max_nodes & max_edges caps across frozen CSR + delta
+        let capped_nodes = snap.expand_hops_filtered(
+            &["doc:PublicSeed".into()],
+            &ExpandOptions {
+                max_hops: 2,
+                max_nodes: 5,
+                max_edges: 100,
+                ..Default::default()
+            },
+            allow_public,
+            allow_all_edges,
+        );
+        assert_eq!(capped_nodes.nodes.len(), 5);
+        let capped_node_keys: HashSet<&str> =
+            capped_nodes.nodes.iter().map(|n| n.key.as_str()).collect();
+        for e in &capped_nodes.edges {
+            assert!(capped_node_keys.contains(e.src.as_str()));
+            assert!(capped_node_keys.contains(e.dst.as_str()));
+        }
+
+        let capped_edges = snap.expand_hops_filtered(
+            &["doc:PublicSeed".into()],
+            &ExpandOptions {
+                max_hops: 2,
+                max_nodes: 100,
+                max_edges: 4,
+                ..Default::default()
+            },
+            allow_public,
+            allow_all_edges,
+        );
+        assert_eq!(capped_edges.edges.len(), 4);
+        assert!(capped_edges.nodes.len() <= 5);
+
+        // 4. Zero caps behave safely
+        let zero_nodes = snap.expand_hops_filtered(
+            &["doc:PublicSeed".into()],
+            &ExpandOptions {
+                max_hops: 2,
+                max_nodes: 0,
+                max_edges: 10,
+                ..Default::default()
+            },
+            allow_public,
+            allow_all_edges,
+        );
+        assert!(zero_nodes.nodes.is_empty());
+        assert!(zero_nodes.edges.is_empty());
+
+        let zero_edges = snap.expand_hops_filtered(
+            &["doc:PublicSeed".into()],
+            &ExpandOptions {
+                max_hops: 2,
+                max_nodes: 10,
+                max_edges: 0,
+                ..Default::default()
+            },
+            allow_public,
+            allow_all_edges,
+        );
+        assert_eq!(zero_edges.nodes.len(), 1);
+        assert!(zero_edges.edges.is_empty());
+    }
+
+    #[test]
+    fn expand_hops_filtered_enforces_allow_edge_and_has_live_edge_matching() {
+        let g = LiveGraph::new(64);
+        g.rebuild_from_edges(vec![
+            GraphEdgeInput {
+                src_key: "sym:run".into(),
+                src_kind: NodeKind::Symbol,
+                src_label: "run".into(),
+                src_path: Some("repos/core/main.rs".into()),
+                dst_key: "sym:public_helper".into(),
+                dst_kind: NodeKind::Symbol,
+                dst_label: "public_helper".into(),
+                dst_path: None,
+                kind: EdgeKind::Calls,
+                weight: 1.0,
+                valid_from_epoch: None,
+                valid_until_epoch: None,
+                source_doc_path: Some("repos/core/main.rs".into()),
+            },
+            GraphEdgeInput {
+                src_key: "sym:run".into(),
+                src_kind: NodeKind::Symbol,
+                src_label: "run".into(),
+                src_path: Some("repos/core/main.rs".into()),
+                dst_key: "sym:unlock_hsm_master_key".into(),
+                dst_kind: NodeKind::Symbol,
+                dst_label: "unlock_hsm_master_key".into(),
+                dst_path: None,
+                kind: EdgeKind::Calls,
+                weight: 1.0,
+                valid_from_epoch: None,
+                valid_until_epoch: None,
+                source_doc_path: Some("secrets/creds.rs".into()),
+            },
+        ]);
+
+        // Also add a delta edge from a private source and tombstone nothing yet
+        g.apply_doc_delta(
+            "secrets/delta.rs",
+            vec![GraphEdgeInput {
+                src_key: "sym:run".into(),
+                src_kind: NodeKind::Symbol,
+                src_label: "run".into(),
+                src_path: Some("repos/core/main.rs".into()),
+                dst_key: "sym:delta_secret_callee".into(),
+                dst_kind: NodeKind::Symbol,
+                dst_label: "delta_secret_callee".into(),
+                dst_path: None,
+                kind: EdgeKind::Calls,
+                weight: 1.0,
+                valid_from_epoch: None,
+                valid_until_epoch: None,
+                source_doc_path: Some("secrets/delta.rs".into()),
+            }],
+        );
+
+        let snap = g.snapshot();
+        let allow_non_secret_edge = |e: &CsrEdge| {
+            !e.source_doc_path
+                .as_deref()
+                .is_some_and(|p| p.starts_with("secrets/"))
+        };
+
+        // Even when allow_node permits all `path: None` nodes, allow_edge MUST block secret source edges
+        let res = snap.expand_hops_filtered(
+            &["sym:run".into()],
+            &ExpandOptions {
+                max_hops: 1,
+                ..Default::default()
+            },
+            |_| true,
+            allow_non_secret_edge,
+        );
+        let keys: HashSet<&str> = res.nodes.iter().map(|n| n.key.as_str()).collect();
+        assert!(keys.contains("sym:run"));
+        assert!(keys.contains("sym:public_helper"));
+        assert!(!keys.contains("sym:unlock_hsm_master_key"));
+        assert!(!keys.contains("sym:delta_secret_callee"));
+
+        let pub_id = snap.get_node_id("sym:public_helper").unwrap();
+        let sec_id = snap.get_node_id("sym:unlock_hsm_master_key").unwrap();
+        let delta_sec_id = snap.get_node_id("sym:delta_secret_callee").unwrap();
+        assert!(snap.has_live_edge_matching(pub_id, allow_non_secret_edge));
+        assert!(!snap.has_live_edge_matching(sec_id, allow_non_secret_edge));
+        assert!(!snap.has_live_edge_matching(delta_sec_id, allow_non_secret_edge));
+
+        // Tombstoning the public source edge makes `has_live_edge_matching` return false
+        g.apply_doc_delta("repos/core/main.rs", Vec::new());
+        let snap2 = g.snapshot();
+        assert!(!snap2.has_live_edge_matching(pub_id, allow_non_secret_edge));
     }
 }

@@ -1,7 +1,7 @@
 //! Unified Bundled SQLite WAL + FTS5 (`symbols` 3.0x, `code_tokens` 1.5x, `prose` 1.0x)
 //! + `vec_chunks` & `vec_triples` (`int8` MRL shortlist + exact `f32` cosine rescore) behind `RetrievalStore`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -179,10 +179,10 @@ impl SqliteRetrievalStore {
 
     fn init_schema(conn: &Connection) -> KbResult<()> {
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
+            "PRAGMA busy_timeout=5000;
+             PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
              PRAGMA foreign_keys=ON;
-             PRAGMA busy_timeout=5000;
 
              CREATE TABLE IF NOT EXISTS documents (
                  doc_id TEXT PRIMARY KEY,
@@ -344,73 +344,150 @@ impl SqliteRetrievalStore {
             .unwrap_or_else(|_| "unknown".to_string())
     }
 
-    /// Build offline entity synonymy edges (`cos >= threshold`, weight `0.70`) from stored triples.
-    pub fn compute_entity_synonymy_edges(&self, threshold: f32) -> KbResult<Vec<GraphEdgeInput>> {
+    /// Load unique normalized entities (with representative raw surface forms) and undirected
+    /// `(min, max)` pairs that co-occur under `contradicts` or `compares_to` predicates.
+    fn load_triple_entities_and_exclusions(&self) -> KbResult<TripleEntityCorpus> {
         let conn = self.conn.lock();
         let mut stmt = conn
             .prepare(
-                "SELECT t.claim_key, t.subject, t.object, v.vec_f32
+                "SELECT DISTINCT t.subject, t.predicate, t.object
                  FROM triples t
-                 JOIN vec_triples v ON t.claim_key = v.claim_key",
+                 INNER JOIN documents d ON d.rel_path = t.source_path
+                 WHERE d.privacy != 'local_only'
+                   AND d.status != 'proposed'
+                   AND d.trust_tier != 'untrusted_external'",
             )
             .map_err(|e| KbError::Storage(e.to_string()))?;
-        let rows: Vec<(String, String, String, Vec<f32>)> = stmt
+        let rows = stmt
             .query_map([], |r| {
-                let blob: Vec<u8> = r.get(3)?;
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, decode_f32_blob(&blob)))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
             })
-            .map_err(|e| KbError::Storage(e.to_string()))?
-            .filter_map(Result::ok)
-            .collect();
+            .map_err(|e| KbError::Storage(e.to_string()))?;
 
-        // Aggregate mean vector per normalized entity name
-        let mut entity_vecs: HashMap<String, (Vec<f32>, usize)> = HashMap::new();
-        for (_, subj, obj, vec) in rows {
-            for ent in [subj, obj] {
-                let key = ent.trim().to_ascii_lowercase();
-                if key.is_empty() {
+        let mut entities: BTreeMap<String, String> = BTreeMap::new();
+        let mut excluded_pairs: HashSet<(String, String)> = HashSet::new();
+
+        for row in rows {
+            let (subj_raw, pred_raw, obj_raw) = row.map_err(|e| KbError::Storage(e.to_string()))?;
+            let subj_trimmed = subj_raw.trim();
+            let obj_trimmed = obj_raw.trim();
+            let subj_norm = subj_trimmed.to_ascii_lowercase();
+            let obj_norm = obj_trimmed.to_ascii_lowercase();
+
+            for (raw, norm) in [(subj_trimmed, &subj_norm), (obj_trimmed, &obj_norm)] {
+                if norm.is_empty() {
                     continue;
                 }
-                let entry = entity_vecs
-                    .entry(key)
-                    .or_insert_with(|| (vec![0.0; vec.len()], 0));
-                for (acc, &x) in entry.0.iter_mut().zip(vec.iter()) {
-                    *acc += x;
-                }
-                entry.1 += 1;
+                let has_upper = raw.chars().any(|c| c.is_uppercase());
+                entities
+                    .entry(norm.clone())
+                    .and_modify(|existing| {
+                        if has_upper && !existing.chars().any(|c| c.is_uppercase()) {
+                            *existing = raw.to_string();
+                        }
+                    })
+                    .or_insert_with(|| raw.to_string());
+            }
+
+            if !subj_norm.is_empty()
+                && !obj_norm.is_empty()
+                && matches!(
+                    RelationPredicate::parse(&pred_raw),
+                    Some(RelationPredicate::Contradicts | RelationPredicate::ComparesTo)
+                )
+            {
+                excluded_pairs.insert(ordered_entity_pair(&subj_norm, &obj_norm));
             }
         }
-        let entities: Vec<(String, Vec<f32>)> = entity_vecs
+
+        Ok(TripleEntityCorpus {
+            entities,
+            excluded_pairs,
+        })
+    }
+
+    /// Build offline entity synonymy edges (`sim >= threshold`, weight `0.70`) from entity surface
+    /// forms in stored triples, excluding `contradicts`/`compares_to` pairs and distinct
+    /// numbered/versioned entities.
+    pub fn compute_entity_synonymy_edges(&self, threshold: f32) -> KbResult<Vec<GraphEdgeInput>> {
+        let TripleEntityCorpus {
+            entities: entities_map,
+            excluded_pairs,
+        } = self.load_triple_entities_and_exclusions()?;
+        let prepared: Vec<(String, String, HashMap<String, f32>)> = entities_map
             .into_iter()
-            .map(|(k, (mut v, cnt))| {
-                let inv = 1.0 / (cnt.max(1) as f32);
-                for x in &mut v {
-                    *x *= inv;
-                }
-                (k, v)
+            .map(|(norm, raw)| {
+                let canon = canonical_alnum_form(&norm);
+                let feats = entity_surface_features(&raw, &norm);
+                (norm, canon, feats)
             })
             .collect();
 
         let mut syn_edges = Vec::new();
+        for i in 0..prepared.len() {
+            for j in (i + 1)..prepared.len() {
+                let (ref norm_a, ref canon_a, ref feats_a) = prepared[i];
+                let (ref norm_b, ref canon_b, ref feats_b) = prepared[j];
+                if excluded_pairs.contains(&ordered_entity_pair(norm_a, norm_b)) {
+                    continue;
+                }
+                if has_conflicting_digit_sequences(norm_a, norm_b) {
+                    continue;
+                }
+                let sim = if !canon_a.is_empty() && canon_a == canon_b {
+                    1.0
+                } else {
+                    sparse_cosine(feats_a, feats_b)
+                };
+                if sim >= threshold {
+                    syn_edges.push(build_synonymy_edge(norm_a, norm_b));
+                }
+            }
+        }
+        Ok(syn_edges)
+    }
+
+    /// Build entity synonymy edges (`cos >= threshold`, weight `0.70`) from dedicated per-entity
+    /// embeddings, still excluding `contradicts`/`compares_to` pairs and distinct
+    /// numbered/versioned entities.
+    #[cfg(test)]
+    pub(crate) fn compute_entity_synonymy_edges_with_embeddings(
+        &self,
+        threshold: f32,
+        entity_embeddings: &HashMap<String, Vec<f32>>,
+    ) -> KbResult<Vec<GraphEdgeInput>> {
+        let TripleEntityCorpus { excluded_pairs, .. } =
+            self.load_triple_entities_and_exclusions()?;
+        let mut sorted_inputs: Vec<(&String, &Vec<f32>)> = entity_embeddings.iter().collect();
+        sorted_inputs.sort_by(|a, b| a.0.cmp(b.0));
+        let mut norm_embeds: BTreeMap<String, &[f32]> = BTreeMap::new();
+        for (raw_key, vec) in sorted_inputs {
+            let norm = raw_key.trim().to_ascii_lowercase();
+            if norm.is_empty() || vec.is_empty() {
+                continue;
+            }
+            norm_embeds.entry(norm).or_insert(vec.as_slice());
+        }
+        let entities: Vec<(String, &[f32])> = norm_embeds.into_iter().collect();
+
+        let mut syn_edges = Vec::new();
         for i in 0..entities.len() {
             for j in (i + 1)..entities.len() {
-                let sim = cosine_f32(&entities[i].1, &entities[j].1);
+                let (ref norm_a, vec_a) = entities[i];
+                let (ref norm_b, vec_b) = entities[j];
+                if excluded_pairs.contains(&ordered_entity_pair(norm_a, norm_b)) {
+                    continue;
+                }
+                if has_conflicting_digit_sequences(norm_a, norm_b) {
+                    continue;
+                }
+                let sim = cosine_f32(vec_a, vec_b);
                 if sim >= threshold {
-                    syn_edges.push(GraphEdgeInput {
-                        src_key: format!("ent:{}", entities[i].0),
-                        src_kind: NodeKind::Entity,
-                        src_label: entities[i].0.clone(),
-                        src_path: None,
-                        dst_key: format!("ent:{}", entities[j].0),
-                        dst_kind: NodeKind::Entity,
-                        dst_label: entities[j].0.clone(),
-                        dst_path: None,
-                        kind: EdgeKind::Synonymy,
-                        weight: 0.70,
-                        valid_from_epoch: None,
-                        valid_until_epoch: None,
-                        source_doc_path: Some("_synonymy".to_string()),
-                    });
+                    syn_edges.push(build_synonymy_edge(norm_a, norm_b));
                 }
             }
         }
@@ -917,30 +994,30 @@ impl RetrievalStore for SqliteRetrievalStore {
         let mut sql = String::from(
             "SELECT t.claim_key, t.source_path, t.chunk_id, t.subject, t.predicate, t.object,
                     t.confidence, t.canonical, t.evidence_span, t.valid_from_epoch, t.valid_until_epoch,
-                    v.vec_i8, v.vec_f32, COALESCE(d.privacy, 'standard'), COALESCE(d.tags_json, '[]')
+                    v.vec_i8, v.vec_f32, d.privacy, d.tags_json
              FROM vec_triples v
              JOIN triples t ON t.claim_key = v.claim_key
-             LEFT JOIN documents d ON d.rel_path = t.source_path
+             INNER JOIN documents d ON d.rel_path = t.source_path
              WHERE 1=1",
         );
         let mut bound: Vec<SqlVal> = Vec::new();
         if let Some(ck) = filter.corpus_kind {
-            sql.push_str(" AND (d.corpus_kind IS NULL OR d.corpus_kind = ?)");
+            sql.push_str(" AND d.corpus_kind = ?");
             bound.push(SqlVal::Text(ck.as_str().to_string()));
         }
         if let Some(tt) = filter.trust_tier {
-            sql.push_str(" AND (d.trust_tier IS NULL OR d.trust_tier = ?)");
+            sql.push_str(" AND d.trust_tier = ?");
             bound.push(SqlVal::Text(tt.as_str().to_string()));
         }
         if let Some(pr) = filter.privacy_only {
-            sql.push_str(" AND COALESCE(d.privacy, 'standard') = ?");
+            sql.push_str(" AND d.privacy = ?");
             bound.push(SqlVal::Text(pr.as_str().to_string()));
         }
         if !filter.include_proposed {
-            sql.push_str(" AND COALESCE(d.status, 'active') != 'proposed'");
+            sql.push_str(" AND d.status != 'proposed'");
         }
         if !filter.include_deprecated {
-            sql.push_str(" AND COALESCE(d.status, 'active') NOT IN ('deprecated', 'superseded')");
+            sql.push_str(" AND d.status NOT IN ('deprecated', 'superseded')");
         }
         if let Some(as_of) = filter.as_of_epoch {
             sql.push_str(
@@ -1611,6 +1688,119 @@ fn tags_match(tags_json: &str, required_tags: &[String]) -> bool {
         .all(|req| doc_tags.iter().any(|t| t.eq_ignore_ascii_case(req)))
 }
 
+struct TripleEntityCorpus {
+    entities: BTreeMap<String, String>,
+    excluded_pairs: HashSet<(String, String)>,
+}
+
+fn ordered_entity_pair(a: &str, b: &str) -> (String, String) {
+    if a <= b {
+        (a.to_string(), b.to_string())
+    } else {
+        (b.to_string(), a.to_string())
+    }
+}
+
+fn canonical_alnum_form(norm: &str) -> String {
+    norm.replace("::", "")
+        .chars()
+        .filter(|c| !matches!(c, '_' | '-' | '.' | '/') && !c.is_whitespace())
+        .collect()
+}
+
+fn extract_digit_sequences(s: &str) -> Vec<String> {
+    let mut seqs = Vec::new();
+    let mut cur = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            seqs.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        seqs.push(cur);
+    }
+    seqs
+}
+
+fn has_conflicting_digit_sequences(a: &str, b: &str) -> bool {
+    let da = extract_digit_sequences(a);
+    let db = extract_digit_sequences(b);
+    if !da.is_empty() && !db.is_empty() && da != db {
+        return true;
+    }
+    // Also reject unversioned vs versioned pairs sharing the exact same non-digit stem
+    // (e.g. `EmbeddingGemma` vs `EmbeddingGemma2`).
+    if da != db {
+        let stem_a: String = canonical_alnum_form(a)
+            .chars()
+            .filter(|c| !c.is_ascii_digit())
+            .collect();
+        let stem_b: String = canonical_alnum_form(b)
+            .chars()
+            .filter(|c| !c.is_ascii_digit())
+            .collect();
+        if !stem_a.is_empty() && stem_a == stem_b {
+            return true;
+        }
+    }
+    false
+}
+
+fn entity_surface_features(raw: &str, norm: &str) -> HashMap<String, f32> {
+    let mut feats: HashMap<String, f32> = HashMap::new();
+    for tok in kb_core::pretokenize_code(raw).split_whitespace() {
+        *feats.entry(format!("t:{tok}")).or_insert(0.0) += 1.0;
+    }
+    let chars: Vec<char> = norm.chars().collect();
+    if chars.len() >= 3 {
+        for window in chars.windows(3) {
+            let gram: String = window.iter().collect();
+            *feats.entry(format!("g:{gram}")).or_insert(0.0) += 1.0;
+        }
+    }
+    feats
+}
+
+fn sparse_cosine(a: &HashMap<String, f32>, b: &HashMap<String, f32>) -> f32 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let mut dot = 0.0f32;
+    let (smaller, larger) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    for (k, &va) in smaller {
+        if let Some(&vb) = larger.get(k) {
+            dot += va * vb;
+        }
+    }
+    let norm_a: f32 = a.values().map(|v| v * v).sum::<f32>().sqrt();
+    let norm_b: f32 = b.values().map(|v| v * v).sum::<f32>().sqrt();
+    if norm_a <= 1e-12 || norm_b <= 1e-12 {
+        0.0
+    } else {
+        (dot / (norm_a * norm_b)).clamp(0.0, 1.0)
+    }
+}
+
+fn build_synonymy_edge(norm_a: &str, norm_b: &str) -> GraphEdgeInput {
+    GraphEdgeInput {
+        src_key: format!("ent:{norm_a}"),
+        src_kind: NodeKind::Entity,
+        src_label: norm_a.to_string(),
+        src_path: None,
+        dst_key: format!("ent:{norm_b}"),
+        dst_kind: NodeKind::Entity,
+        dst_label: norm_b.to_string(),
+        dst_path: None,
+        kind: EdgeKind::Synonymy,
+        weight: 0.70,
+        valid_from_epoch: None,
+        valid_until_epoch: None,
+        source_doc_path: Some("_synonymy".to_string()),
+    }
+}
+
 /// Safely quote user query tokens for FTS5 MATCH without syntax crashes on punctuation.
 pub fn build_safe_fts5_query(query: &str) -> String {
     let mut terms: Vec<String> = Vec::new();
@@ -2031,6 +2221,376 @@ mod tests {
             remaining_edges
                 .iter()
                 .all(|e| e.source_doc_path.as_deref() != Some("wiki/real.md"))
+        );
+    }
+
+    #[test]
+    fn compute_entity_synonymy_edges_avoids_triple_averaging_and_contradictions() {
+        let store = SqliteRetrievalStore::open_in_memory().unwrap();
+        let mut bundle = sample_bundle(
+            "wiki/graph.md",
+            DocStatus::Active,
+            PrivacyLevel::Standard,
+            None,
+            "Graph architecture claims.",
+        );
+        let mk_claim = |subj: &str, pred: RelationPredicate, obj: &str| ClaimTriple {
+            claim_key: claim_deterministic_key("wiki/graph.md", subj, pred, obj),
+            source_path: "wiki/graph.md".into(),
+            chunk_id: None,
+            subject: subj.into(),
+            predicate: pred,
+            object: obj.into(),
+            confidence: 0.9,
+            canonical: false,
+            evidence_span: None,
+            valid_from_epoch: None,
+            valid_until_epoch: None,
+        };
+        bundle.claims = vec![
+            mk_claim("FrozenCsr", RelationPredicate::Uses, "ArcSwap"),
+            mk_claim("frozen_csr", RelationPredicate::Implements, "GraphIndex"),
+            mk_claim("CacheV1", RelationPredicate::Contradicts, "CacheV2"),
+            mk_claim("PolicyAlpha", RelationPredicate::Contradicts, "PolicyAlpha"),
+            mk_claim("AuthModel", RelationPredicate::Contradicts, "Auth_Model"),
+            mk_claim("CacheEngine", RelationPredicate::ComparesTo, "cache_engine"),
+            mk_claim("PolicyV1", RelationPredicate::Uses, "RateLimiter"),
+            mk_claim("PolicyV2", RelationPredicate::Uses, "CircuitBreaker"),
+            mk_claim("ADR-001", RelationPredicate::Cites, "SQLite WAL"),
+            mk_claim("ADR-002", RelationPredicate::Cites, "sqlite_wal"),
+        ];
+        store.upsert_document_bundle(&bundle).unwrap();
+
+        // Populate vec_triples to make sure the old triple-vector-averaging bug would trigger
+        let triple_vecs: Vec<(String, Vec<f32>)> = bundle
+            .claims
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let mut v = vec![0.0f32; 12];
+                v[i % 12] = 1.0;
+                (c.claim_key.clone(), v)
+            })
+            .collect();
+        store.upsert_triple_vectors(&triple_vecs).unwrap();
+
+        let edges = store.compute_entity_synonymy_edges(0.85).unwrap();
+        let has_pair = |a: &str, b: &str| {
+            edges
+                .iter()
+                .any(|e| (e.src_key == a && e.dst_key == b) || (e.src_key == b && e.dst_key == a))
+        };
+
+        // Must NOT create false synonyms from shared triple, contradictions, compares_to, or versions
+        assert!(
+            !has_pair("ent:frozencsr", "ent:arcswap"),
+            "FrozenCsr and ArcSwap sharing a triple must NOT be synonyms"
+        );
+        assert!(!has_pair("ent:cachev1", "ent:cachev2"));
+        assert!(!has_pair("ent:policyalpha", "ent:policyalpha"));
+        assert!(
+            !has_pair("ent:authmodel", "ent:auth_model"),
+            "contradicting entities must NOT be linked as synonyms"
+        );
+        assert!(
+            !has_pair("ent:cacheengine", "ent:cache_engine"),
+            "compared entities must NOT be linked as synonyms"
+        );
+        assert!(
+            !has_pair("ent:policyv1", "ent:policyv2"),
+            "distinct versioned entities PolicyV1 vs PolicyV2 must NOT be synonyms"
+        );
+        assert!(
+            !has_pair("ent:adr-001", "ent:adr-002"),
+            "distinct numbered entities ADR-001 vs ADR-002 must NOT be synonyms"
+        );
+
+        // Genuine entity surface-form synonyms MUST be linked
+        assert!(
+            has_pair("ent:frozencsr", "ent:frozen_csr"),
+            "FrozenCsr and frozen_csr must produce a synonymy edge"
+        );
+        assert!(
+            has_pair("ent:sqlite wal", "ent:sqlite_wal"),
+            "SQLite WAL and sqlite_wal must produce a synonymy edge"
+        );
+        for edge in &edges {
+            assert_eq!(edge.kind, EdgeKind::Synonymy);
+            assert!((edge.weight - 0.70).abs() < 1e-6);
+            assert_eq!(edge.source_doc_path.as_deref(), Some("_synonymy"));
+        }
+    }
+
+    #[test]
+    fn search_triples_vector_excludes_orphaned_triples_without_document() {
+        let store = SqliteRetrievalStore::open_in_memory().unwrap();
+        let valid_doc = sample_bundle(
+            "wiki/valid.md",
+            DocStatus::Active,
+            PrivacyLevel::Standard,
+            None,
+            "Valid note claim.",
+        );
+        store.upsert_document_bundle(&valid_doc).unwrap();
+        let q = vec![1.0f32, 0.0, 0.0, 0.0];
+        store
+            .upsert_triple_vectors(&[(valid_doc.claims[0].claim_key.clone(), q.clone())])
+            .unwrap();
+
+        // Directly insert an orphaned triple + vector whose source_path has NO documents row
+        let orphan_key = claim_deterministic_key(
+            "wiki/orphan_deleted.md",
+            "SecretEntity",
+            RelationPredicate::Uses,
+            "InternalKey",
+        );
+        {
+            let conn = store.conn.lock();
+            conn.execute(
+                "INSERT INTO triples (
+                    claim_key, source_path, chunk_id, subject, predicate, object, confidence,
+                    canonical, evidence_span, valid_from_epoch, valid_until_epoch
+                 ) VALUES (?1, ?2, NULL, 'SecretEntity', 'uses', 'InternalKey', 0.95, 0, NULL, NULL, NULL)",
+                params![orphan_key, "wiki/orphan_deleted.md"],
+            )
+            .unwrap();
+        }
+        store
+            .upsert_triple_vectors(&[(orphan_key.clone(), q.clone())])
+            .unwrap();
+
+        // Default filter must exclude orphan
+        let hits = store
+            .search_triples_vector(&q, &SearchFilter::default(), 10)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].triple.source_path, "wiki/valid.md");
+
+        // Explicit filters (corpus_kind, trust_tier, privacy_only) must also exclude orphan
+        let strict_filter = SearchFilter {
+            corpus_kind: Some(CorpusKind::Note),
+            trust_tier: Some(TrustTier::TrustedLocal),
+            privacy_only: Some(PrivacyLevel::Standard),
+            ..Default::default()
+        };
+        let strict_hits = store.search_triples_vector(&q, &strict_filter, 10).unwrap();
+        assert_eq!(strict_hits.len(), 1);
+        assert_eq!(strict_hits[0].triple.source_path, "wiki/valid.md");
+    }
+
+    #[test]
+    fn compute_entity_synonymy_edges_with_embeddings_respects_exclusions_and_digits() {
+        let store = SqliteRetrievalStore::open_in_memory().unwrap();
+        let mut bundle = sample_bundle(
+            "wiki/emb.md",
+            DocStatus::Active,
+            PrivacyLevel::Standard,
+            None,
+            "Entity embedding synonymy tests.",
+        );
+        bundle.claims = vec![
+            ClaimTriple {
+                claim_key: claim_deterministic_key(
+                    "wiki/emb.md",
+                    "AuthModel",
+                    RelationPredicate::Contradicts,
+                    "OAuthModel",
+                ),
+                source_path: "wiki/emb.md".into(),
+                chunk_id: None,
+                subject: "AuthModel".into(),
+                predicate: RelationPredicate::Contradicts,
+                object: "OAuthModel".into(),
+                confidence: 0.9,
+                canonical: false,
+                evidence_span: None,
+                valid_from_epoch: None,
+                valid_until_epoch: None,
+            },
+            ClaimTriple {
+                claim_key: claim_deterministic_key(
+                    "wiki/emb.md",
+                    "RedisCache",
+                    RelationPredicate::ComparesTo,
+                    "ValkeyCache",
+                ),
+                source_path: "wiki/emb.md".into(),
+                chunk_id: None,
+                subject: "RedisCache".into(),
+                predicate: RelationPredicate::ComparesTo,
+                object: "ValkeyCache".into(),
+                confidence: 0.9,
+                canonical: false,
+                evidence_span: None,
+                valid_from_epoch: None,
+                valid_until_epoch: None,
+            },
+        ];
+        store.upsert_document_bundle(&bundle).unwrap();
+
+        let mut embeddings = HashMap::new();
+        // Contradicting pair with identical vectors -> MUST still be excluded
+        embeddings.insert("AuthModel".into(), vec![1.0, 0.0, 0.0, 0.0]);
+        embeddings.insert("OAuthModel".into(), vec![1.0, 0.0, 0.0, 0.0]);
+        // ComparesTo pair with identical vectors -> MUST still be excluded
+        embeddings.insert("RedisCache".into(), vec![0.0, 1.0, 0.0, 0.0]);
+        embeddings.insert("ValkeyCache".into(), vec![0.0, 1.0, 0.0, 0.0]);
+        // Distinct version numbers with identical vectors -> MUST still be excluded
+        embeddings.insert("PolicyV1".into(), vec![0.0, 0.0, 1.0, 0.0]);
+        embeddings.insert("PolicyV2".into(), vec![0.0, 0.0, 1.0, 0.0]);
+        // Genuine semantic synonyms with high cosine -> MUST be linked
+        embeddings.insert("VectorIndex".into(), vec![0.0, 0.0, 0.0, 1.0]);
+        embeddings.insert("EmbeddingStore".into(), vec![0.0, 0.0, 0.1, 0.995]);
+
+        let edges = store
+            .compute_entity_synonymy_edges_with_embeddings(0.90, &embeddings)
+            .unwrap();
+        assert_eq!(edges.len(), 1);
+        let e = &edges[0];
+        assert!(
+            (e.src_key == "ent:embeddingstore" && e.dst_key == "ent:vectorindex")
+                || (e.src_key == "ent:vectorindex" && e.dst_key == "ent:embeddingstore")
+        );
+        assert_eq!(e.kind, EdgeKind::Synonymy);
+        assert!((e.weight - 0.70).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sqlite_retrieval_store_sets_busy_timeout_5000_and_synonymy_excludes_private_proposed_untrusted()
+     {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = SqliteRetrievalStore::open(&dir.path().join("index.db"), None).unwrap();
+        let timeout: i64 = store
+            .conn
+            .lock()
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout, 5000);
+
+        // Public doc defines unversioned & versioned pair (`EmbeddingGemma` vs `EmbeddingGemma2`)
+        // plus one half of a synonym pair whose twin lives ONLY in private/proposed/untrusted docs.
+        let mut pub_doc = sample_bundle(
+            "wiki/pub.md",
+            DocStatus::Active,
+            PrivacyLevel::Standard,
+            None,
+            "Public doc.",
+        );
+        let mk_c = |path: &str, s: &str, p: RelationPredicate, o: &str| ClaimTriple {
+            claim_key: claim_deterministic_key(path, s, p, o),
+            source_path: path.into(),
+            chunk_id: None,
+            subject: s.into(),
+            predicate: p,
+            object: o.into(),
+            confidence: 0.9,
+            canonical: false,
+            evidence_span: None,
+            valid_from_epoch: None,
+            valid_until_epoch: None,
+        };
+        pub_doc.claims = vec![
+            mk_c(
+                "wiki/pub.md",
+                "EmbeddingGemma",
+                RelationPredicate::Uses,
+                "MRL",
+            ),
+            mk_c(
+                "wiki/pub.md",
+                "EmbeddingGemma2",
+                RelationPredicate::Uses,
+                "Ollama",
+            ),
+            mk_c(
+                "wiki/pub.md",
+                "SharedAnchor",
+                RelationPredicate::Uses,
+                "SQLite",
+            ),
+        ];
+        store.upsert_document_bundle(&pub_doc).unwrap();
+
+        // Private doc with matching surface-form twin + internal secret synonym pair
+        let mut priv_doc = sample_bundle(
+            "secrets/keys.md",
+            DocStatus::Active,
+            PrivacyLevel::LocalOnly,
+            None,
+            "Private secrets.",
+        );
+        priv_doc.claims = vec![
+            mk_c(
+                "secrets/keys.md",
+                "shared_anchor",
+                RelationPredicate::Uses,
+                "VaultMasterKey",
+            ),
+            mk_c(
+                "secrets/keys.md",
+                "vault_master_key",
+                RelationPredicate::Implements,
+                "KMS",
+            ),
+        ];
+        store.upsert_document_bundle(&priv_doc).unwrap();
+
+        // Proposed doc with synonym pair
+        let mut prop_doc = sample_bundle(
+            "proposed/draft.md",
+            DocStatus::Proposed,
+            PrivacyLevel::Standard,
+            None,
+            "Proposed draft.",
+        );
+        prop_doc.claims = vec![
+            mk_c(
+                "proposed/draft.md",
+                "DraftEntity",
+                RelationPredicate::Uses,
+                "DraftTarget",
+            ),
+            mk_c(
+                "proposed/draft.md",
+                "draft_entity",
+                RelationPredicate::Uses,
+                "OtherTarget",
+            ),
+        ];
+        store.upsert_document_bundle(&prop_doc).unwrap();
+
+        // Untrusted external doc with synonym pair
+        let mut untrusted_doc = sample_bundle(
+            "raw/clip.md",
+            DocStatus::Active,
+            PrivacyLevel::Standard,
+            None,
+            "Untrusted web clip.",
+        );
+        untrusted_doc.doc.trust_tier = TrustTier::UntrustedExternal;
+        for ch in &mut untrusted_doc.chunks {
+            ch.trust_tier = TrustTier::UntrustedExternal;
+        }
+        untrusted_doc.claims = vec![
+            mk_c(
+                "raw/clip.md",
+                "ExternalTopic",
+                RelationPredicate::Uses,
+                "ExternalRef",
+            ),
+            mk_c(
+                "raw/clip.md",
+                "external_topic",
+                RelationPredicate::Uses,
+                "AnotherRef",
+            ),
+        ];
+        store.upsert_document_bundle(&untrusted_doc).unwrap();
+
+        let syn_edges = store.compute_entity_synonymy_edges(0.85).unwrap();
+        assert!(
+            syn_edges.is_empty(),
+            "expected zero synonymy edges from private/proposed/untrusted docs or versioned EmbeddingGemma2, got: {syn_edges:?}"
         );
     }
 }

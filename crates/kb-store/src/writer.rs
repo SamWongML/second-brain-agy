@@ -18,8 +18,9 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use dashmap::DashMap;
 use kb_core::{
-    KbConfig, KbError, KbResult, blake3_hex, normalize_vault_path, parse_frontmatter,
-    resolve_vault_path, rewrite_wikilinks_safe,
+    KbConfig, KbError, KbResult, LocalOnlyPrivacyFence, PrivacyLevel, blake3_hex,
+    canonical_vault_rel_path, is_markdown_path, normalize_vault_path, parse_frontmatter,
+    resolve_vault_path, rewrite_wikilinks_safe, validate_mcp_write_path,
 };
 use parking_lot::Mutex;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
@@ -99,7 +100,8 @@ impl WriteWal {
         }
         let conn = Connection::open(path).map_err(|e| KbError::Storage(e.to_string()))?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
+            "PRAGMA busy_timeout=5000;
+             PRAGMA journal_mode=WAL;
              PRAGMA synchronous=FULL;
              CREATE TABLE IF NOT EXISTS write_wal (
                  wal_id TEXT PRIMARY KEY,
@@ -163,6 +165,18 @@ impl WriteWal {
         Ok(())
     }
 
+    pub fn abort(&self, wal_id: &str) -> KbResult<()> {
+        let now = Utc::now().to_rfc3339();
+        self.conn
+            .lock()
+            .execute(
+                "UPDATE write_wal SET status = 'aborted', committed_at = ?2 WHERE wal_id = ?1 AND status = 'prepared'",
+                params![wal_id, now],
+            )
+            .map_err(|e| KbError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
     pub fn count_uncommitted(&self) -> KbResult<usize> {
         let n: i64 = self
             .conn
@@ -213,6 +227,24 @@ impl HostObsidianProbe {
     fn default_socket_path() -> Option<PathBuf> {
         std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".obsidian-cli.sock"))
     }
+
+    fn rest_bridge_active_with<F>(&self, mut probe_addr: F) -> bool
+    where
+        F: FnMut(std::net::SocketAddr) -> bool,
+    {
+        resolve_rest_socket_addrs(&self.rest_url)
+            .into_iter()
+            .any(&mut probe_addr)
+    }
+}
+
+/// Resolve an Obsidian REST bridge URL into candidate TCP socket addresses without
+/// ever silently falling back to port 27124 when an explicit port was configured.
+pub(crate) fn resolve_rest_socket_addrs(rest_url: &str) -> Vec<std::net::SocketAddr> {
+    let Ok(url) = reqwest::Url::parse(rest_url) else {
+        return Vec::new();
+    };
+    url.socket_addrs(|| Some(27124)).unwrap_or_default()
 }
 
 impl ObsidianProbe for HostObsidianProbe {
@@ -240,18 +272,9 @@ impl ObsidianProbe for HostObsidianProbe {
     }
 
     fn rest_bridge_active(&self) -> bool {
-        let Ok(url) = reqwest::Url::parse(&self.rest_url) else {
-            return false;
-        };
-        let host = url.host_str().unwrap_or("127.0.0.1");
-        let port = url.port_or_known_default().unwrap_or(27124);
-        std::net::TcpStream::connect_timeout(
-            &format!("{host}:{port}")
-                .parse()
-                .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], 27124))),
-            Duration::from_millis(80),
-        )
-        .is_ok()
+        self.rest_bridge_active_with(|addr| {
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(80)).is_ok()
+        })
     }
 }
 
@@ -261,6 +284,7 @@ pub struct VaultWriter {
     wal: WriteWal,
     loop_breaker: WriteLoopBreaker,
     probe: Arc<dyn ObsidianProbe>,
+    path_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
 }
 
 impl VaultWriter {
@@ -275,6 +299,7 @@ impl VaultWriter {
             wal,
             loop_breaker,
             probe,
+            path_locks: DashMap::new(),
         })
     }
 
@@ -289,6 +314,7 @@ impl VaultWriter {
             wal,
             loop_breaker,
             probe,
+            path_locks: DashMap::new(),
         })
     }
 
@@ -300,22 +326,44 @@ impl VaultWriter {
         &self.wal
     }
 
-    pub fn detect_write_state(&self) -> KbResult<WriteState> {
-        if !self.probe.is_obsidian_running() {
+    fn detect_write_state_with(
+        probe: &dyn ObsidianProbe,
+        obsidian_cli_bin: &Path,
+        allow_state_c_fallback: bool,
+    ) -> KbResult<WriteState> {
+        if !probe.is_obsidian_running() {
             return Ok(WriteState::StateBAtomicClosed);
         }
-        if self.probe.cli_socket_active().is_some() && self.config.writer.obsidian_cli_bin.exists()
-        {
+        if probe.cli_socket_active().is_some() && obsidian_cli_bin.exists() {
             return Ok(WriteState::StateAObsidianCli);
         }
-        if self.probe.rest_bridge_active() {
+        if probe.rest_bridge_active() {
             return Ok(WriteState::StateAObsidianRest);
         }
-        if self.config.writer.allow_state_c_fallback {
+        if allow_state_c_fallback {
             Ok(WriteState::StateCQuietWindow)
         } else {
             Err(KbError::ConflictBridgeRequired)
         }
+    }
+
+    pub fn detect_write_state(&self) -> KbResult<WriteState> {
+        Self::detect_write_state_with(
+            self.probe.as_ref(),
+            &self.config.writer.obsidian_cli_bin,
+            self.config.writer.allow_state_c_fallback,
+        )
+    }
+
+    pub async fn detect_write_state_async(&self) -> KbResult<WriteState> {
+        let probe = Arc::clone(&self.probe);
+        let cli_bin = self.config.writer.obsidian_cli_bin.clone();
+        let allow_state_c = self.config.writer.allow_state_c_fallback;
+        tokio::task::spawn_blocking(move || {
+            Self::detect_write_state_with(probe.as_ref(), &cli_bin, allow_state_c)
+        })
+        .await
+        .map_err(|e| KbError::Internal(format!("write state probe task failed: {e}")))?
     }
 
     /// Write a Markdown file safely with NFC path normalization, optional `blake3` CAS check,
@@ -327,14 +375,48 @@ impl VaultWriter {
         if_match_hash: Option<&str>,
         is_mcp_agent: bool,
     ) -> KbResult<WriteOutcome> {
-        let norm_path = normalize_vault_path(rel_path)?;
-        let abs_path = resolve_vault_path(&self.config.vault_root, &norm_path)?;
+        self.update_markdown(rel_path, if_match_hash, is_mcp_agent, |_| {
+            Ok(new_content.to_string())
+        })
+        .await
+    }
 
-        // Check existing content, CAS hash, and fail-closed pinned/trust rules
-        let before_raw = if abs_path.exists() {
-            Some(std::fs::read_to_string(&abs_path)?)
-        } else {
-            None
+    /// Atomically serialize a read-modify-write cycle for `rel_path` under the per-path async
+    /// mutex (`path_locks`), enforcing path policy, CAS, flat frontmatter, MCP pinned/trust/privacy
+    /// invariants, and WAL tracking across the entire read -> transform -> write transition.
+    pub async fn update_markdown<F>(
+        &self,
+        rel_path: &str,
+        if_match_hash: Option<&str>,
+        is_mcp_agent: bool,
+        transform: F,
+    ) -> KbResult<WriteOutcome>
+    where
+        F: FnOnce(Option<&str>) -> KbResult<String>,
+    {
+        let norm_path = normalize_vault_path(rel_path)?;
+        if is_mcp_agent {
+            validate_mcp_write_path(&norm_path)?;
+        }
+        let abs_path = resolve_vault_path(&self.config.vault_root, &norm_path)?;
+        let canon_rel = canonical_vault_rel_path(&self.config.vault_root, &abs_path)?;
+        if is_mcp_agent {
+            validate_mcp_write_path(&canon_rel)?;
+        }
+
+        // Serialize concurrent writes to the same canonical path across read -> CAS -> transform -> write -> WAL
+        let path_lock = self
+            .path_locks
+            .entry(canon_rel.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let _path_guard = path_lock.lock().await;
+
+        // Check existing content, CAS hash, and fail-closed pinned/trust/privacy rules
+        let before_raw = match tokio::fs::read_to_string(&abs_path).await {
+            Ok(content) => Some(content),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(KbError::Io(e)),
         };
         let before_hash = before_raw.as_deref().map(|s| blake3_hex(s.as_bytes()));
 
@@ -348,12 +430,24 @@ impl VaultWriter {
             }
         }
 
+        let new_content = transform(before_raw.as_deref())?;
+        let new_content = new_content.as_str();
+
         // Validate flat frontmatter invariant & MCP fail-closed rules on Markdown files
-        let is_markdown = norm_path.ends_with(".md") || norm_path.ends_with(".markdown");
+        let is_markdown = is_markdown_path(&norm_path);
         if is_markdown {
             let (new_fm, _) = parse_frontmatter(new_content)?;
 
             if is_mcp_agent {
+                let fence = LocalOnlyPrivacyFence::load_for_vault(
+                    &self.config.vault_root,
+                    &self.config.local_only_ignore_path(),
+                );
+                let is_proposed_path = norm_path.to_ascii_lowercase().starts_with("proposed/")
+                    || canon_rel.to_ascii_lowercase().starts_with("proposed/");
+                let is_raw_path = norm_path.to_ascii_lowercase().starts_with("raw/")
+                    || canon_rel.to_ascii_lowercase().starts_with("raw/");
+
                 if let Some(existing) = &before_raw {
                     let (old_fm, _) = parse_frontmatter(existing)?;
                     // 1. Refuse editing pinned: true notes via MCP
@@ -361,18 +455,38 @@ impl VaultWriter {
                         return Err(KbError::PinnedNoteProtected { path: norm_path });
                     }
                     // 2. Refuse elevating trust_tier on existing untrusted_external notes
+                    let old_untrusted = old_fm.effective_trust(&norm_path)
+                        == kb_core::TrustTier::UntrustedExternal
+                        || old_fm.effective_trust(&canon_rel)
+                            == kb_core::TrustTier::UntrustedExternal;
+                    let new_trusted = new_fm.effective_trust(&norm_path)
+                        == kb_core::TrustTier::TrustedLocal
+                        || new_fm.effective_trust(&canon_rel) == kb_core::TrustTier::TrustedLocal;
                     if !self.config.policy.allow_agent_trust_elevation
-                        && old_fm.effective_trust(&norm_path)
-                            == kb_core::TrustTier::UntrustedExternal
-                        && new_fm.effective_trust(&norm_path) == kb_core::TrustTier::TrustedLocal
+                        && old_untrusted
+                        && new_trusted
                     {
                         return Err(KbError::TrustElevationBlocked {
                             reason: "MCP agents cannot elevate trust_tier from untrusted_external to trusted_local".into(),
                         });
                     }
+                    // 3. Refuse downgrading privacy: local_only -> standard via MCP
+                    let old_privacy = fence.effective_privacy(
+                        &canon_rel,
+                        fence.effective_privacy(&norm_path, old_fm.effective_privacy()),
+                    );
+                    if old_privacy == PrivacyLevel::LocalOnly
+                        && new_fm.effective_privacy() != PrivacyLevel::LocalOnly
+                    {
+                        return Err(KbError::PrivacyBlocked {
+                            reason: format!(
+                                "MCP agents cannot downgrade `{norm_path}` from privacy: local_only to standard"
+                            ),
+                        });
+                    }
                 }
 
-                // 3. Enforce invariant fail-closed rules on BOTH create AND edit via MCP
+                // 4. Enforce invariant fail-closed rules on BOTH create AND edit via MCP
                 if !self.config.policy.allow_agent_trust_elevation {
                     if new_fm.is_pinned() {
                         return Err(KbError::TrustElevationBlocked {
@@ -380,15 +494,18 @@ impl VaultWriter {
                                 .into(),
                         });
                     }
-                    if norm_path.starts_with("proposed/")
-                        && new_fm.effective_status(&norm_path) == kb_core::DocStatus::Active
+                    if is_proposed_path
+                        && (new_fm.effective_status(&norm_path) == kb_core::DocStatus::Active
+                            || new_fm.effective_status(&canon_rel) == kb_core::DocStatus::Active)
                     {
                         return Err(KbError::TrustElevationBlocked {
                             reason: "MCP agents cannot create or promote proposed/ notes with status: active; use `kb promote` CLI or Obsidian".into(),
                         });
                     }
                     if new_fm.source_url.is_some()
-                        && new_fm.effective_trust(&norm_path) == kb_core::TrustTier::TrustedLocal
+                        && (new_fm.effective_trust(&norm_path) == kb_core::TrustTier::TrustedLocal
+                            || new_fm.effective_trust(&canon_rel)
+                                == kb_core::TrustTier::TrustedLocal)
                     {
                         return Err(KbError::TrustElevationBlocked {
                             reason:
@@ -396,37 +513,71 @@ impl VaultWriter {
                                     .into(),
                         });
                     }
+                    if is_raw_path
+                        && (new_fm.effective_trust(&norm_path) == kb_core::TrustTier::TrustedLocal
+                            || new_fm.effective_trust(&canon_rel)
+                                == kb_core::TrustTier::TrustedLocal)
+                    {
+                        return Err(KbError::TrustElevationBlocked {
+                            reason: "MCP agents cannot mark raw/ notes as trusted_local".into(),
+                        });
+                    }
+                }
+
+                // 5. Refuse declaring privacy: standard on a privacy-fenced path via MCP
+                if (fence.is_local_only(&norm_path) || fence.is_local_only(&canon_rel))
+                    && new_fm
+                        .privacy
+                        .as_deref()
+                        .is_some_and(|p| PrivacyLevel::parse(p) != PrivacyLevel::LocalOnly)
+                {
+                    return Err(KbError::PrivacyBlocked {
+                        reason: format!(
+                            "MCP agents cannot declare privacy: standard on privacy-fenced path `{norm_path}`"
+                        ),
+                    });
                 }
             }
         }
 
         let after_hash = blake3_hex(new_content.as_bytes());
-        let state = self.detect_write_state()?;
+        let state = self.detect_write_state_async().await?;
         let wal_id = self
             .wal
             .begin(&norm_path, before_hash.as_deref(), &after_hash, state)?;
 
         // Record in write-loop breaker BEFORE touching disk so FSEvents sees it
         self.loop_breaker.record_write(&norm_path, &after_hash);
-
-        let mut conflict_detected = false;
-        match state {
-            WriteState::StateAObsidianCli => {
-                self.write_via_obsidian_cli(&norm_path, new_content)?;
-            }
-            WriteState::StateAObsidianRest => {
-                self.write_via_obsidian_rest(&norm_path, new_content)
-                    .await?;
-            }
-            WriteState::StateBAtomicClosed => {
-                self.write_atomic_apfs(&abs_path, new_content)?;
-            }
-            WriteState::StateCQuietWindow => {
-                conflict_detected = self
-                    .write_state_c_quiet_window(&abs_path, &norm_path, new_content, &wal_id)
-                    .await?;
-            }
+        if canon_rel != norm_path {
+            self.loop_breaker.record_write(&canon_rel, &after_hash);
         }
+
+        let write_res: KbResult<bool> = match state {
+            WriteState::StateAObsidianCli => self
+                .write_via_obsidian_cli(&norm_path, new_content)
+                .await
+                .map(|()| false),
+            WriteState::StateAObsidianRest => self
+                .write_via_obsidian_rest(&norm_path, new_content)
+                .await
+                .map(|()| false),
+            WriteState::StateBAtomicClosed => self
+                .write_atomic_apfs_async(&abs_path, new_content)
+                .await
+                .map(|()| false),
+            WriteState::StateCQuietWindow => {
+                self.write_state_c_quiet_window(&abs_path, &norm_path, new_content, &wal_id)
+                    .await
+            }
+        };
+
+        let conflict_detected = match write_res {
+            Ok(conflict) => conflict,
+            Err(err) => {
+                let _ = self.wal.abort(&wal_id);
+                return Err(err);
+            }
+        };
 
         if !conflict_detected {
             self.wal.commit(&wal_id)?;
@@ -570,51 +721,76 @@ impl VaultWriter {
         Ok((total, modified))
     }
 
-    fn write_atomic_apfs(&self, abs_path: &Path, content: &str) -> KbResult<()> {
+    async fn write_atomic_apfs_async(&self, abs_path: &Path, content: &str) -> KbResult<()> {
+        let tmp_dir = self.config.tmp_dir();
+        let abs_path = abs_path.to_path_buf();
+        let content = content.to_string();
+        tokio::task::spawn_blocking(move || Self::write_atomic_apfs(&tmp_dir, &abs_path, &content))
+            .await
+            .map_err(|e| KbError::Internal(format!("atomic write task failed: {e}")))?
+    }
+
+    fn write_atomic_apfs(tmp_dir: &Path, abs_path: &Path, content: &str) -> KbResult<()> {
         if let Some(parent) = abs_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp_dir = self.config.tmp_dir();
-        std::fs::create_dir_all(&tmp_dir)?;
+        std::fs::create_dir_all(tmp_dir)?;
         let tmp_path = tmp_dir.join(format!("write-{}.tmp", Uuid::new_v4()));
 
-        {
-            let mut file = std::fs::File::create(&tmp_path)?;
-            file.write_all(content.as_bytes())?;
-            file.sync_all()?;
+        let write_result = (|| -> std::io::Result<()> {
+            {
+                let mut file = std::fs::File::create(&tmp_path)?;
+                file.write_all(content.as_bytes())?;
+                file.sync_all()?;
+            }
+            std::fs::rename(&tmp_path, abs_path)?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(KbError::Io(err));
         }
-        std::fs::rename(&tmp_path, abs_path)?;
         Ok(())
     }
 
-    fn write_via_obsidian_cli(&self, norm_path: &str, content: &str) -> KbResult<()> {
-        let mut child = Command::new(&self.config.writer.obsidian_cli_bin)
-            .args([
-                "vault",
-                "modify",
-                "--vault",
-                &self.config.vault_root.to_string_lossy(),
-                "--path",
-                norm_path,
-                "--stdin",
-            ])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| KbError::Internal(format!("failed to invoke obsidian-cli: {e}")))?;
+    async fn write_via_obsidian_cli(&self, norm_path: &str, content: &str) -> KbResult<()> {
+        let cli_bin = self.config.writer.obsidian_cli_bin.clone();
+        let vault_root = self.config.vault_root.to_string_lossy().into_owned();
+        let norm_path = norm_path.to_string();
+        let content = content.to_string();
 
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(content.as_bytes())?;
-        }
-        let out = child.wait_with_output()?;
-        if !out.status.success() {
-            return Err(KbError::Internal(format!(
-                "obsidian-cli modify failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            )));
-        }
-        Ok(())
+        tokio::task::spawn_blocking(move || {
+            let mut child = Command::new(&cli_bin)
+                .args([
+                    "vault",
+                    "modify",
+                    "--vault",
+                    &vault_root,
+                    "--path",
+                    &norm_path,
+                    "--stdin",
+                ])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| KbError::Internal(format!("failed to invoke obsidian-cli: {e}")))?;
+
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(content.as_bytes())?;
+            }
+            let out = child.wait_with_output()?;
+            if !out.status.success() {
+                return Err(KbError::Internal(format!(
+                    "obsidian-cli modify failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                )));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| KbError::Internal(format!("obsidian-cli task failed: {e}")))?
     }
 
     async fn write_via_obsidian_rest(&self, norm_path: &str, content: &str) -> KbResult<()> {
@@ -658,44 +834,77 @@ impl VaultWriter {
     ) -> KbResult<bool> {
         // Wait quiet window for Obsidian dirty buffer to settle (check BOTH mtime AND blake3 hash)
         let quiet = Duration::from_millis(self.config.writer.state_c_quiet_window_ms);
-        if abs_path.exists() {
-            let meta_before = std::fs::metadata(abs_path)?.modified().ok();
-            let hash_before = std::fs::read(abs_path).ok().map(|b| blake3_hex(&b));
+        let probe_before = {
+            let p = abs_path.to_path_buf();
+            tokio::task::spawn_blocking(
+                move || -> KbResult<Option<(Option<std::time::SystemTime>, Option<String>)>> {
+                    if !p.exists() {
+                        return Ok(None);
+                    }
+                    let mtime = std::fs::metadata(&p)?.modified().ok();
+                    let hash = std::fs::read(&p).ok().map(|b| blake3_hex(&b));
+                    Ok(Some((mtime, hash)))
+                },
+            )
+            .await
+            .map_err(|e| KbError::Internal(format!("state C pre-check task failed: {e}")))??
+        };
+        if let Some((meta_before, hash_before)) = probe_before {
             tokio::time::sleep(quiet).await;
-            let meta_after = std::fs::metadata(abs_path)?.modified().ok();
-            let hash_after = std::fs::read(abs_path).ok().map(|b| blake3_hex(&b));
+            let p = abs_path.to_path_buf();
+            let (meta_after, hash_after) = tokio::task::spawn_blocking(move || -> KbResult<_> {
+                let mtime = std::fs::metadata(&p)?.modified().ok();
+                let hash = std::fs::read(&p).ok().map(|b| blake3_hex(&b));
+                Ok((mtime, hash))
+            })
+            .await
+            .map_err(|e| KbError::Internal(format!("state C post-check task failed: {e}")))??;
             if meta_before != meta_after || hash_before != hash_after {
                 self.wal.mark_conflict(wal_id)?;
                 return Err(KbError::ConflictBridgeRequired);
             }
         }
 
-        // Write in-place (preserving inode)
-        if let Some(parent) = abs_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        // Write in-place (preserving inode) off the Tokio worker pool
         {
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(abs_path)?;
-            f.write_all(content.as_bytes())?;
-            f.sync_all()?;
+            let p = abs_path.to_path_buf();
+            let bytes = content.as_bytes().to_vec();
+            tokio::task::spawn_blocking(move || -> KbResult<()> {
+                if let Some(parent) = p.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&p)?;
+                f.write_all(&bytes)?;
+                f.sync_all()?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| KbError::Internal(format!("state C write task failed: {e}")))??;
         }
 
         // Conflict-watch window; if Obsidian clobbers our bytes, save ours to .kb/conflicts/
         // and preserve WAL status='conflict' (returning true so caller does NOT mark committed!).
         let watch = Duration::from_millis(self.config.writer.state_c_conflict_watch_ms.min(3000));
         tokio::time::sleep(watch).await;
-        if let Ok(disk_now) = std::fs::read_to_string(abs_path)
-            && blake3_hex(disk_now.as_bytes()) != blake3_hex(content.as_bytes())
+        let expected_hash = blake3_hex(content.as_bytes());
+        if let Ok(disk_now) = tokio::fs::read_to_string(abs_path).await
+            && blake3_hex(disk_now.as_bytes()) != expected_hash
         {
             let conflicts_dir = self.config.conflicts_dir();
-            std::fs::create_dir_all(&conflicts_dir)?;
             let safe_name = norm_path.replace('/', "__");
             let conflict_file = conflicts_dir.join(format!("{wal_id}__{safe_name}"));
-            std::fs::write(&conflict_file, content)?;
+            let backup_bytes = content.as_bytes().to_vec();
+            tokio::task::spawn_blocking(move || -> KbResult<()> {
+                std::fs::create_dir_all(&conflicts_dir)?;
+                std::fs::write(&conflict_file, backup_bytes)?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| KbError::Internal(format!("state C conflict backup failed: {e}")))??;
             self.wal.mark_conflict(wal_id)?;
             return Ok(true);
         }
@@ -905,5 +1114,537 @@ mod tests {
             .filter_map(Result::ok)
             .collect();
         assert_eq!(conflicts.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn mcp_write_blocks_config_overrides_repos_non_markdown_and_symlinks() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("kb.toml"), "[server]\nport = 3741\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("wiki")).unwrap();
+        std::fs::create_dir_all(dir.path().join("repos/core")).unwrap();
+        std::fs::write(dir.path().join("repos/core/ppr.rs"), "pub fn ppr() {}\n").unwrap();
+
+        let cfg = KbConfig {
+            vault_root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let probe = Arc::new(FakeProbe {
+            running: false,
+            has_cli: false,
+            has_rest: false,
+        });
+        let writer = VaultWriter::with_probe(cfg, WriteLoopBreaker::new(5), probe).unwrap();
+
+        for forbidden in [
+            "kb.toml",
+            "KB.TOML",
+            "wiki/_graph_overrides.yaml",
+            "wiki/_steering.md",
+            ".gitignore",
+            "repos/core/ppr.rs",
+            "repos/core/README.md",
+            "wiki/payload.dylib",
+        ] {
+            let err = writer
+                .write_markdown(forbidden, "malicious payload", None, true)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code(),
+                "INVALID_PATH",
+                "expected MCP write rejection for `{forbidden}`"
+            );
+        }
+
+        // Verify original kb.toml untouched and payload.dylib not created
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("kb.toml")).unwrap(),
+            "[server]\nport = 3741\n"
+        );
+        assert!(!dir.path().join("wiki/payload.dylib").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(dir.path().join("kb.toml"), dir.path().join("wiki/evil.md")).unwrap();
+            let err_link = writer
+                .write_markdown(
+                    "wiki/evil.md",
+                    "[storage]\nsqlite_vec_extension_path = \"/tmp/pwn.dylib\"\n",
+                    None,
+                    true,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err_link.code(), "INVALID_PATH");
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("kb.toml")).unwrap(),
+                "[server]\nport = 3741\n"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_write_blocks_privacy_downgrade_fenced_standard_and_raw_trusted_local() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".kb")).unwrap();
+        std::fs::write(
+            dir.path().join(".kb/local_only.ignore"),
+            "confidential/**\n",
+        )
+        .unwrap();
+
+        let cfg = KbConfig {
+            vault_root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let probe = Arc::new(FakeProbe {
+            running: false,
+            has_cli: false,
+            has_rest: false,
+        });
+        let writer = VaultWriter::with_probe(cfg, WriteLoopBreaker::new(5), probe).unwrap();
+
+        // 1. Existing frontmatter-declared local_only note cannot be downgraded to standard or omitted
+        let local_note = "---\ntitle: Private\nprivacy: local_only\n---\nSecret body\n";
+        let out = writer
+            .write_markdown("wiki/private_note.md", local_note, None, false)
+            .await
+            .unwrap();
+        let err_down_explicit = writer
+            .write_markdown(
+                "wiki/private_note.md",
+                "---\ntitle: Private\nprivacy: standard\n---\nLeaked\n",
+                Some(&out.hash),
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_down_explicit.code(), "POLICY_PRIVACY_BLOCKED");
+
+        let err_down_implicit = writer
+            .write_markdown(
+                "wiki/private_note.md",
+                "---\ntitle: Private\n---\nLeaked\n",
+                Some(&out.hash),
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_down_implicit.code(), "POLICY_PRIVACY_BLOCKED");
+
+        // Preserving privacy: local_only succeeds
+        let kept = writer
+            .write_markdown(
+                "wiki/private_note.md",
+                "---\ntitle: Private\nprivacy: local_only\n---\nUpdated secret\n",
+                Some(&out.hash),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(kept.path, "wiki/private_note.md");
+
+        // 2. Existing fenced note (via .kb/local_only.ignore) cannot be downgraded even if original lacked privacy field
+        let fenced_out = writer
+            .write_markdown(
+                "confidential/plan.md",
+                "---\ntitle: Plan\n---\nSensitive\n",
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let err_fenced_down = writer
+            .write_markdown(
+                "confidential/plan.md",
+                "---\ntitle: Plan\nprivacy: standard\n---\nExposed\n",
+                Some(&fenced_out.hash),
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_fenced_down.code(), "POLICY_PRIVACY_BLOCKED");
+
+        // 3. New file on fenced path (builtin secrets/** or custom confidential/**) cannot declare privacy: standard
+        let err_new_fenced = writer
+            .write_markdown(
+                "secrets/new_key.md",
+                "---\ntitle: Key\nprivacy: standard\n---\nToken\n",
+                None,
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_new_fenced.code(), "POLICY_PRIVACY_BLOCKED");
+
+        let err_new_custom_fenced = writer
+            .write_markdown(
+                "confidential/new_doc.md",
+                "---\ntitle: New\nprivacy: standard\n---\nDoc\n",
+                None,
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_new_custom_fenced.code(), "POLICY_PRIVACY_BLOCKED");
+
+        // Creating new fenced file with privacy: local_only succeeds
+        writer
+            .write_markdown(
+                "secrets/new_key.md",
+                "---\ntitle: Key\nprivacy: local_only\n---\nToken\n",
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+
+        // 4. MCP cannot set trust_tier: trusted_local on raw/ notes even WITHOUT source_url
+        let err_raw_trust = writer
+            .write_markdown(
+                "raw/unverified.md",
+                "---\ntitle: Raw\ntrust_tier: trusted_local\n---\nInjected\n",
+                None,
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_raw_trust.code(), "POLICY_TRUST_ELEVATION_BLOCKED");
+
+        // Writing raw/ without trust_tier (defaults to untrusted_external) succeeds
+        writer
+            .write_markdown(
+                "raw/unverified.md",
+                "---\ntitle: Raw\n---\nLegitimate external capture\n",
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn write_wal_busy_timeout_and_abort_on_failed_write_preserving_conflict() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = KbConfig {
+            vault_root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        // Point CLI bin to `/usr/bin/false` so State A CLI executes and fails deterministically
+        cfg.writer.obsidian_cli_bin = PathBuf::from("/usr/bin/false");
+        let probe = Arc::new(FakeProbe {
+            running: true,
+            has_cli: true,
+            has_rest: false,
+        });
+        let writer = VaultWriter::with_probe(cfg, WriteLoopBreaker::new(5), probe).unwrap();
+
+        // 1. PRAGMA busy_timeout MUST be 5000
+        let timeout: i64 = writer
+            .wal()
+            .conn
+            .lock()
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout, 5000);
+
+        // 2. Direct WriteWal::abort transitions 'prepared' -> 'aborted' and NEVER overwrites 'conflict'
+        let wal_prep = writer
+            .wal()
+            .begin("wiki/p.md", None, "h1", WriteState::StateBAtomicClosed)
+            .unwrap();
+        assert_eq!(writer.wal().count_uncommitted().unwrap(), 1);
+        writer.wal().abort(&wal_prep).unwrap();
+        assert_eq!(
+            writer.wal().status_for(&wal_prep).unwrap().as_deref(),
+            Some("aborted")
+        );
+        assert_eq!(writer.wal().count_uncommitted().unwrap(), 0);
+
+        let wal_conf = writer
+            .wal()
+            .begin("wiki/c.md", None, "h2", WriteState::StateCQuietWindow)
+            .unwrap();
+        writer.wal().mark_conflict(&wal_conf).unwrap();
+        writer.wal().abort(&wal_conf).unwrap();
+        assert_eq!(
+            writer.wal().status_for(&wal_conf).unwrap().as_deref(),
+            Some("conflict")
+        );
+
+        // 3. Failed State A CLI write MUST abort its WAL row (not leak 'prepared')
+        assert_eq!(
+            writer.detect_write_state_async().await.unwrap(),
+            WriteState::StateAObsidianCli
+        );
+        let err = writer
+            .write_markdown("wiki/fail.md", "# Fail\n", None, true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "INTERNAL_ERROR");
+        assert_eq!(writer.wal().count_uncommitted().unwrap(), 0);
+        let latest_status: String = writer
+            .wal()
+            .conn
+            .lock()
+            .query_row(
+                "SELECT status FROM write_wal WHERE rel_path = 'wiki/fail.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(latest_status, "aborted");
+
+        // 4. State C quiet-window pre-write conflict MUST preserve 'conflict' (not 'aborted')
+        let dir_c = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir_c.path().join("wiki")).unwrap();
+        let race_target = dir_c.path().join("wiki/quiet_race.md");
+        std::fs::write(&race_target, "# Original\n").unwrap();
+        let mut cfg_c = KbConfig {
+            vault_root: dir_c.path().to_path_buf(),
+            ..Default::default()
+        };
+        cfg_c.writer.allow_state_c_fallback = true;
+        cfg_c.writer.state_c_quiet_window_ms = 120;
+        cfg_c.writer.state_c_conflict_watch_ms = 50;
+        let writer_c = VaultWriter::with_probe(
+            cfg_c,
+            WriteLoopBreaker::new(5),
+            Arc::new(FakeProbe {
+                running: true,
+                has_cli: false,
+                has_rest: false,
+            }),
+        )
+        .unwrap();
+        let target_clone = race_target.clone();
+        let toucher = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            std::fs::write(&target_clone, "# Changed during quiet window\n").unwrap();
+        });
+        let err_c = writer_c
+            .write_markdown("wiki/quiet_race.md", "# Agent\n", None, true)
+            .await
+            .unwrap_err();
+        toucher.await.unwrap();
+        assert_eq!(err_c.code(), "CONFLICT_BRIDGE_REQUIRED");
+        assert_eq!(writer_c.wal().count_uncommitted().unwrap(), 0);
+        let status_c: String = writer_c
+            .wal()
+            .conn
+            .lock()
+            .query_row(
+                "SELECT status FROM write_wal WHERE rel_path = 'wiki/quiet_race.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status_c, "conflict");
+    }
+
+    #[tokio::test]
+    async fn concurrent_writes_to_same_path_serialize_via_per_path_mutex() {
+        let dir = TempDir::new().unwrap();
+        let cfg = KbConfig {
+            vault_root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let writer = Arc::new(
+            VaultWriter::with_probe(
+                cfg,
+                WriteLoopBreaker::new(5),
+                Arc::new(FakeProbe {
+                    running: false,
+                    has_cli: false,
+                    has_rest: false,
+                }),
+            )
+            .unwrap(),
+        );
+
+        let init = writer
+            .write_markdown(
+                "wiki/shared.md",
+                "---\ntitle: Shared\n---\nv0\n",
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+
+        // Spawn 8 concurrent CAS writers using the same initial hash:
+        // per-path async mutex guarantees exactly 1 succeeds and 7 observe CONFLICT_CAS_MISMATCH.
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let w = Arc::clone(&writer);
+            let hash = init.hash.clone();
+            handles.push(tokio::spawn(async move {
+                let body = format!("---\ntitle: Shared\n---\nwriter-{i}\n");
+                w.write_markdown("wiki/shared.md", &body, Some(&hash), true)
+                    .await
+            }));
+        }
+
+        let mut successes = Vec::new();
+        let mut cas_mismatches = 0usize;
+        for h in handles {
+            match h.await.unwrap() {
+                Ok(out) => successes.push(out),
+                Err(e) if e.code() == "CONFLICT_CAS_MISMATCH" => cas_mismatches += 1,
+                Err(other) => panic!("unexpected error: {other}"),
+            }
+        }
+        assert_eq!(successes.len(), 1);
+        assert_eq!(cas_mismatches, 7);
+        let on_disk = std::fs::read_to_string(dir.path().join("wiki/shared.md")).unwrap();
+        assert_eq!(blake3_hex(on_disk.as_bytes()), successes[0].hash);
+        assert_eq!(writer.wal().count_uncommitted().unwrap(), 0);
+
+        // Concurrent non-CAS writes also complete cleanly without WAL corruption
+        let mut plain_handles = Vec::new();
+        for i in 0..8 {
+            let w = Arc::clone(&writer);
+            plain_handles.push(tokio::spawn(async move {
+                let body = format!("---\ntitle: Plain\n---\nrevision-{i}\n");
+                w.write_markdown("wiki/concurrent.md", &body, None, true)
+                    .await
+            }));
+        }
+        for h in plain_handles {
+            h.await.unwrap().unwrap();
+        }
+        assert_eq!(writer.wal().count_uncommitted().unwrap(), 0);
+        let final_content = std::fs::read_to_string(dir.path().join("wiki/concurrent.md")).unwrap();
+        assert!(final_content.starts_with("---\ntitle: Plain\n---\nrevision-"));
+    }
+
+    #[test]
+    fn host_probe_rest_bridge_active_resolves_localhost_and_ipv6_without_27124_fallback() {
+        let addrs_localhost = resolve_rest_socket_addrs("http://localhost:19876");
+        assert!(
+            !addrs_localhost.is_empty(),
+            "localhost must resolve to at least one loopback address"
+        );
+        assert!(addrs_localhost.iter().all(|a| a.port() == 19876));
+
+        let addrs_v4 = resolve_rest_socket_addrs("http://127.0.0.1:19876");
+        assert_eq!(
+            addrs_v4,
+            vec![std::net::SocketAddr::from(([127, 0, 0, 1], 19876))]
+        );
+
+        let addrs_v6 = resolve_rest_socket_addrs("http://[::1]:19876");
+        assert_eq!(
+            addrs_v6,
+            vec![std::net::SocketAddr::from((
+                [0, 0, 0, 0, 0, 0, 0, 1],
+                19876
+            ))]
+        );
+
+        assert!(resolve_rest_socket_addrs("not-a-valid-url").is_empty());
+
+        // Deterministic probe verification: even if port 27124 were open, probing a closed
+        // explicit port on localhost MUST NOT fall back to 127.0.0.1:27124.
+        let mut probed = Vec::new();
+        let probe_closed = HostObsidianProbe::new(None, "http://localhost:19877".into());
+        let active_closed = probe_closed.rest_bridge_active_with(|addr| {
+            probed.push(addr);
+            addr.port() == 27124
+        });
+        assert!(!active_closed);
+        assert!(!probed.is_empty());
+        assert!(probed.iter().all(|a| a.port() == 19877));
+
+        let probe_open = HostObsidianProbe::new(None, "http://localhost:19876".into());
+        assert!(probe_open.rest_bridge_active_with(|addr| {
+            addr == std::net::SocketAddr::from(([127, 0, 0, 1], 19876))
+        }));
+
+        let probe_v6 = HostObsidianProbe::new(None, "http://[::1]:19876".into());
+        assert!(probe_v6.rest_bridge_active_with(|addr| {
+            addr == std::net::SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 19876))
+        }));
+
+        // Live TCP loopback probe (when host/environment permits loopback TCP connect)
+        if let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") {
+            let local_addr = listener.local_addr().unwrap();
+            let port = local_addr.port();
+            match std::net::TcpStream::connect_timeout(&local_addr, Duration::from_millis(80)) {
+                Ok(_) => {
+                    let live_localhost =
+                        HostObsidianProbe::new(None, format!("http://localhost:{port}"));
+                    assert!(
+                        live_localhost.rest_bridge_active(),
+                        "expected http://localhost:{port} to report active while listener is bound"
+                    );
+                    let live_v4 = HostObsidianProbe::new(None, format!("http://127.0.0.1:{port}"));
+                    assert!(live_v4.rest_bridge_active());
+                    drop(listener);
+                    assert!(!live_localhost.rest_bridge_active());
+                    assert!(!live_v4.rest_bridge_active());
+
+                    if let Ok(v6_listener) = std::net::TcpListener::bind("[::1]:0") {
+                        let v6_port = v6_listener.local_addr().unwrap().port();
+                        let live_v6 =
+                            HostObsidianProbe::new(None, format!("http://[::1]:{v6_port}"));
+                        assert!(live_v6.rest_bridge_active());
+                        drop(v6_listener);
+                        assert!(!live_v6.rest_bridge_active());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    // Restricted no-network sandbox forbids loopback connect(); resolver +
+                    // rest_bridge_active_with assertions above already verified full behavior.
+                }
+                Err(e) => panic!("unexpected loopback connect failure: {e}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn update_markdown_serializes_concurrent_non_cas_appends_without_lost_updates() {
+        let dir = TempDir::new().unwrap();
+        let cfg = KbConfig {
+            vault_root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let probe = Arc::new(FakeProbe {
+            running: false,
+            has_cli: false,
+            has_rest: false,
+        });
+        let writer =
+            Arc::new(VaultWriter::with_probe(cfg, WriteLoopBreaker::new(5), probe).unwrap());
+        writer
+            .write_markdown("wiki/log.md", "---\ntitle: Log\n---\nStart\n", None, false)
+            .await
+            .unwrap();
+
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let w = Arc::clone(&writer);
+            handles.push(tokio::spawn(async move {
+                w.update_markdown("wiki/log.md", None, true, |existing| {
+                    let base = existing.unwrap_or("");
+                    Ok(format!("{base}entry-{i}\n"))
+                })
+                .await
+                .unwrap();
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        let final_text = std::fs::read_to_string(dir.path().join("wiki/log.md")).unwrap();
+        for i in 0..8 {
+            assert!(
+                final_text.contains(&format!("entry-{i}\n")),
+                "lost concurrent update entry-{i} in:\n{final_text}"
+            );
+        }
+        assert_eq!(writer.wal().count_uncommitted().unwrap(), 0);
     }
 }

@@ -17,6 +17,9 @@ pub enum KbError {
     #[error("POLICY_TRUST_ELEVATION_BLOCKED: {reason}")]
     TrustElevationBlocked { reason: String },
 
+    #[error("POLICY_PRIVACY_BLOCKED: {reason}")]
+    PrivacyBlocked { reason: String },
+
     #[error(
         "POLICY_LICENSE_BLOCKED: model `{model}` requires personal non-commercial opt-in (`vault_profile = personal_non_commercial` AND `allow_non_commercial_models = true`)"
     )]
@@ -69,6 +72,7 @@ impl KbError {
             Self::ConflictBridgeRequired => "CONFLICT_BRIDGE_REQUIRED",
             Self::PinnedNoteProtected { .. } => "POLICY_PINNED_NOTE",
             Self::TrustElevationBlocked { .. } => "POLICY_TRUST_ELEVATION_BLOCKED",
+            Self::PrivacyBlocked { .. } => "POLICY_PRIVACY_BLOCKED",
             Self::LicenseBlocked { .. } => "POLICY_LICENSE_BLOCKED",
             Self::Fp16Banned { .. } => "POLICY_FP16_BANNED",
             Self::ModelBanned { .. } => "POLICY_MODEL_BANNED",
@@ -86,3 +90,20 @@ impl KbError {
 }
 
 pub type KbResult<T> = Result<T, KbError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn privacy_blocked_error_code_and_display() {
+        let err = KbError::PrivacyBlocked {
+            reason: "source_path disabled".into(),
+        };
+        assert_eq!(err.code(), "POLICY_PRIVACY_BLOCKED");
+        assert_eq!(
+            err.to_string(),
+            "POLICY_PRIVACY_BLOCKED: source_path disabled"
+        );
+    }
+}

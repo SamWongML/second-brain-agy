@@ -62,7 +62,8 @@ impl SpendLedger {
         }
         let conn = Connection::open(path).map_err(|e| KbError::Storage(e.to_string()))?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
+            "PRAGMA busy_timeout=5000;
+             PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
              CREATE TABLE IF NOT EXISTS spend_events (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -268,5 +269,16 @@ mod tests {
         assert!(ledger.status().unwrap().billing_paused);
         ledger.clear_billing_paused().unwrap();
         assert!(!ledger.status().unwrap().billing_paused);
+    }
+
+    #[test]
+    fn spend_ledger_sets_sqlite_busy_timeout_to_5000ms() {
+        let dir = TempDir::new().unwrap();
+        let ledger = SpendLedger::open(&dir.path().join("spend.sqlite"), 8.0, 9.5, 2.0).unwrap();
+        let busy_timeout: i64 = ledger
+            .conn
+            .query_row("PRAGMA busy_timeout;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(busy_timeout, 5000);
     }
 }

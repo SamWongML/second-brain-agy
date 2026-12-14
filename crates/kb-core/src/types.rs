@@ -176,7 +176,12 @@ impl Frontmatter {
         if let Some(s) = &self.status {
             return DocStatus::parse(s);
         }
-        if rel_path.starts_with("proposed/") {
+        let lower = rel_path
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_ascii_lowercase();
+        if lower.starts_with("proposed/") {
             DocStatus::Proposed
         } else {
             DocStatus::Active
@@ -187,7 +192,12 @@ impl Frontmatter {
         if let Some(t) = &self.trust_tier {
             return TrustTier::parse(t);
         }
-        if rel_path.starts_with("raw/") && self.source_url.is_some() {
+        let lower = rel_path
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_ascii_lowercase();
+        if lower.starts_with("raw/") || self.source_url.is_some() {
             TrustTier::UntrustedExternal
         } else {
             TrustTier::TrustedLocal
@@ -545,4 +555,87 @@ pub struct QueryResponse {
     pub conflicts: Vec<TemporalConflict>,
     pub frontier: FrontierHandles,
     pub meta: QueryMeta,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frontmatter_effective_trust_fails_closed_for_raw_notes_without_source_url() {
+        let fm = Frontmatter::default();
+        assert_eq!(
+            fm.effective_trust("raw/unverified-note.md"),
+            TrustTier::UntrustedExternal
+        );
+        assert_eq!(fm.effective_trust("wiki/note.md"), TrustTier::TrustedLocal);
+
+        let fm_with_url = Frontmatter {
+            source_url: Some("https://example.com/article".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            fm_with_url.effective_trust("wiki/imported.md"),
+            TrustTier::UntrustedExternal
+        );
+
+        let fm_explicit = Frontmatter {
+            trust_tier: Some("trusted_local".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            fm_explicit.effective_trust("raw/curated.md"),
+            TrustTier::TrustedLocal
+        );
+    }
+
+    #[test]
+    fn frontmatter_effective_trust_and_status_match_raw_and_proposed_case_insensitively() {
+        let fm = Frontmatter::default();
+
+        for raw_path in [
+            "RAW/untrusted.md",
+            "Raw/note.md",
+            "./RAW/untrusted.md",
+            "RAW\\untrusted.md",
+        ] {
+            assert_eq!(
+                fm.effective_trust(raw_path),
+                TrustTier::UntrustedExternal,
+                "expected `{raw_path}` to default to UntrustedExternal"
+            );
+        }
+        assert_eq!(
+            fm.effective_trust("raw-notes/note.md"),
+            TrustTier::TrustedLocal
+        );
+
+        for proposed_path in [
+            "PROPOSED/draft.md",
+            "Proposed/idea.md",
+            "./PROPOSED/draft.md",
+            "PROPOSED\\draft.md",
+            "proposed/spec.md",
+        ] {
+            assert_eq!(
+                fm.effective_status(proposed_path),
+                DocStatus::Proposed,
+                "expected `{proposed_path}` to default to Proposed"
+            );
+        }
+        assert_eq!(fm.effective_status("wiki/active.md"), DocStatus::Active);
+        assert_eq!(
+            fm.effective_status("proposed-archive/old.md"),
+            DocStatus::Active
+        );
+
+        let fm_explicit_status = Frontmatter {
+            status: Some("active".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            fm_explicit_status.effective_status("PROPOSED/draft.md"),
+            DocStatus::Active
+        );
+    }
 }

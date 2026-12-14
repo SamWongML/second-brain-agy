@@ -9,8 +9,9 @@ use std::path::Path;
 use chrono::Utc;
 use kb_core::{
     ChunkRecord, ClaimTriple, CorpusKind, DocStatus, DocumentRecord, GraphOverrides, KbConfig,
-    KbResult, LocalOnlyPrivacyFence, PrivacyLevel, TrustTier, blake3_hex, estimate_tokens,
-    normalize_vault_path, parse_markdown, pretokenize_code, resolve_vault_path,
+    KbResult, LocalOnlyPrivacyFence, PrivacyLevel, TrustTier, blake3_hex, canonical_vault_rel_path,
+    estimate_tokens, is_forbidden_config_or_override_path, normalize_vault_path, parse_markdown,
+    pretokenize_code, resolve_vault_path,
 };
 use kb_models::{
     EmbedOutcome, EmbedTask, EmbedderBackend, SelectiveExtractor, apply_graph_overrides,
@@ -44,7 +45,8 @@ pub async fn index_single_file(
     rel_path: &str,
     is_bulk_batch: bool,
 ) -> KbResult<bool> {
-    let fence = LocalOnlyPrivacyFence::load_or_default(&config.local_only_ignore_path());
+    let fence =
+        LocalOnlyPrivacyFence::load_for_vault(&config.vault_root, &config.local_only_ignore_path());
     index_single_file_with_fence(
         config,
         store,
@@ -71,6 +73,7 @@ async fn index_single_file_with_fence(
 ) -> KbResult<bool> {
     let norm = normalize_vault_path(rel_path)?;
     let abs = resolve_vault_path(&config.vault_root, &norm)?;
+    let canon_rel = canonical_vault_rel_path(&config.vault_root, &abs)?;
     if !abs.exists() || !abs.is_file() {
         let removed = store.delete_document(&norm)?;
         if removed {
@@ -79,8 +82,10 @@ async fn index_single_file_with_fence(
         return Ok(false);
     }
 
-    // Skip non-text/binary/internal override metadata files
-    if norm == "wiki/_graph_overrides.yaml" || norm == "kb.toml" {
+    // Skip non-text/binary/internal config, override, and steering files
+    if is_forbidden_config_or_override_path(&norm)
+        || is_forbidden_config_or_override_path(&canon_rel)
+    {
         return Ok(false);
     }
 
@@ -99,12 +104,31 @@ async fn index_single_file_with_fence(
     let doc_id = blake3_hex(norm.as_bytes());
 
     let bundle = if let Some(lang) = code_lang {
-        let privacy = privacy_fence.effective_privacy(&norm, PrivacyLevel::Standard);
-        build_code_bundle(&doc_id, &norm, &raw, &content_hash, lang, privacy)?
+        let privacy = privacy_fence.effective_privacy(
+            &canon_rel,
+            privacy_fence.effective_privacy(&norm, PrivacyLevel::Standard),
+        );
+        let trust_tier = if norm.to_ascii_lowercase().starts_with("raw/")
+            || canon_rel.to_ascii_lowercase().starts_with("raw/")
+        {
+            TrustTier::UntrustedExternal
+        } else {
+            TrustTier::TrustedLocal
+        };
+        build_code_bundle(
+            &doc_id,
+            &norm,
+            &raw,
+            &content_hash,
+            lang,
+            trust_tier,
+            privacy,
+        )?
     } else {
         build_markdown_bundle(
             &doc_id,
             &norm,
+            &canon_rel,
             &raw,
             &content_hash,
             extractor,
@@ -141,7 +165,8 @@ pub async fn reindex_vault_cancellable(
     cancel: Option<&CancellationToken>,
 ) -> KbResult<IndexSummary> {
     let overrides = load_graph_overrides(&config.graph_overrides_path());
-    let privacy_fence = LocalOnlyPrivacyFence::load_or_default(&config.local_only_ignore_path());
+    let privacy_fence =
+        LocalOnlyPrivacyFence::load_for_vault(&config.vault_root, &config.local_only_ignore_path());
     let mut discovered_paths: Vec<String> = Vec::new();
 
     for entry in WalkDir::new(&config.vault_root)
@@ -211,7 +236,13 @@ pub async fn reindex_vault_cancellable(
 
     // Persist mined Git co-change + offline entity synonymy edges to SQLite before rebuilding CSR
     // so subsequent processes hydrate identical edges from SQLite without duplication.
-    let git_edges: Vec<GraphEdgeInput> = mine_git_cochange_edges(&config.vault_root, 300, 15)
+    // Offload synchronous `git log` subprocess to `spawn_blocking` so Tokio workers never stall.
+    let vault_root_for_git = config.vault_root.clone();
+    let mined_cochange =
+        tokio::task::spawn_blocking(move || mine_git_cochange_edges(&vault_root_for_git, 300, 15))
+            .await
+            .map_err(|e| kb_core::KbError::Internal(format!("git co-change task failed: {e}")))?;
+    let git_edges: Vec<GraphEdgeInput> = mined_cochange
         .into_iter()
         .map(|ge| GraphEdgeInput {
             src_key: format!("doc:{}", ge.path_a),
@@ -362,6 +393,7 @@ fn build_code_bundle(
     source: &str,
     content_hash: &str,
     lang: CodeLanguage,
+    trust_tier: TrustTier,
     privacy: PrivacyLevel,
 ) -> KbResult<DocumentBundle> {
     let cast = parse_code_cast(
@@ -370,12 +402,13 @@ fn build_code_bundle(
         source,
         lang,
         DocStatus::Active,
-        TrustTier::TrustedLocal,
+        trust_tier,
         privacy,
     )?;
 
     let repo = rel_path
         .strip_prefix("repos/")
+        .or_else(|| rel_path.strip_prefix("raw/repos/"))
         .and_then(|rest| rest.split('/').next())
         .map(str::to_string);
 
@@ -407,7 +440,7 @@ fn build_code_bundle(
         corpus_kind: CorpusKind::Code,
         doc_type: "code".to_string(),
         status: DocStatus::Active,
-        trust_tier: TrustTier::TrustedLocal,
+        trust_tier,
         pinned: false,
         privacy,
         tags: vec![lang.as_str().to_string()],
@@ -511,6 +544,7 @@ fn build_code_bundle(
 async fn build_markdown_bundle(
     doc_id: &str,
     rel_path: &str,
+    canon_rel: &str,
     raw: &str,
     content_hash: &str,
     extractor: &SelectiveExtractor,
@@ -520,23 +554,43 @@ async fn build_markdown_bundle(
 ) -> KbResult<DocumentBundle> {
     let parsed = parse_markdown(raw)?;
     let fm = &parsed.frontmatter;
-    let status = fm.effective_status(rel_path);
-    let trust_tier = fm.effective_trust(rel_path);
+    let rel_lower = rel_path.to_ascii_lowercase();
+    let canon_lower = canon_rel.to_ascii_lowercase();
+    let is_proposed_dir =
+        rel_lower.starts_with("proposed/") || canon_lower.starts_with("proposed/");
+    let is_raw_dir = rel_lower.starts_with("raw/") || canon_lower.starts_with("raw/");
+
+    let status = if fm.effective_status(rel_path) == DocStatus::Proposed
+        || fm.effective_status(canon_rel) == DocStatus::Proposed
+    {
+        DocStatus::Proposed
+    } else {
+        fm.effective_status(rel_path)
+    };
+    let trust_tier = if fm.effective_trust(rel_path) == TrustTier::UntrustedExternal
+        || fm.effective_trust(canon_rel) == TrustTier::UntrustedExternal
+    {
+        TrustTier::UntrustedExternal
+    } else {
+        TrustTier::TrustedLocal
+    };
     // Deterministic `.kb/local_only.ignore` privacy fence forces `PrivacyLevel::LocalOnly`
     // regardless of frontmatter (including missing `privacy:` or explicit `privacy: standard`).
-    let privacy = privacy_fence.effective_privacy(rel_path, fm.effective_privacy());
+    let privacy = privacy_fence.effective_privacy(
+        canon_rel,
+        privacy_fence.effective_privacy(rel_path, fm.effective_privacy()),
+    );
     let doc_type = fm.doc_type.clone().unwrap_or_else(|| {
-        if rel_path.starts_with("proposed/") {
+        if is_proposed_dir {
             "proposal".to_string()
-        } else if rel_path.starts_with("raw/") {
+        } else if is_raw_dir {
             "source".to_string()
         } else {
             "note".to_string()
         }
     });
 
-    let corpus_kind = if rel_path.starts_with("raw/")
-        || matches!(doc_type.as_str(), "paper" | "source" | "research")
+    let corpus_kind = if is_raw_dir || matches!(doc_type.as_str(), "paper" | "source" | "research")
     {
         CorpusKind::Paper
     } else {
@@ -673,7 +727,15 @@ async fn build_markdown_bundle(
     }
 
     // 3. Doc -> Chunk edges + alias Doc stem node so [[NoteName]] connects seamlessly to doc:wiki/NoteName.md
-    if let Some(stem) = Path::new(rel_path).file_stem().and_then(|s| s.to_str()) {
+    //    Scoped exclusively to canonical non-proposed, trusted_local, non-local_only notes so
+    //    `proposed/foo.md`, `raw/foo.md`, and `secrets/foo.md` never collide with `wiki/foo.md` on `doc:foo`.
+    let allow_stem_alias = !is_proposed_dir
+        && !is_raw_dir
+        && status != DocStatus::Proposed
+        && trust_tier != TrustTier::UntrustedExternal
+        && privacy != PrivacyLevel::LocalOnly;
+    if allow_stem_alias && let Some(stem) = Path::new(rel_path).file_stem().and_then(|s| s.to_str())
+    {
         let alias_key = format!("doc:{}", stem.to_ascii_lowercase());
         if alias_key != doc_key {
             edges.push(GraphEdgeInput {
@@ -782,19 +844,66 @@ async fn build_markdown_bundle(
     })
 }
 
+fn has_recognized_file_extension(path: &str) -> bool {
+    if CodeLanguage::from_path(path).is_some() {
+        return true;
+    }
+    let Some(ext) = Path::new(path).extension().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "md" | "markdown"
+            | "txt"
+            | "rs"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "py"
+            | "go"
+            | "json"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "sh"
+            | "sql"
+            | "html"
+            | "css"
+            | "c"
+            | "h"
+            | "cpp"
+            | "hpp"
+            | "java"
+            | "rb"
+            | "swift"
+            | "kt"
+            | "zig"
+    )
+}
+
 fn normalize_wikilink_to_key(target: &str) -> String {
-    let trimmed = target.trim().trim_end_matches(".md");
+    let trimmed = target.trim().trim_start_matches("./");
     if trimmed.contains('/') {
-        format!("doc:{trimmed}.md")
+        if has_recognized_file_extension(trimmed) {
+            format!("doc:{trimmed}")
+        } else {
+            format!("doc:{trimmed}.md")
+        }
     } else {
-        format!("doc:{}", trimmed.to_ascii_lowercase())
+        let lower = trimmed.to_ascii_lowercase();
+        let stem = lower
+            .strip_suffix(".markdown")
+            .or_else(|| lower.strip_suffix(".md"))
+            .unwrap_or(&lower);
+        format!("doc:{stem}")
     }
 }
 
 fn infer_path_from_wikilink(target: &str) -> Option<String> {
-    let trimmed = target.trim();
+    let trimmed = target.trim().trim_start_matches("./");
     if trimmed.contains('/') {
-        if trimmed.ends_with(".md") {
+        if has_recognized_file_extension(trimmed) {
             Some(trimmed.to_string())
         } else {
             Some(format!("{trimmed}.md"))
@@ -939,4 +1048,294 @@ fn push_md_chunk(
         valid_until_epoch: doc.valid_until_epoch,
         is_pinned_callout,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use kb_core::SpendLedger;
+    use kb_models::{DeterministicHashEmbedder, EmbedderBackend, SelectiveExtractor};
+    use kb_store::{EdgeKind, LiveGraph, RetrievalStore, SqliteRetrievalStore};
+    use parking_lot::Mutex;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn wikilink_normalization_preserves_code_and_markdown_extensions() {
+        assert_eq!(
+            normalize_wikilink_to_key("repos/core/ppr.rs"),
+            "doc:repos/core/ppr.rs"
+        );
+        assert_eq!(
+            infer_path_from_wikilink("repos/core/ppr.rs"),
+            Some("repos/core/ppr.rs".to_string())
+        );
+        assert_eq!(
+            normalize_wikilink_to_key("wiki/adr-001"),
+            "doc:wiki/adr-001.md"
+        );
+        assert_eq!(
+            infer_path_from_wikilink("wiki/adr-001"),
+            Some("wiki/adr-001.md".to_string())
+        );
+        assert_eq!(
+            normalize_wikilink_to_key("wiki/v1.0-spec"),
+            "doc:wiki/v1.0-spec.md"
+        );
+        assert_eq!(
+            infer_path_from_wikilink("wiki/v1.0-spec"),
+            Some("wiki/v1.0-spec.md".to_string())
+        );
+        assert_eq!(
+            normalize_wikilink_to_key("wiki/notes.markdown"),
+            "doc:wiki/notes.markdown"
+        );
+        assert_eq!(
+            infer_path_from_wikilink("wiki/notes.markdown"),
+            Some("wiki/notes.markdown".to_string())
+        );
+        assert_eq!(normalize_wikilink_to_key("NoteName"), "doc:notename");
+        assert_eq!(infer_path_from_wikilink("NoteName"), None);
+    }
+
+    #[tokio::test]
+    async fn indexer_connects_code_wikilinks_scopes_stem_aliases_and_tags_raw_code_untrusted() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = crate::BrainEngine::init_vault(dir.path()).unwrap();
+        cfg.cloud.enabled = false;
+
+        std::fs::create_dir_all(dir.path().join("repos/core")).unwrap();
+        std::fs::create_dir_all(dir.path().join("raw/repos/ext")).unwrap();
+        std::fs::create_dir_all(dir.path().join("secrets")).unwrap();
+
+        std::fs::write(
+            dir.path().join("wiki/graph-architecture.md"),
+            "---\ntitle: Graph Arch\nstatus: active\n---\n# Graph\nSee [[repos/core/ppr.rs]] and [[foo]].\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("repos/core/ppr.rs"),
+            "pub fn run_ppr() -> f32 { 1.0 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("raw/repos/ext/untrusted.rs"),
+            "pub fn external_snippet() -> usize { 7 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("wiki/foo.md"),
+            "---\ntitle: Canonical Foo\nstatus: active\n---\n# Foo\nTrusted canonical wiki note.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("proposed/foo.md"),
+            "---\ntitle: Proposed Foo\nstatus: proposed\n---\n# Proposed Foo\nDraft proposal.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("raw/foo.md"),
+            "---\ntitle: Raw Foo\nstatus: active\ntrust_tier: untrusted_external\n---\n# Raw Foo\nExternal clip.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("secrets/foo.md"),
+            "---\ntitle: Secret Foo\nstatus: active\n---\n# Secret Foo\nSecret body.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("wiki/_steering.md"),
+            "# Steering\nInternal steering instructions.\n",
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                dir.path().join("secrets/foo.md"),
+                dir.path().join("wiki/symlink-to-secret.md"),
+            )
+            .unwrap();
+        }
+
+        let store = SqliteRetrievalStore::open(&cfg.index_db_path(), None).unwrap();
+        let graph = LiveGraph::new(256);
+        let spend = Arc::new(Mutex::new(
+            SpendLedger::open(&cfg.spend_db_path(), 8.0, 9.5, 2.0).unwrap(),
+        ));
+        let embedder =
+            EmbedderBackend::DeterministicLocal(Arc::new(DeterministicHashEmbedder::new(512)));
+        let extractor =
+            SelectiveExtractor::new(cfg.cloud.clone(), spend, cfg.extraction_cache_path());
+
+        reindex_vault(&cfg, &store, &graph, &embedder, &extractor)
+            .await
+            .unwrap();
+
+        // 1. [[repos/core/ppr.rs]] connects graph-architecture.md -> doc:repos/core/ppr.rs (NOT .rs.md)
+        let snap = graph.snapshot();
+        let exp = snap.expand_hops(
+            &["doc:wiki/graph-architecture.md".into()],
+            "out",
+            &[EdgeKind::Wikilink],
+            1,
+            None,
+        );
+        assert!(
+            exp.edges.iter().any(|e| e.dst == "doc:repos/core/ppr.rs"),
+            "expected wikilink edge to doc:repos/core/ppr.rs, got {:?}",
+            exp.edges
+        );
+        assert!(
+            !exp.edges
+                .iter()
+                .any(|e| e.dst == "doc:repos/core/ppr.rs.md"),
+            "must NOT emit bogus .rs.md edge: {:?}",
+            exp.edges
+        );
+
+        // 2. Bare stem alias `doc:foo` connects ONLY to `wiki/foo.md`, never proposed/raw/secrets
+        let foo_exp = snap.expand_hops(&["doc:foo".into()], "out", &[EdgeKind::Wikilink], 1, None);
+        let foo_dsts: Vec<&str> = foo_exp.edges.iter().map(|e| e.dst.as_str()).collect();
+        assert_eq!(
+            foo_dsts,
+            vec!["doc:wiki/foo.md"],
+            "doc:foo stem alias must not collide with proposed/raw/secrets: {foo_dsts:?}"
+        );
+
+        // 3. raw/repos/ext/untrusted.rs MUST be indexed with TrustTier::UntrustedExternal
+        let raw_code = store
+            .get_document("raw/repos/ext/untrusted.rs")
+            .unwrap()
+            .expect("raw code doc should be indexed");
+        assert_eq!(raw_code.trust_tier, TrustTier::UntrustedExternal);
+        let raw_chunks = store.list_doc_chunks(&raw_code.doc_id).unwrap();
+        assert!(!raw_chunks.is_empty());
+        assert!(
+            raw_chunks
+                .iter()
+                .all(|c| c.trust_tier == TrustTier::UntrustedExternal)
+        );
+        let trusted_code = store
+            .get_document("repos/core/ppr.rs")
+            .unwrap()
+            .expect("trusted code doc should be indexed");
+        assert_eq!(trusted_code.trust_tier, TrustTier::TrustedLocal);
+
+        // 4. Protected config/override/steering files are skipped during indexing
+        assert!(store.get_document("wiki/_steering.md").unwrap().is_none());
+        assert!(store.get_document("kb.toml").unwrap().is_none());
+        assert!(store.get_document(".gitignore").unwrap().is_none());
+
+        // 5. Vault-aware privacy fence detects symlinks into secrets/ when indexed
+        #[cfg(unix)]
+        {
+            let overrides = load_graph_overrides(&cfg.graph_overrides_path());
+            index_single_file(
+                &cfg,
+                &store,
+                &graph,
+                &extractor,
+                &overrides,
+                "wiki/symlink-to-secret.md",
+                false,
+            )
+            .await
+            .unwrap();
+            let linked = store
+                .get_document("wiki/symlink-to-secret.md")
+                .unwrap()
+                .expect("in-vault symlink indexed");
+            assert_eq!(linked.privacy, PrivacyLevel::LocalOnly);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_to_raw_or_proposed_markdown_fails_closed_without_stem_alias() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+        let mut cfg = KbConfig {
+            vault_root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        cfg.cloud.enabled = false;
+        std::fs::create_dir_all(dir.path().join(".kb")).unwrap();
+        std::fs::create_dir_all(dir.path().join("wiki")).unwrap();
+        std::fs::create_dir_all(dir.path().join("raw")).unwrap();
+        std::fs::create_dir_all(dir.path().join("proposed")).unwrap();
+
+        std::fs::write(
+            dir.path().join("raw/untrusted.md"),
+            "---\ntitle: Raw Clip\n---\nUntrusted body without explicit trust_tier.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("proposed/draft.md"),
+            "---\ntitle: Draft Note\n---\nProposed draft without explicit status.\n",
+        )
+        .unwrap();
+        symlink(
+            dir.path().join("raw/untrusted.md"),
+            dir.path().join("wiki/raw-alias.md"),
+        )
+        .unwrap();
+        symlink(
+            dir.path().join("proposed/draft.md"),
+            dir.path().join("wiki/prop-alias.md"),
+        )
+        .unwrap();
+
+        let store = SqliteRetrievalStore::open_in_memory().unwrap();
+        let graph = LiveGraph::new(64);
+        let spend = Arc::new(Mutex::new(
+            SpendLedger::open(&dir.path().join(".kb/spend.sqlite"), 8.0, 9.5, 2.0).unwrap(),
+        ));
+        let extractor =
+            SelectiveExtractor::new(cfg.cloud.clone(), spend, cfg.extraction_cache_path())
+                .with_vault_privacy_fence(dir.path().to_path_buf(), cfg.local_only_ignore_path());
+        let overrides = load_graph_overrides(&cfg.graph_overrides_path());
+
+        index_single_file(
+            &cfg,
+            &store,
+            &graph,
+            &extractor,
+            &overrides,
+            "wiki/raw-alias.md",
+            false,
+        )
+        .await
+        .unwrap();
+        index_single_file(
+            &cfg,
+            &store,
+            &graph,
+            &extractor,
+            &overrides,
+            "wiki/prop-alias.md",
+            false,
+        )
+        .await
+        .unwrap();
+
+        let raw_alias_doc = store
+            .get_document("wiki/raw-alias.md")
+            .unwrap()
+            .expect("raw alias indexed");
+        assert_eq!(raw_alias_doc.trust_tier, TrustTier::UntrustedExternal);
+
+        let prop_alias_doc = store
+            .get_document("wiki/prop-alias.md")
+            .unwrap()
+            .expect("prop alias indexed");
+        assert_eq!(prop_alias_doc.status, DocStatus::Proposed);
+
+        let snap = graph.snapshot();
+        assert!(snap.get_node_id("doc:raw-alias").is_none());
+        assert!(snap.get_node_id("doc:prop-alias").is_none());
+    }
 }

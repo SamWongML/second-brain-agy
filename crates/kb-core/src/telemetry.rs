@@ -32,7 +32,8 @@ impl TelemetryStore {
         }
         let conn = Connection::open(path).map_err(|e| KbError::Storage(e.to_string()))?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
+            "PRAGMA busy_timeout=5000;
+             PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
              CREATE TABLE IF NOT EXISTS query_events (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -118,5 +119,22 @@ impl TelemetryStore {
             .query_row("SELECT COUNT(*) FROM query_events", [], |r| r.get(0))
             .map_err(|e| KbError::Storage(e.to_string()))?;
         Ok(n.max(0) as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn telemetry_store_sets_sqlite_busy_timeout_to_5000ms() {
+        let dir = TempDir::new().unwrap();
+        let store = TelemetryStore::open(&dir.path().join("telemetry.sqlite")).unwrap();
+        let busy_timeout: i64 = store
+            .conn
+            .query_row("PRAGMA busy_timeout;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(busy_timeout, 5000);
     }
 }

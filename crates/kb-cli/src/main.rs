@@ -132,7 +132,11 @@ enum Commands {
     Status,
 
     /// Show .kb/spend.sqlite monthly usage and circuit breaker status
-    Spend,
+    Spend {
+        /// Clear a tripped HTTP 402 billing_paused circuit breaker after topping up Prepay funds
+        #[arg(long, default_value_t = false)]
+        clear_billing_paused: bool,
+    },
 
     /// List deterministic temporal conflicts (superseded/deprecated/expired notes)
     Conflicts {
@@ -155,6 +159,67 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         rerank_ab: bool,
     },
+}
+
+struct DaemonLock {
+    _file: std::fs::File,
+}
+
+impl DaemonLock {
+    fn acquire(cfg: &KbConfig, command: &str) -> Result<Self> {
+        let kb_dir = cfg.kb_dir();
+        std::fs::create_dir_all(&kb_dir)?;
+        let lock_path = kb_dir.join("daemon.lock");
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+
+        #[cfg(unix)]
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            use std::os::unix::io::AsRawFd;
+
+            // SAFETY: `file` is a valid open file descriptor for the duration of this call.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                {
+                    let holder_raw = std::fs::read_to_string(&lock_path).unwrap_or_default();
+                    let holder_summary = holder_raw
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let holder_info = if holder_summary.is_empty() {
+                        "unknown holder".to_string()
+                    } else {
+                        holder_summary
+                    };
+                    anyhow::bail!(
+                        "vault lock `{}` is already held ({holder_info}); only one writer/daemon process may access this vault at a time. If `kb serve` is running, connect via `kb stdio --proxy-url http://{}:{}`",
+                        lock_path.display(),
+                        cfg.server.host,
+                        cfg.server.port,
+                    );
+                }
+                return Err(err.into());
+            }
+
+            file.set_len(0)?;
+            file.seek(SeekFrom::Start(0))?;
+            writeln!(file, "pid={}", std::process::id())?;
+            writeln!(file, "command={command}")?;
+            file.flush()?;
+        }
+
+        Ok(Self { _file: file })
+    }
 }
 
 #[tokio::main]
@@ -185,6 +250,7 @@ async fn main() -> Result<()> {
             if let Some(p) = port {
                 cfg.server.port = p;
             }
+            let _lock = DaemonLock::acquire(&cfg, "serve")?;
             let engine = BrainEngine::open(cfg, cli.offline_embedder)?;
             let _watcher = engine.spawn_background_services()?;
             let dispatcher = Arc::new(McpDispatcher::new(engine));
@@ -197,6 +263,7 @@ async fn main() -> Result<()> {
                 serve_stdio_proxy(&url).await?;
             } else {
                 let cfg = KbConfig::load_or_default(&cli.vault)?;
+                let _lock = DaemonLock::acquire(&cfg, "stdio")?;
                 let engine = BrainEngine::open(cfg, cli.offline_embedder)?;
                 let dispatcher = Arc::new(McpDispatcher::new(engine));
                 serve_stdio(dispatcher).await?;
@@ -205,6 +272,7 @@ async fn main() -> Result<()> {
 
         Commands::Reindex => {
             let cfg = KbConfig::load_or_default(&cli.vault)?;
+            let _lock = DaemonLock::acquire(&cfg, "reindex")?;
             let engine = BrainEngine::open(cfg, cli.offline_embedder)?;
             let summary = engine.reindex_all().await?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
@@ -212,6 +280,7 @@ async fn main() -> Result<()> {
 
         Commands::Compact => {
             let cfg = KbConfig::load_or_default(&cli.vault)?;
+            let _lock = DaemonLock::acquire(&cfg, "compact")?;
             let engine = BrainEngine::open(cfg, cli.offline_embedder)?;
             let delta = engine.compact_sync()?;
             println!(
@@ -228,6 +297,7 @@ async fn main() -> Result<()> {
             target_wiki_path,
         } => {
             let cfg = KbConfig::load_or_default(&cli.vault)?;
+            let _lock = DaemonLock::acquire(&cfg, "promote")?;
             let engine = BrainEngine::open(cfg, cli.offline_embedder)?;
             let (outcome, rewritten) = engine
                 .promote_proposal(&proposed_path, &target_wiki_path)
@@ -298,7 +368,7 @@ async fn main() -> Result<()> {
                     "unsupported --view `{other}`: expected snippet | toc | full | frontmatter | claims"
                 ),
             };
-            let resp = engine.kb_read(&ReadRequest {
+            let resp = engine.kb_read_local(&ReadRequest {
                 target,
                 view: parsed_view,
                 section,
@@ -318,6 +388,7 @@ async fn main() -> Result<()> {
             status,
         } => {
             let cfg = KbConfig::load_or_default(&cli.vault)?;
+            let _lock = DaemonLock::acquire(&cfg, "write")?;
             let engine = BrainEngine::open(cfg, cli.offline_embedder)?;
             let resp = engine
                 .kb_write(
@@ -358,6 +429,7 @@ async fn main() -> Result<()> {
             privacy,
         } => {
             let cfg = KbConfig::load_or_default(&cli.vault)?;
+            let _lock = DaemonLock::acquire(&cfg, "ingest")?;
             let engine = BrainEngine::open(cfg, cli.offline_embedder)?;
             let resp = engine
                 .kb_ingest(
@@ -391,12 +463,24 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
 
-        Commands::Spend => {
+        Commands::Spend {
+            clear_billing_paused,
+        } => {
             let cfg = KbConfig::load_or_default(&cli.vault)?;
+            let _lock = if clear_billing_paused {
+                Some(DaemonLock::acquire(&cfg, "spend --clear-billing-paused")?)
+            } else {
+                None
+            };
             let engine = BrainEngine::open(cfg, cli.offline_embedder)?;
+            let action = if clear_billing_paused {
+                "clear_billing_paused"
+            } else {
+                "spend"
+            };
             let res = engine
                 .kb_admin(&AdminRequest {
-                    action: "spend".into(),
+                    action: action.into(),
                     job_id: None,
                     as_of: None,
                 })
@@ -428,6 +512,7 @@ async fn main() -> Result<()> {
 
         Commands::ImportScip { scip_json } => {
             let cfg = KbConfig::load_or_default(&cli.vault)?;
+            let _lock = DaemonLock::acquire(&cfg, "import-scip")?;
             let engine = BrainEngine::open(cfg, cli.offline_embedder)?;
             let count = engine.import_scip_json(&scip_json)?;
             println!(
@@ -472,4 +557,35 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn daemon_lock_blocks_second_exclusive_holder_and_releases_on_drop() {
+        let dir = TempDir::new().unwrap();
+        let cfg = BrainEngine::init_vault(dir.path()).unwrap();
+
+        let first = DaemonLock::acquire(&cfg, "serve").expect("first lock should succeed");
+        let second_err = match DaemonLock::acquire(&cfg, "reindex") {
+            Ok(_) => panic!("second lock must fail while first lock is held"),
+            Err(e) => e,
+        };
+        let msg = second_err.to_string();
+        assert!(
+            msg.contains("daemon.lock")
+                && msg.contains(&format!("pid={}", std::process::id()))
+                && msg.contains("--proxy-url"),
+            "unexpected lock contention error message: {msg}"
+        );
+
+        drop(first);
+
+        let third = DaemonLock::acquire(&cfg, "reindex")
+            .expect("lock acquisition must succeed after first guard is dropped");
+        drop(third);
+    }
 }

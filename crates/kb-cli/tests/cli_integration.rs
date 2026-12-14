@@ -275,3 +275,194 @@ fn cli_full_vault_lifecycle_promote_stdio_and_bench() {
             >= 0.85
     );
 }
+
+#[test]
+fn cli_daemon_lock_local_read_and_clear_billing_paused_end_to_end() {
+    let dir = TempDir::new().unwrap();
+    let vault = dir.path();
+
+    // 1. Initialize vault + create a local_only secret doc
+    let init = Command::new(kb_bin())
+        .args(["--vault", vault.to_str().unwrap(), "init"])
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    std::fs::create_dir_all(vault.join("secrets")).unwrap();
+    std::fs::write(
+        vault.join("secrets/api-notes.md"),
+        "---\ntitle: Secret API\nstatus: active\n---\n# Secret\nLOCAL_HUMAN_ONLY_SECRET_123\n",
+    )
+    .unwrap();
+
+    // 2. Local human CLI `kb read` CAN read `secrets/api-notes.md` via kb_read_local
+    let rd = Command::new(kb_bin())
+        .args([
+            "--vault",
+            vault.to_str().unwrap(),
+            "--offline-embedder",
+            "read",
+            "secrets/api-notes.md",
+            "--view",
+            "full",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rd.status.success(),
+        "local CLI `kb read` must allow local_only docs; stderr: {}",
+        String::from_utf8_lossy(&rd.stderr)
+    );
+    let rd_str = String::from_utf8_lossy(&rd.stdout);
+    assert!(rd_str.contains("LOCAL_HUMAN_ONLY_SECRET_123"));
+
+    // 3. Trip HTTP 402 billing_paused in `.kb/spend.sqlite` and verify `kb spend --clear-billing-paused` clears it!
+    {
+        let ledger =
+            kb_core::SpendLedger::open(&vault.join(".kb/spend.sqlite"), 8.0, 9.5, 2.0).unwrap();
+        ledger.trip_billing_paused("HTTP 402 test").unwrap();
+        assert!(ledger.status().unwrap().billing_paused);
+    }
+    let spend_before = Command::new(kb_bin())
+        .args([
+            "--vault",
+            vault.to_str().unwrap(),
+            "--offline-embedder",
+            "spend",
+        ])
+        .output()
+        .unwrap();
+    assert!(spend_before.status.success());
+    let before_json: serde_json::Value = serde_json::from_slice(&spend_before.stdout).unwrap();
+    assert_eq!(before_json["billing_paused"], true);
+
+    let spend_clear = Command::new(kb_bin())
+        .args([
+            "--vault",
+            vault.to_str().unwrap(),
+            "--offline-embedder",
+            "spend",
+            "--clear-billing-paused",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        spend_clear.status.success(),
+        "kb spend --clear-billing-paused failed; stderr: {}",
+        String::from_utf8_lossy(&spend_clear.stderr)
+    );
+    let clear_json: serde_json::Value = serde_json::from_slice(&spend_clear.stdout).unwrap();
+    assert_eq!(clear_json["billing_paused"], false);
+
+    // 4. Multi-process `.kb/daemon.lock`: hold exclusive lock via standalone `kb stdio`
+    let mut stdio_child = Command::new(kb_bin())
+        .args([
+            "--vault",
+            vault.to_str().unwrap(),
+            "--offline-embedder",
+            "stdio",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Send a ping and wait for its reply so we know `kb stdio` has acquired `.kb/daemon.lock`!
+    {
+        let stdin = stdio_child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"ping","params":{{}}}}"#
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        // Also verify MCP `kb_read` over stdio STILL blocks `secrets/api-notes.md`!
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"kb_read","arguments":{{"target":"secrets/api-notes.md"}}}}}}"#
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+    }
+
+    // Wait until `.kb/daemon.lock` records THIS `kb stdio` child's PID so we know it holds the flock!
+    let expected_pid = format!("pid={}", stdio_child.id());
+    let lock_path = vault.join(".kb/daemon.lock");
+    let mut lock_ready = false;
+    for _ in 0..200 {
+        if let Ok(text) = std::fs::read_to_string(&lock_path)
+            && text.contains(&expected_pid)
+        {
+            lock_ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        lock_ready,
+        "kb stdio ({expected_pid}) should have acquired .kb/daemon.lock"
+    );
+
+    // While locked: mutating `kb reindex` MUST fail naming daemon.lock and suggesting --proxy-url!
+    let locked_reindex = Command::new(kb_bin())
+        .args([
+            "--vault",
+            vault.to_str().unwrap(),
+            "--offline-embedder",
+            "reindex",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !locked_reindex.status.success(),
+        "concurrent kb reindex must fail while kb stdio holds daemon.lock"
+    );
+    let stderr = String::from_utf8_lossy(&locked_reindex.stderr);
+    assert!(
+        stderr.contains("daemon.lock") && stderr.contains("--proxy-url"),
+        "lock error should name daemon.lock and suggest --proxy-url, got: {stderr}"
+    );
+
+    // While locked: read-only `kb status` MUST still succeed!
+    let status_while_locked = Command::new(kb_bin())
+        .args([
+            "--vault",
+            vault.to_str().unwrap(),
+            "--offline-embedder",
+            "status",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        status_while_locked.status.success(),
+        "read-only kb status must succeed while daemon.lock is held; stderr: {}",
+        String::from_utf8_lossy(&status_while_locked.stderr)
+    );
+
+    // Close stdin so `kb stdio` exits cleanly and releases `.kb/daemon.lock`
+    drop(stdio_child.stdin.take());
+    let stdio_out = stdio_child.wait_with_output().unwrap();
+    assert!(stdio_out.status.success());
+    let stdio_stdout = String::from_utf8_lossy(&stdio_out.stdout);
+    assert!(
+        stdio_stdout.contains("POLICY_PRIVACY_BLOCKED"),
+        "MCP kb_read over stdio must reject secrets/api-notes.md: {stdio_stdout}"
+    );
+
+    // After release: `kb reindex` MUST now succeed!
+    let unlocked_reindex = Command::new(kb_bin())
+        .args([
+            "--vault",
+            vault.to_str().unwrap(),
+            "--offline-embedder",
+            "reindex",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        unlocked_reindex.status.success(),
+        "kb reindex must succeed after daemon.lock release; stderr: {}",
+        String::from_utf8_lossy(&unlocked_reindex.stderr)
+    );
+}

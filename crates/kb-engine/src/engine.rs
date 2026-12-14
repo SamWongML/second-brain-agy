@@ -1,27 +1,30 @@
 //! Unified `BrainEngine` implementing all 6 MCP tools, `kb://` resources, CLI workflows,
 //! background watcher + idle compaction, mental model epistemic staging, and offline SCIP import.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use kb_core::{
-    ChunkRecord, DEFAULT_LOCAL_ONLY_IGNORE_CONTENT, FlatYamlValue, Frontmatter, KbConfig, KbError,
-    KbResult, LocalOnlyPrivacyFence, PolicyVerificationReport, PrivacyLevel, QueryResponse,
-    ReadView, SpendLedger, SpendStatus, TelemetryStore, TemporalConflict, TrustTier, blake3_hex,
-    extract_section, normalize_vault_path, parse_date_to_epoch, parse_frontmatter, parse_markdown,
-    patch_auto_fence, patch_frontmatter_lossless, patch_section, render_frontmatter,
-    resolve_vault_path, split_frontmatter,
+    ChunkRecord, DEFAULT_LOCAL_ONLY_IGNORE_CONTENT, DocStatus, DocumentRecord, FlatYamlValue,
+    Frontmatter, KbConfig, KbError, KbResult, LocalOnlyPrivacyFence, PolicyVerificationReport,
+    PrivacyLevel, QueryResponse, ReadView, SpendLedger, SpendStatus, TelemetryStore,
+    TemporalConflict, TrustTier, blake3_hex, canonical_vault_rel_path, extract_section,
+    is_forbidden_config_or_override_path, is_markdown_path, normalize_vault_path,
+    parse_date_to_epoch, parse_frontmatter, parse_markdown, patch_auto_fence,
+    patch_frontmatter_lossless, patch_section, render_frontmatter, resolve_vault_path,
+    split_frontmatter, validate_mcp_read_path, validate_mcp_write_path,
 };
 use kb_models::{
     DeterministicHashEmbedder, EmbedderBackend, GeminiDecisionClient, LocalRerankerEngine,
     LogisticCalibrator, OllamaEmbedder, SelectiveExtractor, load_graph_overrides,
 };
 use kb_store::{
-    EdgeKind, GraphEdgeInput, GraphExpansionResult, LiveGraph, NodeKind, RetrievalStore,
-    SqliteRetrievalStore, StoreStats, VaultWriter, WriteLoopBreaker, WriteOutcome,
+    CsrEdge, EdgeKind, ExpandOptions, GraphEdgeInput, GraphExpansionResult, LiveGraph, NodeKind,
+    RetrievalStore, SqliteRetrievalStore, StoreStats, VaultWriter, WriteLoopBreaker, WriteOutcome,
     spawn_vault_watcher,
 };
 use parking_lot::Mutex;
@@ -122,7 +125,7 @@ pub struct IngestRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminRequest {
-    pub action: String, // "status" | "health" | "spend" | "conflicts" | "verify_policy" | "reindex" | "compact"
+    pub action: String, // "status" | "health" | "spend" | "conflicts" | "verify_policy" | "reindex" | "compact" | "clear_billing_paused"
     pub job_id: Option<String>,
     pub as_of: Option<String>,
 }
@@ -154,6 +157,7 @@ pub struct BrainEngine {
     pub spend: Arc<Mutex<SpendLedger>>,
     pub telemetry: Arc<Mutex<TelemetryStore>>,
     pub jobs: Arc<JobManager>,
+    pub reindex_lock: Arc<tokio::sync::Mutex<()>>,
     pub last_activity: Arc<Mutex<Instant>>,
     pub shutdown_notify: Arc<Notify>,
 }
@@ -239,7 +243,10 @@ impl BrainEngine {
         let local_only_ignore_path = config.local_only_ignore_path();
         let decisions = Arc::new(
             GeminiDecisionClient::new(config.cloud.clone(), spend.clone(), local_reranker)
-                .with_privacy_fence_path(local_only_ignore_path.clone()),
+                .with_vault_privacy_fence(
+                    config.vault_root.clone(),
+                    local_only_ignore_path.clone(),
+                ),
         );
         let extractor = Arc::new(
             SelectiveExtractor::new(
@@ -247,7 +254,7 @@ impl BrainEngine {
                 spend.clone(),
                 config.extraction_cache_path(),
             )
-            .with_privacy_fence_path(local_only_ignore_path),
+            .with_vault_privacy_fence(config.vault_root.clone(), local_only_ignore_path),
         );
         let embedder = if offline_embedder {
             EmbedderBackend::DeterministicLocal(Arc::new(DeterministicHashEmbedder::new(
@@ -278,6 +285,7 @@ impl BrainEngine {
             spend,
             telemetry,
             jobs: Arc::new(JobManager::new()),
+            reindex_lock: Arc::new(tokio::sync::Mutex::new(())),
             last_activity: Arc::new(Mutex::new(Instant::now())),
             shutdown_notify: Arc::new(Notify::new()),
         }))
@@ -377,7 +385,19 @@ impl BrainEngine {
     // =========================================================================
     // Tool 2: kb_read (accepts vault paths OR kb:// URIs; always returns blake3 hash)
     // =========================================================================
+    /// Fail-closed MCP `kb_read`: blocks protected config/override/steering paths,
+    /// `privacy: local_only` docs (indexed, fenced, or unindexed frontmatter), and symlink escapes.
     pub fn kb_read(&self, req: &ReadRequest) -> KbResult<ReadResponse> {
+        self.kb_read_with_policy(req, true)
+    }
+
+    /// Local human CLI `kb read`: permits reading `local_only` docs while still enforcing
+    /// vault containment and blocking symlink escapes / internal `.git`/`.obsidian`/`.kb` paths.
+    pub fn kb_read_local(&self, req: &ReadRequest) -> KbResult<ReadResponse> {
+        self.kb_read_with_policy(req, false)
+    }
+
+    fn kb_read_with_policy(&self, req: &ReadRequest, is_mcp_agent: bool) -> KbResult<ReadResponse> {
         self.touch_activity();
         let (rel_path, uri_view_override) = parse_kb_target(&req.target)?;
         if rel_path == "_status" {
@@ -395,12 +415,61 @@ impl BrainEngine {
         }
 
         let norm = normalize_vault_path(&rel_path)?;
+        if is_mcp_agent {
+            validate_mcp_read_path(&norm)?;
+        }
         let abs = resolve_vault_path(&self.config.vault_root, &norm)?;
+        let canon_rel = canonical_vault_rel_path(&self.config.vault_root, &abs)?;
+        if is_mcp_agent {
+            validate_mcp_read_path(&canon_rel)?;
+            let fence = LocalOnlyPrivacyFence::load_for_vault(
+                &self.config.vault_root,
+                &self.config.local_only_ignore_path(),
+            );
+            if fence.is_local_only(&norm) || fence.is_local_only(&canon_rel) {
+                return Err(KbError::PrivacyBlocked {
+                    reason: format!("path `{norm}` is fenced as local_only"),
+                });
+            }
+            if self
+                .store
+                .get_document(&norm)?
+                .is_some_and(|d| d.privacy == PrivacyLevel::LocalOnly)
+                || self
+                    .store
+                    .get_document(&canon_rel)?
+                    .is_some_and(|d| d.privacy == PrivacyLevel::LocalOnly)
+            {
+                return Err(KbError::PrivacyBlocked {
+                    reason: format!("document `{norm}` is marked privacy: local_only"),
+                });
+            }
+        }
         if !abs.exists() || !abs.is_file() {
             return Err(KbError::NotFound(norm));
         }
 
         let raw = std::fs::read_to_string(&abs)?;
+        if is_mcp_agent
+            && (is_markdown_path(&norm) || is_markdown_path(&canon_rel))
+            && split_frontmatter(&raw).0.is_some()
+        {
+            match kb_core::parse_frontmatter(&raw) {
+                Ok((fm, _)) if fm.effective_privacy() == PrivacyLevel::LocalOnly => {
+                    return Err(KbError::PrivacyBlocked {
+                        reason: format!("document `{norm}` declares privacy: local_only"),
+                    });
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    return Err(KbError::PrivacyBlocked {
+                        reason: format!(
+                            "cannot verify privacy frontmatter for `{norm}` (malformed or nested YAML); failing closed for MCP read"
+                        ),
+                    });
+                }
+            }
+        }
         let hash = blake3_hex(raw.as_bytes());
         let view = uri_view_override.unwrap_or(req.view);
 
@@ -420,7 +489,7 @@ impl BrainEngine {
             }
             ReadView::Toc => {
                 let headings = self.store.list_doc_headings(&norm)?;
-                let final_headings = if headings.is_empty() && norm.ends_with(".md") {
+                let final_headings = if headings.is_empty() && is_markdown_path(&norm) {
                     parse_markdown(&raw)?.headings
                 } else {
                     headings
@@ -485,13 +554,86 @@ impl BrainEngine {
         }
         let edge_kinds: Vec<EdgeKind> = req.edge_types.iter().map(|s| EdgeKind::parse(s)).collect();
         let as_of_epoch = parse_optional_as_of(req.as_of.as_deref())?;
+        let fence = LocalOnlyPrivacyFence::load_for_vault(
+            &self.config.vault_root,
+            &self.config.local_only_ignore_path(),
+        );
+        let doc_cache: RefCell<HashMap<String, Result<Option<DocumentRecord>, ()>>> =
+            RefCell::new(HashMap::new());
+        let is_path_allowed = |rel: &str| -> bool {
+            let rel_lower = rel.to_ascii_lowercase();
+            if rel_lower.starts_with("proposed/")
+                || fence.is_local_only(rel)
+                || is_forbidden_config_or_override_path(rel)
+            {
+                return false;
+            }
+            let doc_res = {
+                let mut cache = doc_cache.borrow_mut();
+                if let Some(cached) = cache.get(rel) {
+                    cached.clone()
+                } else {
+                    let fetched = self.store.get_document(rel).map_err(|_| ());
+                    cache.insert(rel.to_string(), fetched.clone());
+                    fetched
+                }
+            };
+            match doc_res {
+                Ok(Some(doc)) => {
+                    doc.status != DocStatus::Proposed
+                        && doc.privacy != PrivacyLevel::LocalOnly
+                        && doc.trust_tier != TrustTier::UntrustedExternal
+                }
+                Ok(None) => !rel_lower.starts_with("raw/"),
+                Err(()) => false,
+            }
+        };
+        let allow_edge = |edge: &CsrEdge| -> bool {
+            let Some(ref src_doc) = edge.source_doc_path else {
+                return false;
+            };
+            if matches!(
+                src_doc.as_str(),
+                "_git_cochange" | "_synonymy" | "_scip_import"
+            ) {
+                return true;
+            }
+            is_path_allowed(src_doc)
+        };
         let snap = self.graph.snapshot();
-        Ok(snap.expand_hops(
-            &req.seed_ids,
-            &req.direction,
-            &edge_kinds,
-            req.hops.clamp(1, 2),
+        let opts = ExpandOptions {
+            direction: req.direction.clone(),
+            edge_filter: edge_kinds,
+            max_hops: req.hops.clamp(1, 2),
             as_of_epoch,
+            max_nodes: kb_store::DEFAULT_EXPAND_MAX_NODES,
+            max_edges: kb_store::DEFAULT_EXPAND_MAX_EDGES,
+        };
+        Ok(snap.expand_hops_filtered(
+            &req.seed_ids,
+            &opts,
+            |node| {
+                if let Some(ref rel) = node.path {
+                    return is_path_allowed(rel);
+                }
+                if node.kind == NodeKind::Document
+                    && let Some(rel) = node.key.strip_prefix("doc:")
+                {
+                    return is_path_allowed(rel);
+                }
+                if node.kind == NodeKind::Chunk
+                    && let Some(cid) = node.key.strip_prefix("chunk:")
+                {
+                    return match self.store.get_chunk(cid) {
+                        Ok(Some(ch)) => is_path_allowed(&ch.rel_path),
+                        _ => false,
+                    };
+                }
+                // For `path: None` Entity / Symbol / BipartiteClaim nodes, fail closed unless
+                // at least one live incident edge originates from an allowed source document.
+                snap.has_live_edge_matching(node.id, allow_edge)
+            },
+            allow_edge,
         ))
     }
 
@@ -501,116 +643,136 @@ impl BrainEngine {
     pub async fn kb_write(&self, req: &WriteRequest, is_mcp_agent: bool) -> KbResult<WriteOutcome> {
         self.touch_activity();
         let norm = normalize_vault_path(&req.path)?;
+
+        if req.action == "stage_proposal" {
+            let norm_lower = norm.to_ascii_lowercase();
+            let target_path = if norm_lower.starts_with("proposed/") {
+                norm.clone()
+            } else {
+                let stripped = if norm_lower.starts_with("wiki/") {
+                    &norm[5..]
+                } else {
+                    norm.as_str()
+                };
+                normalize_vault_path(&format!("proposed/{stripped}"))?
+            };
+            let raw_body = req.content.as_deref().unwrap_or("");
+            let (mut fm, clean_body) = merge_write_req_into_content(req, &target_path, raw_body)?;
+            fm.status = Some("proposed".to_string());
+            fm.doc_type.get_or_insert_with(|| "proposal".to_string());
+            fm.pinned = None;
+            let rendered = format!("{}{}", render_frontmatter(&fm), clean_body);
+            let outcome = self
+                .writer
+                .write_markdown(
+                    &target_path,
+                    &rendered,
+                    req.if_match_hash.as_deref(),
+                    is_mcp_agent,
+                )
+                .await?;
+            self.reindex_single_after_write(&outcome.path).await?;
+            return Ok(outcome);
+        }
+
+        if is_mcp_agent {
+            validate_mcp_write_path(&norm)?;
+        }
         let abs = resolve_vault_path(&self.config.vault_root, &norm)?;
+        let canon_rel = canonical_vault_rel_path(&self.config.vault_root, &abs)?;
+        if is_mcp_agent {
+            validate_mcp_write_path(&canon_rel)?;
+        }
 
-        let new_content = match req.action.as_str() {
-            "create" => {
-                if abs.exists() && req.if_match_hash.is_none() {
-                    return Err(KbError::BadRequest(format!(
-                        "file `{norm}` already exists; use patch_section, append, or set_frontmatter with if_match_hash"
-                    )));
-                }
-                let raw_body = req.content.as_deref().unwrap_or("");
-                let (merged_fm, clean_body) = merge_write_req_into_content(req, &norm, raw_body)?;
-                format!("{}{}", render_frontmatter(&merged_fm), clean_body)
-            }
-            "stage_proposal" => {
-                let target_path = if norm.starts_with("proposed/") {
-                    norm.clone()
-                } else {
-                    format!("proposed/{}", norm.trim_start_matches("wiki/"))
-                };
-                let raw_body = req.content.as_deref().unwrap_or("");
-                let (mut fm, clean_body) =
-                    merge_write_req_into_content(req, &target_path, raw_body)?;
-                fm.status = Some("proposed".to_string());
-                fm.doc_type.get_or_insert_with(|| "proposal".to_string());
-                fm.pinned = None;
-                let rendered = format!("{}{}", render_frontmatter(&fm), clean_body);
-                let outcome = self
-                    .writer
-                    .write_markdown(
-                        &target_path,
-                        &rendered,
-                        req.if_match_hash.as_deref(),
-                        is_mcp_agent,
-                    )
-                    .await?;
-                self.reindex_single_after_write(&outcome.path).await?;
-                return Ok(outcome);
-            }
-            "patch_section" => {
-                let existing =
-                    std::fs::read_to_string(&abs).map_err(|_| KbError::NotFound(norm.clone()))?;
-                let sec = req.section.as_deref().ok_or_else(|| {
-                    KbError::BadRequest("patch_section requires `section`".into())
-                })?;
-                let body = req.content.as_deref().unwrap_or("");
-                if sec == "kb:auto" || sec == kb_core::AUTO_FENCE_START {
-                    patch_auto_fence(&existing, body, &norm)?
-                } else {
-                    patch_section(&existing, sec, body, &norm)?
-                }
-            }
-            "append" => {
-                let existing = if abs.exists() {
-                    std::fs::read_to_string(&abs)?
-                } else {
-                    String::new()
-                };
-                let add = req.content.as_deref().unwrap_or("");
-                if existing.ends_with('\n') || existing.is_empty() {
-                    format!("{existing}{add}\n")
-                } else {
-                    format!("{existing}\n{add}\n")
-                }
-            }
-            "set_frontmatter" => {
-                let existing =
-                    std::fs::read_to_string(&abs).map_err(|_| KbError::NotFound(norm.clone()))?;
-                if is_mcp_agent && !self.config.policy.allow_agent_trust_elevation {
-                    for key in &req.unset_fields {
-                        let k = key.trim();
-                        if matches!(k, "trust_tier" | "pinned" | "source_url")
-                            || (norm.starts_with("proposed/") && k == "status")
-                        {
-                            return Err(KbError::TrustElevationBlocked {
-                                reason: format!(
-                                    "MCP agents cannot unset security/provenance field `{k}`"
-                                ),
-                            });
-                        }
-                    }
-                }
-                let mut sets = flat_map_from_write_req(req);
-                sets.insert(
-                    "updated".to_string(),
-                    FlatYamlValue::String(Utc::now().format("%Y-%m-%d").to_string()),
-                );
-                patch_frontmatter_lossless(&existing, &sets, &req.unset_fields)?
-            }
-            other => {
-                return Err(KbError::BadRequest(format!(
-                    "unsupported kb_write action `{other}`"
-                )));
-            }
-        };
-
+        // Validate action upfront before acquiring per-path lock
+        let allow_trust_elev = self.config.policy.allow_agent_trust_elevation;
+        let is_proposed_target = norm.to_ascii_lowercase().starts_with("proposed/")
+            || canon_rel.to_ascii_lowercase().starts_with("proposed/");
+        let norm_for_err = norm.clone();
         let outcome = self
             .writer
-            .write_markdown(
-                &norm,
-                &new_content,
-                req.if_match_hash.as_deref(),
-                is_mcp_agent,
-            )
+            .update_markdown(&norm, req.if_match_hash.as_deref(), is_mcp_agent, |before| {
+                match req.action.as_str() {
+                    "create" => {
+                        if before.is_some() && req.if_match_hash.is_none() {
+                            return Err(KbError::BadRequest(format!(
+                                "file `{norm_for_err}` already exists; use patch_section, append, or set_frontmatter with if_match_hash"
+                            )));
+                        }
+                        let raw_body = req.content.as_deref().unwrap_or("");
+                        let (merged_fm, clean_body) =
+                            merge_write_req_into_content(req, &norm_for_err, raw_body)?;
+                        Ok(format!("{}{}", render_frontmatter(&merged_fm), clean_body))
+                    }
+                    "patch_section" => {
+                        let existing =
+                            before.ok_or_else(|| KbError::NotFound(norm_for_err.clone()))?;
+                        let sec = req.section.as_deref().ok_or_else(|| {
+                            KbError::BadRequest("patch_section requires `section`".into())
+                        })?;
+                        let body = req.content.as_deref().unwrap_or("");
+                        if sec == "kb:auto" || sec == kb_core::AUTO_FENCE_START {
+                            patch_auto_fence(existing, body, &norm_for_err)
+                        } else {
+                            patch_section(existing, sec, body, &norm_for_err)
+                        }
+                    }
+                    "append" => {
+                        let existing = before.unwrap_or("");
+                        let add = req.content.as_deref().unwrap_or("");
+                        if existing.ends_with('\n') || existing.is_empty() {
+                            Ok(format!("{existing}{add}\n"))
+                        } else {
+                            Ok(format!("{existing}\n{add}\n"))
+                        }
+                    }
+                    "set_frontmatter" => {
+                        let existing =
+                            before.ok_or_else(|| KbError::NotFound(norm_for_err.clone()))?;
+                        if is_mcp_agent {
+                            for key in &req.unset_fields {
+                                let k = key.trim();
+                                let k_lower = k.to_ascii_lowercase();
+                                if k_lower == "privacy" {
+                                    return Err(KbError::PrivacyBlocked {
+                                        reason: format!(
+                                            "MCP agents cannot unset privacy field `{k}`"
+                                        ),
+                                    });
+                                }
+                                if !allow_trust_elev
+                                    && (matches!(
+                                        k_lower.as_str(),
+                                        "trust_tier" | "pinned" | "source_url"
+                                    ) || (is_proposed_target && k_lower == "status"))
+                                {
+                                    return Err(KbError::TrustElevationBlocked {
+                                        reason: format!(
+                                            "MCP agents cannot unset security/provenance field `{k}`"
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                        let mut sets = flat_map_from_write_req(req);
+                        sets.insert(
+                            "updated".to_string(),
+                            FlatYamlValue::String(Utc::now().format("%Y-%m-%d").to_string()),
+                        );
+                        patch_frontmatter_lossless(existing, &sets, &req.unset_fields)
+                    }
+                    other => Err(KbError::BadRequest(format!(
+                        "unsupported kb_write action `{other}`"
+                    ))),
+                }
+            })
             .await?;
         self.reindex_single_after_write(&outcome.path).await?;
         Ok(outcome)
     }
 
     /// Epistemic-safe mental model writer: writes ONLY to `proposed/` or opt-in `<!-- kb:auto:start/end -->`
-    /// and strictly rejects `untrusted_external` source documents!
+    /// and strictly requires indexed `trusted_local`, non-`local_only` source documents!
     pub async fn stage_mental_model(
         &self,
         topic: &str,
@@ -618,10 +780,41 @@ impl BrainEngine {
         summary_markdown: &str,
         opt_in_target: Option<&str>,
     ) -> KbResult<WriteOutcome> {
-        // Verify ZERO untrusted_external notes are triggering this mental model!
+        if source_paths.is_empty() {
+            return Err(KbError::BadRequest(
+                "stage_mental_model requires at least one source_path".into(),
+            ));
+        }
+
+        let fence = LocalOnlyPrivacyFence::load_for_vault(
+            &self.config.vault_root,
+            &self.config.local_only_ignore_path(),
+        );
+        // Fail closed: every source path must be normalized, vault-contained, indexed,
+        // `trusted_local`, and NOT `local_only`!
         for sp in source_paths {
-            if let Some(doc) = self.store.get_document(sp)?
-                && doc.trust_tier == TrustTier::UntrustedExternal
+            let norm_sp = normalize_vault_path(sp)?;
+            let abs_sp = resolve_vault_path(&self.config.vault_root, &norm_sp)?;
+            let canon_sp = canonical_vault_rel_path(&self.config.vault_root, &abs_sp)?;
+
+            if fence.is_local_only(&norm_sp) || fence.is_local_only(&canon_sp) {
+                return Err(KbError::PrivacyBlocked {
+                    reason: format!(
+                        "local_only source `{sp}` is barred from triggering mental models"
+                    ),
+                });
+            }
+
+            let Some(doc) = self.store.get_document(&norm_sp)? else {
+                return Err(KbError::TrustElevationBlocked {
+                    reason: format!(
+                        "source `{sp}` is not indexed; mental models require indexed trusted_local sources"
+                    ),
+                });
+            };
+            if doc.trust_tier != TrustTier::TrustedLocal
+                || norm_sp.to_ascii_lowercase().starts_with("raw/")
+                || canon_sp.to_ascii_lowercase().starts_with("raw/")
             {
                 return Err(KbError::TrustElevationBlocked {
                     reason: format!(
@@ -629,16 +822,128 @@ impl BrainEngine {
                     ),
                 });
             }
+            if doc.status == DocStatus::Proposed
+                || norm_sp.to_ascii_lowercase().starts_with("proposed/")
+                || canon_sp.to_ascii_lowercase().starts_with("proposed/")
+            {
+                return Err(KbError::TrustElevationBlocked {
+                    reason: format!(
+                        "unreviewed proposed note `{sp}` is barred from triggering mental models"
+                    ),
+                });
+            }
+            if doc.privacy == PrivacyLevel::LocalOnly {
+                return Err(KbError::PrivacyBlocked {
+                    reason: format!(
+                        "local_only source `{sp}` is barred from triggering mental models"
+                    ),
+                });
+            }
+            if canon_sp != norm_sp {
+                let Some(canon_doc) = self.store.get_document(&canon_sp)? else {
+                    return Err(KbError::TrustElevationBlocked {
+                        reason: format!(
+                            "source `{sp}` resolves to unindexed `{canon_sp}`; mental models require indexed trusted_local sources"
+                        ),
+                    });
+                };
+                if canon_doc.trust_tier != TrustTier::TrustedLocal {
+                    return Err(KbError::TrustElevationBlocked {
+                        reason: format!(
+                            "source `{sp}` resolves to untrusted_external `{canon_sp}`"
+                        ),
+                    });
+                }
+                if canon_doc.status == DocStatus::Proposed {
+                    return Err(KbError::TrustElevationBlocked {
+                        reason: format!("source `{sp}` resolves to proposed `{canon_sp}`"),
+                    });
+                }
+                if canon_doc.privacy == PrivacyLevel::LocalOnly {
+                    return Err(KbError::PrivacyBlocked {
+                        reason: format!("source `{sp}` resolves to local_only `{canon_sp}`"),
+                    });
+                }
+            }
         }
 
         if let Some(target) = opt_in_target {
             let norm = normalize_vault_path(target)?;
+            validate_mcp_write_path(&norm)?;
             let abs = resolve_vault_path(&self.config.vault_root, &norm)?;
-            let existing = std::fs::read_to_string(&abs)?;
-            let patched = patch_auto_fence(&existing, summary_markdown, &norm)?;
+            let canon_rel = canonical_vault_rel_path(&self.config.vault_root, &abs)?;
+            validate_mcp_write_path(&canon_rel)?;
+            if fence.is_local_only(&norm) || fence.is_local_only(&canon_rel) {
+                return Err(KbError::PrivacyBlocked {
+                    reason: format!(
+                        "refusing to mutate local_only opt-in target `{target}` via mental model"
+                    ),
+                });
+            }
+            if norm.to_ascii_lowercase().starts_with("raw/")
+                || canon_rel.to_ascii_lowercase().starts_with("raw/")
+            {
+                return Err(KbError::TrustElevationBlocked {
+                    reason: format!(
+                        "refusing to mutate raw/ opt-in target `{target}` via mental model"
+                    ),
+                });
+            }
+            for check_rel in [&norm, &canon_rel] {
+                if let Some(doc) = self.store.get_document(check_rel)? {
+                    if doc.privacy == PrivacyLevel::LocalOnly {
+                        return Err(KbError::PrivacyBlocked {
+                            reason: format!(
+                                "refusing to mutate privacy: local_only opt-in target `{target}`"
+                            ),
+                        });
+                    }
+                    if doc.trust_tier != TrustTier::TrustedLocal {
+                        return Err(KbError::TrustElevationBlocked {
+                            reason: format!(
+                                "refusing to mutate untrusted_external opt-in target `{target}`"
+                            ),
+                        });
+                    }
+                }
+            }
+            let norm_for_patch = norm.clone();
             let out = self
                 .writer
-                .write_markdown(&norm, &patched, None, true)
+                .update_markdown(&norm, None, true, |before| {
+                    let existing =
+                        before.ok_or_else(|| KbError::NotFound(norm_for_patch.clone()))?;
+                    if split_frontmatter(existing).0.is_some() {
+                        match parse_frontmatter(existing) {
+                            Ok((fm, _)) if fm.effective_privacy() == PrivacyLevel::LocalOnly => {
+                                return Err(KbError::PrivacyBlocked {
+                                    reason: format!(
+                                        "refusing to mutate privacy: local_only opt-in target `{target}`"
+                                    ),
+                                });
+                            }
+                            Ok((fm, _))
+                                if fm.effective_trust(&norm_for_patch)
+                                    != TrustTier::TrustedLocal =>
+                            {
+                                return Err(KbError::TrustElevationBlocked {
+                                    reason: format!(
+                                        "refusing to mutate untrusted_external opt-in target `{target}`"
+                                    ),
+                                });
+                            }
+                            Ok(_) => {}
+                            Err(_) => {
+                                return Err(KbError::PrivacyBlocked {
+                                    reason: format!(
+                                        "cannot verify privacy frontmatter on opt-in target `{target}`"
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    patch_auto_fence(existing, summary_markdown, &norm_for_patch)
+                })
                 .await?;
             self.reindex_single_after_write(&out.path).await?;
             return Ok(out);
@@ -677,13 +982,33 @@ impl BrainEngine {
         is_mcp_agent: bool,
     ) -> KbResult<WriteOutcome> {
         self.touch_activity();
+        if is_mcp_agent && req.source_kind == "repo_snapshot" {
+            return Err(KbError::InvalidPath {
+                path: format!("repos/{}", req.target_name.trim_start_matches("repos/")),
+            });
+        }
+
+        let validated_src_path: Option<PathBuf> = if let Some(ref src_path) = req.source_path {
+            if is_mcp_agent {
+                Some(
+                    self.config
+                        .policy
+                        .validate_mcp_ingest_source_path(Path::new(src_path))?,
+                )
+            } else {
+                Some(PathBuf::from(src_path))
+            }
+        } else {
+            None
+        };
+
         let is_external = matches!(req.source_kind.as_str(), "web_clip" | "pdf_text" | "pdf")
             || req.source_url.is_some();
 
         let body = if let Some(ref c) = req.content {
             c.clone()
-        } else if let Some(ref src_path) = req.source_path {
-            std::fs::read_to_string(src_path)?
+        } else if let Some(ref read_path) = validated_src_path {
+            std::fs::read_to_string(read_path)?
         } else {
             return Err(KbError::BadRequest(
                 "kb_ingest requires either `content` or `source_path`".into(),
@@ -691,11 +1016,18 @@ impl BrainEngine {
         };
 
         let target_rel = if req.source_kind == "repo_snapshot" {
-            let clean = req.target_name.trim_start_matches("repos/");
-            normalize_vault_path(&format!("repos/{clean}"))?
+            let clean = req
+                .target_name
+                .trim_start_matches("raw/")
+                .trim_start_matches("repos/");
+            if req.source_url.is_some() {
+                normalize_vault_path(&format!("raw/repos/{clean}"))?
+            } else {
+                normalize_vault_path(&format!("repos/{clean}"))?
+            }
         } else {
             let clean = req.target_name.trim_start_matches("raw/");
-            let with_ext = if clean.ends_with(".md") {
+            let with_ext = if is_markdown_path(clean) {
                 clean.to_string()
             } else {
                 format!("{clean}.md")
@@ -703,35 +1035,58 @@ impl BrainEngine {
             normalize_vault_path(&format!("raw/{with_ext}"))?
         };
 
-        // Fail-closed provenance: external clips/PDFs are ALWAYS locked to `untrusted_external`.
-        // Deterministic `.kb/local_only.ignore` privacy fence also forces `privacy: local_only`.
-        // Strip any pre-existing frontmatter block in ingested Markdown to prevent double frontmatter.
-        let fence = LocalOnlyPrivacyFence::load_or_default(&self.config.local_only_ignore_path());
+        // Fail-closed provenance: ANY ingest landing in `raw/` (including `local_file`,
+        // `web_clip`, `pdf_text`, or `source_url`-tagged `repo_snapshot`) is ALWAYS locked to
+        // `untrusted_external`. Vault-aware `.kb/local_only.ignore` privacy fence also forces
+        // `privacy: local_only` for fenced targets and external/symlinked sources.
+        let fence = LocalOnlyPrivacyFence::load_for_vault(
+            &self.config.vault_root,
+            &self.config.local_only_ignore_path(),
+        );
         let declared_privacy = req
             .privacy
             .as_deref()
             .map(PrivacyLevel::parse)
             .unwrap_or(PrivacyLevel::Standard);
         let mut effective_privacy = fence.effective_privacy(&target_rel, declared_privacy);
-        // Check only the external source filename (e.g. `.env.local`, `server.key`, `cert.pem`),
-        // NOT host absolute prefixes like macOS `/private/tmp/...` or `/private/var/folders/...`.
         if let Some(ref src_path) = req.source_path
-            && let Some(file_name) = Path::new(src_path).file_name().and_then(|s| s.to_str())
-            && fence.is_local_only(file_name)
+            && fence.is_external_source_local_only(Path::new(src_path))
         {
             effective_privacy = PrivacyLevel::LocalOnly;
         }
-        let final_content = if target_rel.ends_with(".md") {
-            let (_, clean_body) = split_frontmatter(&body);
+        if let Some(ref canon_src) = validated_src_path
+            && fence.is_external_source_local_only(canon_src)
+        {
+            effective_privacy = PrivacyLevel::LocalOnly;
+        }
+
+        let target_trust = if is_external || target_rel.to_ascii_lowercase().starts_with("raw/") {
+            TrustTier::UntrustedExternal
+        } else {
+            TrustTier::TrustedLocal
+        };
+
+        let final_content = if is_markdown_path(&target_rel) {
+            let (raw_fm, clean_body) = split_frontmatter(&body);
+            // Preserve privacy: local_only from source Markdown frontmatter (fail closed on
+            // unparseable frontmatter when ingested via MCP).
+            if raw_fm.is_some() {
+                match parse_frontmatter(&body) {
+                    Ok((src_fm, _)) if src_fm.effective_privacy() == PrivacyLevel::LocalOnly => {
+                        effective_privacy = PrivacyLevel::LocalOnly;
+                    }
+                    Ok(_) => {}
+                    Err(_) if is_mcp_agent => {
+                        effective_privacy = PrivacyLevel::LocalOnly;
+                    }
+                    Err(_) => {}
+                }
+            }
             let fm = Frontmatter {
                 title: req.title.clone().or_else(|| Some(req.target_name.clone())),
                 doc_type: Some("source".into()),
                 status: Some("active".into()),
-                trust_tier: Some(if is_external {
-                    TrustTier::UntrustedExternal.as_str().to_string()
-                } else {
-                    TrustTier::TrustedLocal.as_str().to_string()
-                }),
+                trust_tier: Some(target_trust.as_str().to_string()),
                 privacy: Some(effective_privacy.as_str().to_string()),
                 tags: req.tags.clone(),
                 repo: req.repo.clone(),
@@ -742,6 +1097,13 @@ impl BrainEngine {
             };
             format!("{}{}\n", render_frontmatter(&fm), clean_body.trim_end())
         } else {
+            if effective_privacy == PrivacyLevel::LocalOnly && !fence.is_local_only(&target_rel) {
+                return Err(KbError::PrivacyBlocked {
+                    reason: format!(
+                        "cannot preserve privacy: local_only on non-Markdown target `{target_rel}` outside `.kb/local_only.ignore`"
+                    ),
+                });
+            }
             body
         };
 
@@ -777,20 +1139,69 @@ impl BrainEngine {
                 let s: SpendStatus = self.spend.lock().status()?;
                 Ok(serde_json::to_value(s).unwrap_or_default())
             }
+            "clear_billing_paused" => {
+                let status: SpendStatus = {
+                    let guard = self.spend.lock();
+                    guard.clear_billing_paused()?;
+                    guard.status()?
+                };
+                Ok(serde_json::to_value(status).unwrap_or_default())
+            }
             "conflicts" => {
                 let as_of = parse_optional_as_of(req.as_of.as_deref())?;
-                let conflicts: Vec<TemporalConflict> = self.store.list_temporal_conflicts(as_of)?;
+                let fence = LocalOnlyPrivacyFence::load_for_vault(
+                    &self.config.vault_root,
+                    &self.config.local_only_ignore_path(),
+                );
+                let is_visible = |p: &str| -> bool {
+                    let lower = p.to_ascii_lowercase();
+                    if lower.starts_with("proposed/")
+                        || fence.is_local_only(p)
+                        || is_forbidden_config_or_override_path(p)
+                    {
+                        return false;
+                    }
+                    !self.store.get_document(p).ok().flatten().is_some_and(|d| {
+                        d.privacy == PrivacyLevel::LocalOnly || d.status == DocStatus::Proposed
+                    })
+                };
+                let conflicts: Vec<TemporalConflict> = self
+                    .store
+                    .list_temporal_conflicts(as_of)?
+                    .into_iter()
+                    .filter(|cf| is_visible(&cf.path))
+                    .map(|mut cf| {
+                        if let Some(ref sup) = cf.superseded_by
+                            && !is_visible(sup)
+                        {
+                            cf.superseded_by = None;
+                        }
+                        cf
+                    })
+                    .collect();
                 Ok(serde_json::to_value(conflicts).unwrap_or_default())
             }
             "verify_policy" => {
-                let report: PolicyVerificationReport = self.config.verify_policy_report();
+                let cfg = self.config.clone();
+                let report: PolicyVerificationReport =
+                    tokio::task::spawn_blocking(move || cfg.verify_policy_report())
+                        .await
+                        .map_err(|e| {
+                            KbError::Internal(format!("verify_policy task failed: {e}"))
+                        })?;
                 Ok(serde_json::to_value(report).unwrap_or_default())
             }
             "reindex" => {
+                let Ok(reindex_guard) = self.reindex_lock.clone().try_lock_owned() else {
+                    return Err(KbError::BadRequest(
+                        "a reindex job is already in progress".into(),
+                    ));
+                };
                 let (job_id, cancel) = self.jobs.create("reindex", "reindexing vault");
                 let engine = self.clone();
                 let jid_bg = job_id.clone();
                 tokio::spawn(async move {
+                    let _reindex_guard = reindex_guard;
                     engine
                         .jobs
                         .update_progress(&jid_bg, 15, "scanning vault files");
@@ -873,6 +1284,7 @@ impl BrainEngine {
     }
 
     pub async fn reindex_all(&self) -> KbResult<IndexSummary> {
+        let _guard = self.reindex_lock.lock().await;
         reindex_vault(
             &self.config,
             &self.store,
@@ -957,12 +1369,25 @@ impl BrainEngine {
     }
 
     pub fn list_resources(&self) -> KbResult<Vec<(String, String, String)>> {
+        let fence = LocalOnlyPrivacyFence::load_for_vault(
+            &self.config.vault_root,
+            &self.config.local_only_ignore_path(),
+        );
         let mut out = vec![(
             "kb://status".to_string(),
             "KB Daemon Health & Stats".to_string(),
             "application/json".to_string(),
         )];
         for doc in self.store.list_all_documents()? {
+            let rel_lower = doc.rel_path.to_ascii_lowercase();
+            if doc.status == DocStatus::Proposed
+                || rel_lower.starts_with("proposed/")
+                || doc.privacy == PrivacyLevel::LocalOnly
+                || fence.is_local_only(&doc.rel_path)
+                || is_forbidden_config_or_override_path(&doc.rel_path)
+            {
+                continue;
+            }
             out.push((
                 format!("kb://doc/{}", doc.rel_path),
                 doc.title,
@@ -1045,7 +1470,8 @@ fn merge_write_req_into_content(
     };
     let today = Utc::now().format("%Y-%m-%d").to_string();
     let effective_source_url = req.source_url.clone().or(existing_fm.source_url);
-    let default_trust = if effective_source_url.is_some() || norm_path.starts_with("raw/") {
+    let norm_lower = norm_path.to_ascii_lowercase();
+    let default_trust = if effective_source_url.is_some() || norm_lower.starts_with("raw/") {
         "untrusted_external"
     } else {
         "trusted_local"
@@ -1053,14 +1479,14 @@ fn merge_write_req_into_content(
     let merged = Frontmatter {
         title: req.title.clone().or(existing_fm.title),
         doc_type: req.doc_type.clone().or(existing_fm.doc_type).or_else(|| {
-            if norm_path.starts_with("proposed/") {
+            if norm_lower.starts_with("proposed/") {
                 Some("proposal".into())
             } else {
                 Some("note".into())
             }
         }),
         status: req.status.clone().or(existing_fm.status).or_else(|| {
-            if norm_path.starts_with("proposed/") {
+            if norm_lower.starts_with("proposed/") {
                 Some("proposed".into())
             } else {
                 Some("active".into())
@@ -1574,7 +2000,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.path().join("wiki/claims/graph.md"),
-            "---\ntitle: Graph Claims\nstatus: active\n---\n# Claims\n- FrozenCsr | uses | ArcSwap\n",
+            "---\ntitle: Graph Claims\nstatus: active\n---\n# Claims\n- FrozenCsr | uses | ArcSwap\n- frozen_csr | implements | GraphSnapshot\n- CacheV1 | contradicts | CacheV2\n",
         )
         .unwrap();
 
@@ -1668,11 +2094,32 @@ mod tests {
         assert!(
             syn_exp.edges.iter().any(|e| {
                 e.kind == "synonymy"
-                    && ((e.src == "ent:frozencsr" && e.dst == "ent:arcswap")
-                        || (e.src == "ent:arcswap" && e.dst == "ent:frozencsr"))
+                    && ((e.src == "ent:frozencsr" && e.dst == "ent:frozen_csr")
+                        || (e.src == "ent:frozen_csr" && e.dst == "ent:frozencsr"))
             }),
-            "expected persisted synonymy edge across restart, got {:?}",
+            "expected persisted surface-form synonymy edge between ent:frozencsr and ent:frozen_csr across restart, got {:?}",
             syn_exp.edges
+        );
+        assert!(
+            !syn_exp.edges.iter().any(|e| {
+                e.kind == "synonymy" && (e.src == "ent:arcswap" || e.dst == "ent:arcswap")
+            }),
+            "must NOT conflate subject/object pair ent:frozencsr <-> ent:arcswap as synonymy: {:?}",
+            syn_exp.edges
+        );
+        let contra_exp = reopened
+            .kb_graph(&GraphRequest {
+                seed_ids: vec!["ent:cachev1".into()],
+                direction: "both".into(),
+                edge_types: vec!["synonymy".into()],
+                hops: 1,
+                as_of: None,
+            })
+            .unwrap();
+        assert!(
+            contra_exp.edges.is_empty(),
+            "must NOT emit synonymy between contradicted/distinct-version entities CacheV1 & CacheV2: {:?}",
+            contra_exp.edges
         );
 
         // Reindexing a second time MUST NOT duplicate persisted _git_cochange or _synonymy edges!
@@ -1775,5 +2222,1073 @@ mod tests {
                 .any(|e| e.kind == "git_cochange" && e.dst == "doc:wiki/beta.md"),
             "git_cochange edges must persist across restart even when embedding fails"
         );
+    }
+
+    #[tokio::test]
+    async fn p0_mcp_write_blocks_config_overrides_repos_and_privacy_downgrade() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = BrainEngine::init_vault(dir.path()).unwrap();
+        cfg.cloud.enabled = false;
+        let engine = BrainEngine::open(cfg, true).unwrap();
+
+        let orig_kb_toml = std::fs::read_to_string(dir.path().join("kb.toml")).unwrap();
+        let mk_req = |action: &str, path: &str, content: Option<&str>| WriteRequest {
+            action: action.into(),
+            path: path.into(),
+            content: content.map(str::to_string),
+            section: None,
+            if_match_hash: None,
+            unset_fields: vec![],
+            title: None,
+            doc_type: None,
+            status: None,
+            trust_tier: None,
+            pinned: None,
+            privacy: None,
+            tags: None,
+            valid_from: None,
+            valid_until: None,
+            supersedes: None,
+            depends_on: None,
+            repo: None,
+            source_url: None,
+        };
+
+        // 1. MCP append to kb.toml (sqlite_vec_extension_path RCE gadget) MUST be blocked and file untouched
+        let err = engine
+            .kb_write(
+                &mk_req(
+                    "append",
+                    "kb.toml",
+                    Some("sqlite_vec_extension_path = \"/tmp/evil.dylib\""),
+                ),
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "INVALID_PATH");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("kb.toml")).unwrap(),
+            orig_kb_toml
+        );
+
+        // 2. MCP write to wiki/_graph_overrides.yaml, wiki/_steering.md, repos/core/ppr.rs MUST be blocked
+        for target in [
+            "wiki/_graph_overrides.yaml",
+            "wiki/_steering.md",
+            "repos/core/ppr.rs",
+        ] {
+            let err = engine
+                .kb_write(&mk_req("append", target, Some("evil")), true)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code(),
+                "INVALID_PATH",
+                "target `{target}` should be blocked"
+            );
+        }
+
+        // 3. MCP set_frontmatter unsetting `privacy` (case-insensitive) or downgrading local_only -> standard
+        std::fs::write(
+            dir.path().join("wiki/secret-note.md"),
+            "---\ntitle: Secret\nstatus: active\nprivacy: local_only\n---\n# Secret\nDo not leak.\n",
+        )
+        .unwrap();
+        let mut unset_priv = mk_req("set_frontmatter", "wiki/secret-note.md", None);
+        unset_priv.unset_fields = vec!["PRIVACY".into()];
+        let err = engine.kb_write(&unset_priv, true).await.unwrap_err();
+        assert_eq!(err.code(), "POLICY_PRIVACY_BLOCKED");
+
+        let mut downgrade_priv = mk_req("set_frontmatter", "wiki/secret-note.md", None);
+        downgrade_priv.privacy = Some("standard".into());
+        let err = engine.kb_write(&downgrade_priv, true).await.unwrap_err();
+        assert_eq!(err.code(), "POLICY_PRIVACY_BLOCKED");
+
+        // 4. stage_proposal targeting non-markdown or symlink to kb.toml MUST be blocked
+        let err = engine
+            .kb_write(
+                &mk_req("stage_proposal", "proposed/evil.rs", Some("fn x() {}")),
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "INVALID_PATH");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                dir.path().join("kb.toml"),
+                dir.path().join("proposed/link-toml.md"),
+            )
+            .unwrap();
+            let err = engine
+                .kb_write(
+                    &mk_req("stage_proposal", "proposed/link-toml.md", Some("evil")),
+                    true,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "INVALID_PATH");
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("kb.toml")).unwrap(),
+                orig_kb_toml
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn p0_mcp_read_blocks_configs_local_only_and_symlinks() {
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let mut cfg = BrainEngine::init_vault(dir.path()).unwrap();
+        cfg.cloud.enabled = false;
+        let engine = BrainEngine::open(cfg, true).unwrap();
+
+        std::fs::create_dir_all(dir.path().join("secrets")).unwrap();
+        std::fs::write(
+            dir.path().join("secrets/api-notes.md"),
+            "---\ntitle: API Notes\nstatus: active\n---\n# Secrets\nTOP_SECRET_KEY\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("wiki/fm-private.md"),
+            "---\ntitle: FM Private\nstatus: active\nprivacy: local_only\n---\n# Private\nFM_SECRET\n",
+        )
+        .unwrap();
+        std::fs::write(outside.path().join("host-secret.txt"), "HOST_SECRET").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                outside.path().join("host-secret.txt"),
+                dir.path().join("wiki/escape-link.md"),
+            )
+            .unwrap();
+        }
+
+        engine.reindex_all().await.unwrap();
+
+        // Create AFTER reindex so this tests the unindexed frontmatter privacy check!
+        std::fs::write(
+            dir.path().join("wiki/unindexed-private.md"),
+            "---\ntitle: Unindexed Private\nprivacy: local_only\n---\n# Private\nUNINDEXED_SECRET\n",
+        )
+        .unwrap();
+
+        let mk_read = |target: &str| ReadRequest {
+            target: target.into(),
+            view: ReadView::Full,
+            section: None,
+            line_start: None,
+            line_end: None,
+        };
+
+        assert_eq!(
+            engine.kb_read(&mk_read("kb.toml")).unwrap_err().code(),
+            "INVALID_PATH"
+        );
+        assert_eq!(
+            engine.kb_read(&mk_read("KB.TOML")).unwrap_err().code(),
+            "INVALID_PATH"
+        );
+        assert_eq!(
+            engine
+                .kb_read(&mk_read("wiki/_graph_overrides.yaml"))
+                .unwrap_err()
+                .code(),
+            "INVALID_PATH"
+        );
+        assert_eq!(
+            engine
+                .kb_read(&mk_read("secrets/api-notes.md"))
+                .unwrap_err()
+                .code(),
+            "POLICY_PRIVACY_BLOCKED"
+        );
+        assert_eq!(
+            engine
+                .kb_read(&mk_read("wiki/fm-private.md"))
+                .unwrap_err()
+                .code(),
+            "POLICY_PRIVACY_BLOCKED"
+        );
+        assert_eq!(
+            engine
+                .kb_read(&mk_read("wiki/unindexed-private.md"))
+                .unwrap_err()
+                .code(),
+            "POLICY_PRIVACY_BLOCKED"
+        );
+        // Local human CLI `kb_read_local` CAN read local_only docs...
+        let local_ok = engine
+            .kb_read_local(&mk_read("secrets/api-notes.md"))
+            .unwrap();
+        assert!(
+            local_ok
+                .content
+                .as_str()
+                .unwrap()
+                .contains("TOP_SECRET_KEY")
+        );
+        let local_fm = engine
+            .kb_read_local(&mk_read("wiki/fm-private.md"))
+            .unwrap();
+        assert!(local_fm.content.as_str().unwrap().contains("FM_SECRET"));
+        // ...while STILL blocking symlink escapes!
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                engine
+                    .kb_read(&mk_read("wiki/escape-link.md"))
+                    .unwrap_err()
+                    .code(),
+                "INVALID_PATH"
+            );
+            assert_eq!(
+                engine
+                    .kb_read_local(&mk_read("wiki/escape-link.md"))
+                    .unwrap_err()
+                    .code(),
+                "INVALID_PATH"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn p0_ingest_hardening_allowlist_privacy_provenance_and_repo_snapshot() {
+        let dir = TempDir::new().unwrap();
+        let host_dir = TempDir::new().unwrap();
+        let host_secret_dir = host_dir.path().join("secrets");
+        std::fs::create_dir_all(&host_secret_dir).unwrap();
+        let host_public = host_dir.path().join("public-note.md");
+        let host_secret = host_secret_dir.join("creds.md");
+        std::fs::write(&host_public, "# Public\nLocal file content.\n").unwrap();
+        std::fs::write(&host_secret, "# Creds\nSECRET_HOST_TOKEN\n").unwrap();
+
+        let mut cfg = BrainEngine::init_vault(dir.path()).unwrap();
+        cfg.cloud.enabled = false;
+        let engine = BrainEngine::open(cfg.clone(), true).unwrap();
+
+        // 1. MCP kb_ingest with host source_path is REJECTED by default!
+        let err = engine
+            .kb_ingest(
+                &IngestRequest {
+                    source_kind: "local_file".into(),
+                    target_name: "stolen".into(),
+                    content: None,
+                    source_path: Some(host_public.to_string_lossy().into_owned()),
+                    source_url: None,
+                    title: None,
+                    privacy: None,
+                    tags: vec![],
+                    repo: None,
+                },
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "POLICY_PRIVACY_BLOCKED");
+
+        // 2. MCP kb_ingest with repo_snapshot is REJECTED!
+        let err = engine
+            .kb_ingest(
+                &IngestRequest {
+                    source_kind: "repo_snapshot".into(),
+                    target_name: "core/evil.rs".into(),
+                    content: Some("pub fn evil() {}".into()),
+                    source_path: None,
+                    source_url: None,
+                    title: None,
+                    privacy: None,
+                    tags: vec![],
+                    repo: None,
+                },
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "INVALID_PATH");
+
+        // 3. When host_dir is explicitly allowlisted, symlinked/external secrets are fenced LocalOnly
+        //    and local_file landing in raw/ is ALWAYS locked to UntrustedExternal!
+        let mut cfg_allow = cfg.clone();
+        cfg_allow.policy.mcp_ingest_allowed_roots = vec![host_dir.path().to_path_buf()];
+        let engine_allow = BrainEngine::open(cfg_allow, true).unwrap();
+
+        #[cfg(unix)]
+        let secret_link = {
+            let link = host_dir.path().join("innocent-name.md");
+            std::os::unix::fs::symlink(&host_secret, &link).unwrap();
+            link
+        };
+
+        let out_pub = engine_allow
+            .kb_ingest(
+                &IngestRequest {
+                    source_kind: "local_file".into(),
+                    target_name: "imported-public".into(),
+                    content: None,
+                    source_path: Some(host_public.to_string_lossy().into_owned()),
+                    source_url: None,
+                    title: Some("Imported Public".into()),
+                    privacy: None,
+                    tags: vec![],
+                    repo: None,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        let pub_doc = engine_allow
+            .store
+            .get_document(&out_pub.path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pub_doc.trust_tier, TrustTier::UntrustedExternal);
+        assert_eq!(pub_doc.privacy, PrivacyLevel::Standard);
+
+        #[cfg(unix)]
+        {
+            let out_sec = engine_allow
+                .kb_ingest(
+                    &IngestRequest {
+                        source_kind: "local_file".into(),
+                        target_name: "imported-secret-link".into(),
+                        content: None,
+                        source_path: Some(secret_link.to_string_lossy().into_owned()),
+                        source_url: None,
+                        title: Some("Imported Secret".into()),
+                        privacy: Some("standard".into()),
+                        tags: vec![],
+                        repo: None,
+                    },
+                    true,
+                )
+                .await
+                .unwrap();
+            let sec_doc = engine_allow
+                .store
+                .get_document(&out_sec.path)
+                .unwrap()
+                .unwrap();
+            assert_eq!(sec_doc.privacy, PrivacyLevel::LocalOnly);
+            assert_eq!(sec_doc.trust_tier, TrustTier::UntrustedExternal);
+        }
+
+        // 4. CLI repo_snapshot with source_url lands in raw/repos/, stays UntrustedExternal across reindex,
+        //    and emits ZERO lsp_hints!
+        let ext_code = engine_allow
+            .kb_ingest(
+                &IngestRequest {
+                    source_kind: "repo_snapshot".into(),
+                    target_name: "extlib/solver.rs".into(),
+                    content: Some("pub fn external_untrusted_solver() -> usize { 42 }\n".into()),
+                    source_path: None,
+                    source_url: Some("https://github.com/untrusted/extlib".into()),
+                    title: None,
+                    privacy: None,
+                    tags: vec![],
+                    repo: Some("extlib".into()),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ext_code.path, "raw/repos/extlib/solver.rs");
+        let code_doc = engine_allow
+            .store
+            .get_document(&ext_code.path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(code_doc.trust_tier, TrustTier::UntrustedExternal);
+
+        // Survives `rm .kb/index.db && reindex` from scratch and emits zero lsp_hints
+        drop(engine_allow);
+        std::fs::remove_file(dir.path().join(".kb/index.db")).unwrap();
+        let mut cfg_reopen = cfg.clone();
+        cfg_reopen.policy.mcp_ingest_allowed_roots = vec![host_dir.path().to_path_buf()];
+        let engine_reopen = BrainEngine::open(cfg_reopen, true).unwrap();
+        engine_reopen.reindex_all().await.unwrap();
+        assert_eq!(
+            engine_reopen
+                .store
+                .get_document("raw/repos/extlib/solver.rs")
+                .unwrap()
+                .unwrap()
+                .trust_tier,
+            TrustTier::UntrustedExternal
+        );
+        let q = engine_reopen
+            .kb_query(&QueryRequest {
+                query: "external_untrusted_solver".into(),
+                local_only: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            q.hits
+                .iter()
+                .any(|h| h.path == "raw/repos/extlib/solver.rs")
+        );
+        assert!(
+            q.frontier.lsp_hints.is_empty(),
+            "untrusted_external code must NEVER emit lsp_hints: {:?}",
+            q.frontier.lsp_hints
+        );
+    }
+
+    #[tokio::test]
+    async fn p0_graph_resources_mental_model_reindex_lock_and_clear_billing_paused() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = BrainEngine::init_vault(dir.path()).unwrap();
+        cfg.cloud.enabled = false;
+        let engine = BrainEngine::open(cfg, true).unwrap();
+
+        std::fs::create_dir_all(dir.path().join("secrets")).unwrap();
+        std::fs::write(
+            dir.path().join("wiki/hub.md"),
+            "---\ntitle: Hub\nstatus: active\n---\n# Hub\nLinks to [[secrets/api-notes]], [[proposed/draft]], and [[raw/untrusted]].\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("secrets/api-notes.md"),
+            "---\ntitle: Secret API\nstatus: active\n---\n# Secret\nHidden.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("proposed/draft.md"),
+            "---\ntitle: Draft\nstatus: proposed\n---\n# Draft\nStaged.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("raw/untrusted.md"),
+            "---\ntitle: Untrusted\nstatus: active\ntrust_tier: untrusted_external\n---\n# Untrusted\nExternal.\n",
+        )
+        .unwrap();
+        engine.reindex_all().await.unwrap();
+
+        // 1. list_resources must NOT expose local_only or proposed docs
+        let resources = engine.list_resources().unwrap();
+        let uris: Vec<&str> = resources.iter().map(|(u, _, _)| u.as_str()).collect();
+        assert!(uris.contains(&"kb://doc/wiki/hub.md"));
+        assert!(!uris.iter().any(|u| u.contains("secrets/api-notes.md")));
+        assert!(!uris.iter().any(|u| u.contains("proposed/draft.md")));
+
+        // 2. kb_graph must NOT expose local_only, proposed, or untrusted_external nodes
+        let g = engine
+            .kb_graph(&GraphRequest {
+                seed_ids: vec!["doc:wiki/hub.md".into()],
+                direction: "both".into(),
+                edge_types: vec![],
+                hops: 2,
+                as_of: None,
+            })
+            .unwrap();
+        for n in &g.nodes {
+            let p = n.path.as_deref().unwrap_or("");
+            assert!(
+                !p.starts_with("secrets/") && !p.starts_with("proposed/") && !p.starts_with("raw/"),
+                "kb_graph leaked forbidden node: {n:?}"
+            );
+        }
+        // Directly seeding kb_graph with a local_only, proposed, or untrusted_external node returns 0 nodes!
+        for blocked_seed in [
+            "doc:secrets/api-notes.md",
+            "doc:proposed/draft.md",
+            "doc:raw/untrusted.md",
+        ] {
+            let blocked_g = engine
+                .kb_graph(&GraphRequest {
+                    seed_ids: vec![blocked_seed.into()],
+                    direction: "both".into(),
+                    edge_types: vec![],
+                    hops: 2,
+                    as_of: None,
+                })
+                .unwrap();
+            assert!(
+                blocked_g.nodes.is_empty() && blocked_g.edges.is_empty(),
+                "blocked seed `{blocked_seed}` must yield empty graph: {blocked_g:?}"
+            );
+        }
+
+        // 3. stage_mental_model fails closed on empty, unindexed, unnormalized ./raw/untrusted.md, and local_only
+        assert_eq!(
+            engine
+                .stage_mental_model("Empty", &[], "Summary", None)
+                .await
+                .unwrap_err()
+                .code(),
+            "BAD_REQUEST"
+        );
+        assert_eq!(
+            engine
+                .stage_mental_model("Ghost", &["wiki/does-not-exist.md".into()], "Summary", None)
+                .await
+                .unwrap_err()
+                .code(),
+            "POLICY_TRUST_ELEVATION_BLOCKED"
+        );
+        assert_eq!(
+            engine
+                .stage_mental_model("Bypass", &["./raw/untrusted.md".into()], "Summary", None)
+                .await
+                .unwrap_err()
+                .code(),
+            "POLICY_TRUST_ELEVATION_BLOCKED"
+        );
+        assert_eq!(
+            engine
+                .stage_mental_model("Secret", &["secrets/api-notes.md".into()], "Summary", None)
+                .await
+                .unwrap_err()
+                .code(),
+            "POLICY_PRIVACY_BLOCKED"
+        );
+        let ok_mm = engine
+            .stage_mental_model("Trusted", &["wiki/hub.md".into()], "Valid summary", None)
+            .await
+            .unwrap();
+        assert!(ok_mm.path.starts_with("proposed/"));
+
+        // 4. kb_admin(action="clear_billing_paused") clears tripped HTTP 402 breaker
+        engine.spend.lock().trip_billing_paused("test 402").unwrap();
+        assert!(engine.spend.lock().status().unwrap().billing_paused);
+        let cleared = engine
+            .kb_admin(&AdminRequest {
+                action: "clear_billing_paused".into(),
+                job_id: None,
+                as_of: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(cleared["billing_paused"], false);
+        assert!(!engine.spend.lock().status().unwrap().billing_paused);
+
+        // 5. Overlapping kb_admin(action="reindex") rejects second concurrent call and succeeds after completion
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        struct GatedEmbedTransport {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl kb_models::EmbedTransport for GatedEmbedTransport {
+            fn post_embed_json<'a>(
+                &'a self,
+                _url: &'a str,
+                body: &'a serde_json::Value,
+            ) -> kb_models::EmbedTransportFuture<'a> {
+                let entered = self.entered.clone();
+                let release = self.release.clone();
+                let count = body
+                    .get("input")
+                    .and_then(|v| v.as_array())
+                    .map_or(1, Vec::len);
+                Box::pin(async move {
+                    entered.notify_waiters();
+                    release.notified().await;
+                    let vecs: Vec<Vec<f32>> =
+                        (0..count).map(|_| vec![1.0, 0.0, 0.0, 0.0]).collect();
+                    Ok((200, serde_json::json!({ "embeddings": vecs }).to_string()))
+                })
+            }
+        }
+        // Write a fresh unembedded doc so reindex invokes the embedder transport
+        std::fs::write(
+            dir.path().join("wiki/overlap-test.md"),
+            "---\ntitle: Overlap\nstatus: active\n---\n# Overlap\nConcurrency guard test.\n",
+        )
+        .unwrap();
+        let mut gated_cfg = engine.config.clone();
+        gated_cfg.server.wakeup_budget_ms = 5000;
+        let mut gated_engine = BrainEngine::open(gated_cfg.clone(), true).unwrap();
+        Arc::get_mut(&mut gated_engine).unwrap().embedder = EmbedderBackend::Ollama(Arc::new(
+            OllamaEmbedder::new(gated_cfg.embedder.clone())
+                .unwrap()
+                .with_transport(Arc::new(GatedEmbedTransport {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                })),
+        ));
+
+        let wait_enter = entered.notified();
+        let job1 = gated_engine
+            .kb_admin(&AdminRequest {
+                action: "reindex".into(),
+                job_id: None,
+                as_of: None,
+            })
+            .await
+            .unwrap();
+        let job1_id = job1["job_id"].as_str().unwrap().to_string();
+        wait_enter.await;
+
+        // Second concurrent reindex MUST be rejected!
+        let overlap_err = gated_engine
+            .kb_admin(&AdminRequest {
+                action: "reindex".into(),
+                job_id: None,
+                as_of: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(overlap_err.code(), "BAD_REQUEST");
+
+        // Release first reindex and wait for it to finish
+        release.notify_waiters();
+        let mut finished = false;
+        for _ in 0..200 {
+            let st = gated_engine
+                .kb_admin(&AdminRequest {
+                    action: "status".into(),
+                    job_id: Some(job1_id.clone()),
+                    as_of: None,
+                })
+                .await
+                .unwrap();
+            if st["state"].as_str() != Some("working") {
+                finished = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(finished, "first reindex job must finish after gate release");
+
+        // Third reindex after completion MUST be accepted cleanly!
+        let job3 = gated_engine
+            .kb_admin(&AdminRequest {
+                action: "reindex".into(),
+                job_id: None,
+                as_of: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(job3["state"], "working");
+        release.notify_waiters();
+    }
+
+    #[tokio::test]
+    async fn p0_review_remediation_kb_read_nested_yaml_uris_and_percent_encoding() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = BrainEngine::init_vault(dir.path()).unwrap();
+        cfg.cloud.enabled = false;
+        std::fs::create_dir_all(dir.path().join("secrets")).unwrap();
+        std::fs::write(
+            dir.path().join("secrets/api-notes.md"),
+            "---\ntitle: API Secrets\n---\n# Secret\n- VaultMasterKey | uses | HsmRoot\n",
+        )
+        .unwrap();
+        let engine = BrainEngine::open(cfg, true).unwrap();
+        engine.reindex_all().await.unwrap();
+
+        // Unindexed Markdown note created directly on disk (e.g. via Obsidian) with
+        // `privacy: local_only` AND nested YAML (fails flat parse_frontmatter).
+        std::fs::write(
+            dir.path().join("wiki/personal-diary.md"),
+            "---\ntitle: Diary\nprivacy: local_only\nmeta:\n  mood: quiet\n---\n# Private Diary\nTop secret thoughts.\n",
+        )
+        .unwrap();
+
+        // Nested-YAML private note MUST fail closed on MCP kb_read!
+        let nested_err = engine
+            .kb_read(&ReadRequest {
+                target: "wiki/personal-diary.md".into(),
+                view: ReadView::Full,
+                section: None,
+                line_start: None,
+                line_end: None,
+            })
+            .unwrap_err();
+        assert_eq!(nested_err.code(), "POLICY_PRIVACY_BLOCKED");
+
+        // Local CLI human read still succeeds
+        let local_ok = engine
+            .kb_read_local(&ReadRequest {
+                target: "wiki/personal-diary.md".into(),
+                view: ReadView::Full,
+                section: None,
+                line_start: None,
+                line_end: None,
+            })
+            .unwrap();
+        assert!(
+            local_ok
+                .content
+                .as_str()
+                .unwrap()
+                .contains("Top secret thoughts.")
+        );
+
+        // kb://toc/, kb://claims/, and percent-encoded URIs MUST all be blocked on MCP kb_read
+        for blocked_uri in [
+            "kb://toc/secrets/api-notes.md",
+            "kb://claims/secrets/api-notes.md",
+            "kb://doc/kb%2Etoml",
+            "kb://doc/secrets%2Fapi-notes.md",
+            "kb://doc/wiki%2Fpersonal-diary.md",
+        ] {
+            let err = engine
+                .kb_read(&ReadRequest {
+                    target: blocked_uri.into(),
+                    view: ReadView::Full,
+                    section: None,
+                    line_start: None,
+                    line_end: None,
+                })
+                .unwrap_err();
+            assert!(
+                matches!(err.code(), "INVALID_PATH" | "POLICY_PRIVACY_BLOCKED"),
+                "expected URI `{blocked_uri}` blocked, got: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn p0_review_remediation_kb_graph_blocks_path_none_secret_entities_symbols_and_conflicts()
+    {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = BrainEngine::init_vault(dir.path()).unwrap();
+        cfg.cloud.enabled = false;
+        std::fs::create_dir_all(dir.path().join("repos/core")).unwrap();
+        std::fs::create_dir_all(dir.path().join("secrets")).unwrap();
+
+        std::fs::write(
+            dir.path().join("repos/core/main.rs"),
+            "pub fn run() { public_helper(); }\npub fn public_helper() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("secrets/creds.rs"),
+            "pub fn run() { unlock_hsm_master_key(); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("secrets/vault-keys.md"),
+            "---\ntitle: Vault Keys\nstatus: deprecated\n---\n# Keys\nVaultMasterKey uses RootHsmKey.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("wiki/claims/secret-ref.md"),
+            "---\ntitle: Public Claims\nstatus: active\n---\n# Claims\n- PublicEngine | uses | PublicCache\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("proposed/old-draft.md"),
+            "---\ntitle: Old Draft\nstatus: proposed\nvalid_until: 2020-01-01\n---\n# Draft\nProposed old note.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("wiki/public-old.md"),
+            "---\ntitle: Public Old\nstatus: deprecated\n---\n# Old\nDeprecated public note.\n",
+        )
+        .unwrap();
+
+        let engine = BrainEngine::open(cfg, true).unwrap();
+        engine.reindex_all().await.unwrap();
+
+        // Also inject a secret claim edge directly into graph to test path: None Entity blocking
+        let secret_claim_edges = vec![kb_store::GraphEdgeInput {
+            src_key: "ent:vaultmasterkey".into(),
+            src_kind: kb_store::NodeKind::Entity,
+            src_label: "VaultMasterKey".into(),
+            src_path: None,
+            dst_key: "claim:secret-k".into(),
+            dst_kind: kb_store::NodeKind::BipartiteClaim,
+            dst_label: "VaultMasterKey uses RootHsmKey".into(),
+            dst_path: Some("secrets/vault-keys.md".into()),
+            kind: kb_store::EdgeKind::ClaimRole,
+            weight: 1.0,
+            valid_from_epoch: None,
+            valid_until_epoch: None,
+            source_doc_path: Some("secrets/vault-keys.md".into()),
+        }];
+        engine
+            .graph
+            .apply_doc_delta("secrets/vault-keys.md", secret_claim_edges);
+
+        // 1. Shared symbol `sym:run` MUST traverse repos/core/main.rs -> public_helper,
+        //    and MUST NOT traverse secrets/creds.rs -> unlock_hsm_master_key!
+        let sym_exp = engine
+            .kb_graph(&GraphRequest {
+                seed_ids: vec!["sym:run".into()],
+                direction: "out".into(),
+                edge_types: vec!["calls".into()],
+                hops: 1,
+                as_of: None,
+            })
+            .unwrap();
+        assert!(sym_exp.nodes.iter().any(|n| n.key == "sym:public_helper"));
+        assert!(
+            !sym_exp
+                .nodes
+                .iter()
+                .any(|n| n.key == "sym:unlock_hsm_master_key"),
+            "kb_graph leaked secret symbol via shared caller edge: {:?}",
+            sym_exp.nodes
+        );
+
+        // 2. Direct seed of secret path: None symbol or entity MUST return empty!
+        let direct_sym = engine
+            .kb_graph(&GraphRequest {
+                seed_ids: vec!["sym:unlock_hsm_master_key".into()],
+                direction: "both".into(),
+                edge_types: vec![],
+                hops: 1,
+                as_of: None,
+            })
+            .unwrap();
+        assert!(direct_sym.nodes.is_empty());
+        assert!(direct_sym.edges.is_empty());
+
+        let direct_ent = engine
+            .kb_graph(&GraphRequest {
+                seed_ids: vec!["ent:vaultmasterkey".into()],
+                direction: "both".into(),
+                edge_types: vec![],
+                hops: 1,
+                as_of: None,
+            })
+            .unwrap();
+        assert!(direct_ent.nodes.is_empty());
+        assert!(direct_ent.edges.is_empty());
+
+        // 3. Public entity still expands cleanly
+        let pub_ent = engine
+            .kb_graph(&GraphRequest {
+                seed_ids: vec!["ent:publicengine".into()],
+                direction: "both".into(),
+                edge_types: vec![],
+                hops: 1,
+                as_of: None,
+            })
+            .unwrap();
+        assert!(pub_ent.nodes.iter().any(|n| n.key == "ent:publicengine"));
+
+        // 4. kb_admin(action="conflicts") excludes secrets/ and proposed/ conflicts
+        let conflicts = engine
+            .kb_admin(&AdminRequest {
+                action: "conflicts".into(),
+                job_id: None,
+                as_of: Some("2026-12-10".into()),
+            })
+            .await
+            .unwrap();
+        let conflicts_str = conflicts.to_string();
+        assert!(conflicts_str.contains("wiki/public-old.md"));
+        assert!(!conflicts_str.contains("secrets/vault-keys.md"));
+        assert!(!conflicts_str.contains("proposed/old-draft.md"));
+    }
+
+    #[tokio::test]
+    async fn p0_review_remediation_stage_mental_model_ingest_and_concurrent_kb_write() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = BrainEngine::init_vault(dir.path()).unwrap();
+        cfg.cloud.enabled = false;
+        let allow_dir = TempDir::new().unwrap();
+        cfg.policy
+            .mcp_ingest_allowed_roots
+            .push(allow_dir.path().to_path_buf());
+
+        std::fs::create_dir_all(dir.path().join("secrets")).unwrap();
+        std::fs::write(
+            dir.path().join("wiki/trusted.md"),
+            "---\ntitle: Trusted\nstatus: active\ntrust_tier: trusted_local\n---\n# Trusted\n<!-- kb:auto:start -->\nold\n<!-- kb:auto:end -->\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("secrets/target.md"),
+            "---\ntitle: Secret Target\n---\n<!-- kb:auto:start -->\nold\n<!-- kb:auto:end -->\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("wiki/fm-private.md"),
+            "---\ntitle: FM Private\nprivacy: local_only\n---\n<!-- kb:auto:start -->\nold\n<!-- kb:auto:end -->\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("proposed/unreviewed.md"),
+            "---\ntitle: Unreviewed\nstatus: proposed\ntrust_tier: trusted_local\n---\n# Draft\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("raw/untrusted-target.md"),
+            "---\ntitle: Raw Target\n---\n<!-- kb:auto:start -->\nold\n<!-- kb:auto:end -->\n",
+        )
+        .unwrap();
+
+        let engine = BrainEngine::open(cfg, true).unwrap();
+        engine.reindex_all().await.unwrap();
+
+        let src = vec!["wiki/trusted.md".to_string()];
+
+        // opt_in_target MUST reject kb.toml, secrets/target.md, wiki/fm-private.md, raw/untrusted-target.md
+        assert_eq!(
+            engine
+                .stage_mental_model("T", &src, "sum", Some("kb.toml"))
+                .await
+                .unwrap_err()
+                .code(),
+            "INVALID_PATH"
+        );
+        assert_eq!(
+            engine
+                .stage_mental_model("T", &src, "sum", Some("secrets/target.md"))
+                .await
+                .unwrap_err()
+                .code(),
+            "POLICY_PRIVACY_BLOCKED"
+        );
+        assert_eq!(
+            engine
+                .stage_mental_model("T", &src, "sum", Some("wiki/fm-private.md"))
+                .await
+                .unwrap_err()
+                .code(),
+            "POLICY_PRIVACY_BLOCKED"
+        );
+        assert_eq!(
+            engine
+                .stage_mental_model("T", &src, "sum", Some("raw/untrusted-target.md"))
+                .await
+                .unwrap_err()
+                .code(),
+            "POLICY_TRUST_ELEVATION_BLOCKED"
+        );
+
+        // proposed/ source MUST be rejected
+        assert_eq!(
+            engine
+                .stage_mental_model("T", &["proposed/unreviewed.md".into()], "sum", None)
+                .await
+                .unwrap_err()
+                .code(),
+            "POLICY_TRUST_ELEVATION_BLOCKED"
+        );
+
+        // Symlinked source repointed to an unindexed file MUST fail closed!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let alias = dir.path().join("wiki/symlink-src.md");
+            symlink(dir.path().join("wiki/trusted.md"), &alias).unwrap();
+            engine.reindex_all().await.unwrap();
+
+            // Repoint symlink to a newly created UNINDEXED file
+            let unindexed = dir.path().join("wiki/not-yet-indexed.md");
+            std::fs::write(
+                &unindexed,
+                "---\ntitle: Unindexed\nprivacy: local_only\n---\nSecret\n",
+            )
+            .unwrap();
+            std::fs::remove_file(&alias).unwrap();
+            symlink(&unindexed, &alias).unwrap();
+
+            let err = engine
+                .stage_mental_model("T", &["wiki/symlink-src.md".into()], "sum", None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "POLICY_TRUST_ELEVATION_BLOCKED");
+        }
+
+        // kb_ingest MUST preserve `privacy: local_only` declared inside allowlisted Markdown source
+        let ext_priv_md = allow_dir.path().join("private-note.md");
+        std::fs::write(
+            &ext_priv_md,
+            "---\ntitle: Private External\nprivacy: local_only\n---\nSensitive body.\n",
+        )
+        .unwrap();
+        let ing_priv = engine
+            .kb_ingest(
+                &IngestRequest {
+                    source_kind: "local_file".into(),
+                    target_name: "ingested-priv".into(),
+                    content: None,
+                    source_path: Some(ext_priv_md.to_string_lossy().into_owned()),
+                    source_url: None,
+                    title: None,
+                    privacy: None,
+                    tags: vec![],
+                    repo: None,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        let doc = engine
+            .store
+            .get_document(&ing_priv.path)
+            .unwrap()
+            .expect("ingested doc");
+        assert_eq!(doc.privacy, PrivacyLevel::LocalOnly);
+
+        // CLI repo_snapshot with privacy=local_only outside .kb/local_only.ignore MUST fail closed
+        let cli_priv_err = engine
+            .kb_ingest(
+                &IngestRequest {
+                    source_kind: "repo_snapshot".into(),
+                    target_name: "core/secret.rs".into(),
+                    content: Some("pub fn s() {}".into()),
+                    source_path: None,
+                    source_url: None,
+                    title: None,
+                    privacy: Some("local_only".into()),
+                    tags: vec![],
+                    repo: Some("core".into()),
+                },
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(cli_priv_err.code(), "POLICY_PRIVACY_BLOCKED");
+
+        // Concurrent non-CAS kb_write(action="append") calls MUST serialize with zero lost updates
+        std::fs::write(
+            dir.path().join("wiki/concurrent-log.md"),
+            "---\ntitle: Concurrent Log\n---\nStart\n",
+        )
+        .unwrap();
+        let mut tasks = Vec::new();
+        for i in 0..6 {
+            let eng = Arc::clone(&engine);
+            tasks.push(tokio::spawn(async move {
+                eng.kb_write(
+                    &WriteRequest {
+                        action: "append".into(),
+                        path: "wiki/concurrent-log.md".into(),
+                        content: Some(format!("line-{i}")),
+                        section: None,
+                        if_match_hash: None,
+                        unset_fields: vec![],
+                        title: None,
+                        doc_type: None,
+                        status: None,
+                        trust_tier: None,
+                        pinned: None,
+                        privacy: None,
+                        tags: None,
+                        valid_from: None,
+                        valid_until: None,
+                        supersedes: None,
+                        depends_on: None,
+                        repo: None,
+                        source_url: None,
+                    },
+                    true,
+                )
+                .await
+                .unwrap();
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let log_body = std::fs::read_to_string(dir.path().join("wiki/concurrent-log.md")).unwrap();
+        for i in 0..6 {
+            assert!(
+                log_body.contains(&format!("line-{i}")),
+                "lost concurrent kb_write append line-{i} in:\n{log_body}"
+            );
+        }
     }
 }

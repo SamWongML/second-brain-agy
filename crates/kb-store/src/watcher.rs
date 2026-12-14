@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use kb_core::{KbError, KbResult, blake3_hex, normalize_vault_path};
+use kb_core::{KbError, KbResult, blake3_hex, normalize_vault_path, resolve_vault_path};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
 
@@ -104,9 +104,12 @@ pub fn spawn_vault_watcher(
                     continue;
                 };
                 if abs.exists() {
-                    if abs.is_file() {
+                    let Ok(resolved_abs) = resolve_vault_path(&vault_root, &rel) else {
+                        continue;
+                    };
+                    if resolved_abs.is_file() {
                         // Filter out self-writes via 5 s (path, blake3) write-loop breaker
-                        if let Ok(bytes) = std::fs::read(&abs) {
+                        if let Ok(bytes) = std::fs::read(&resolved_abs) {
                             let h = blake3_hex(&bytes);
                             if loop_breaker.is_self_write(&rel, &h) {
                                 continue;

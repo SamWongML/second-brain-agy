@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use kb_core::{KbError, KbResult};
@@ -24,10 +24,21 @@ use crate::protocol::{
     JsonRpcRequest, JsonRpcResponse, McpDispatcher, PROTOCOL_2025_11_25, PROTOCOL_2026_07_28,
 };
 
+pub const DEFAULT_SESSION_TTL_SECS: u64 = 3600;
+pub const MAX_HTTP_SESSIONS: usize = 1024;
+
+#[derive(Debug, Clone)]
+pub struct SessionEntry {
+    pub protocol_version: String,
+    pub last_seen: Instant,
+}
+
 #[derive(Clone)]
 pub struct HttpMcpServer {
     pub dispatcher: Arc<McpDispatcher>,
-    pub sessions: Arc<DashMap<String, String>>, // session_id -> protocol_version
+    pub sessions: Arc<DashMap<String, SessionEntry>>,
+    pub session_ttl: Duration,
+    pub max_sessions: usize,
 }
 
 impl HttpMcpServer {
@@ -35,7 +46,58 @@ impl HttpMcpServer {
         Self {
             dispatcher,
             sessions: Arc::new(DashMap::new()),
+            session_ttl: Duration::from_secs(DEFAULT_SESSION_TTL_SECS),
+            max_sessions: MAX_HTTP_SESSIONS,
         }
+    }
+
+    pub fn with_session_limits(mut self, ttl: Duration, max_sessions: usize) -> Self {
+        self.session_ttl = ttl;
+        self.max_sessions = max_sessions.max(1);
+        self
+    }
+
+    fn lookup_and_touch_session(&self, sid: &str) -> bool {
+        let mut expired = false;
+        let found = if let Some(mut entry) = self.sessions.get_mut(sid) {
+            if entry.last_seen.elapsed() > self.session_ttl {
+                expired = true;
+                false
+            } else {
+                entry.last_seen = Instant::now();
+                true
+            }
+        } else {
+            false
+        };
+        if expired {
+            self.sessions.remove(sid);
+        }
+        found
+    }
+
+    fn register_session(&self, sid: String, protocol_version: String) {
+        let ttl = self.session_ttl;
+        let cap = self.max_sessions.max(1);
+        self.sessions.retain(|_, v| v.last_seen.elapsed() <= ttl);
+        while self.sessions.len() >= cap {
+            let oldest_key = self
+                .sessions
+                .iter()
+                .min_by_key(|entry| entry.value().last_seen)
+                .map(|entry| entry.key().clone());
+            let Some(oldest) = oldest_key else {
+                break;
+            };
+            self.sessions.remove(&oldest);
+        }
+        self.sessions.insert(
+            sid,
+            SessionEntry {
+                protocol_version,
+                last_seen: Instant::now(),
+            },
+        );
     }
 
     /// Bind strictly to `127.0.0.1:<port>` (or configured loopback host) and serve MCP Streamable HTTP.
@@ -175,10 +237,18 @@ async fn read_http_request<S: AsyncRead + Unpin>(
     let path = req.path.unwrap_or("/").to_string();
     let mut headers = HashMap::new();
     for h in req.headers.iter() {
-        headers.insert(
-            h.name.to_ascii_lowercase(),
-            String::from_utf8_lossy(h.value).trim().to_string(),
-        );
+        let name = h.name.to_ascii_lowercase();
+        let val = String::from_utf8_lossy(h.value).trim().to_string();
+        if name == "content-length"
+            && let Some(prev) = headers.get(&name)
+            && prev != &val
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "conflicting Content-Length headers",
+            ));
+        }
+        headers.insert(name, val);
     }
 
     let max_body = 16 * 1024 * 1024;
@@ -189,10 +259,15 @@ async fn read_http_request<S: AsyncRead + Unpin>(
     let body = if is_chunked {
         read_chunked_body(stream, &buf[header_end..], max_body).await?
     } else {
-        let content_len: usize = headers
-            .get("content-length")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        let content_len: usize = match headers.get("content-length") {
+            Some(raw_len) => raw_len.parse::<usize>().map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid Content-Length header",
+                )
+            })?,
+            None => 0,
+        };
         if content_len > max_body {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -203,7 +278,10 @@ async fn read_http_request<S: AsyncRead + Unpin>(
         while b.len() < content_len {
             let n = stream.read(&mut tmp).await?;
             if n == 0 {
-                break;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "premature EOF in HTTP request body",
+                ));
             }
             b.extend_from_slice(&tmp[..n]);
         }
@@ -229,11 +307,24 @@ async fn read_chunked_body<S: AsyncRead + Unpin>(
     let mut tmp = [0u8; 4096];
     let mut cursor = 0usize;
 
+    const MAX_CHUNK_LINE_BYTES: usize = 4096;
     loop {
-        // Ensure we have the chunk-size line ending in \r\n
+        // Ensure we have the chunk-size line ending in \r\n (bounded to prevent OOM DoS)
         let line_end = loop {
             if let Some(rel) = raw[cursor..].windows(2).position(|w| w == b"\r\n") {
+                if rel > MAX_CHUNK_LINE_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "chunked size line exceeds 4 KiB",
+                    ));
+                }
                 break cursor + rel;
+            }
+            if raw.len().saturating_sub(cursor) > MAX_CHUNK_LINE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "chunked size line exceeds 4 KiB",
+                ));
             }
             let n = stream.read(&mut tmp).await?;
             if n == 0 {
@@ -273,6 +364,12 @@ async fn read_chunked_body<S: AsyncRead + Unpin>(
                 ));
             }
             raw.extend_from_slice(&tmp[..n]);
+        }
+        if &raw[cursor + chunk_size..cursor + chunk_size + 2] != b"\r\n" {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "malformed chunked terminator",
+            ));
         }
         out.extend_from_slice(&raw[cursor..cursor + chunk_size]);
         cursor += chunk_size + 2;
@@ -358,7 +455,7 @@ pub async fn serve_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
         && legacy_enabled
         && rpc_req.method != "initialize"
         && proto_hdr != Some(PROTOCOL_2026_07_28)
-        && !server.sessions.contains_key(sid)
+        && !server.lookup_and_touch_session(sid)
     {
         let body = serde_json::json!({ "error": "unknown Mcp-Session-Id" }).to_string();
         return write_json_response(&mut stream, "404 Not Found", &body, &[]).await;
@@ -385,9 +482,7 @@ pub async fn serve_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let issued_session = if is_initialize && legacy_enabled {
         let sid = Uuid::new_v4().to_string();
-        server
-            .sessions
-            .insert(sid.clone(), negotiated_ver.to_string());
+        server.register_session(sid.clone(), negotiated_ver.to_string());
         Some(sid)
     } else {
         None
@@ -796,5 +891,183 @@ mod tests {
         );
         let resp3 = roundtrip_http(srv, &req3).await;
         assert!(resp3.contains(&job_id));
+    }
+
+    #[tokio::test]
+    async fn rejects_premature_eof_truncated_bodies_and_malformed_content_length() {
+        let (_dir, srv) = mk_test_server().await;
+
+        // 1. Valid JSON prefix with Content-Length larger than transmitted bytes -> MUST fail UnexpectedEof, NOT 200 OK!
+        let valid_prefix = r#"{"jsonrpc":"2.0","id":9,"method":"ping","params":{}}"#;
+        let truncated_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:3741\r\nAccept: application/json\r\nContent-Length: {}\r\n\r\n{valid_prefix}",
+            valid_prefix.len() + 25
+        );
+        let (mut client, srv_stream) = tokio::io::duplex(64 * 1024);
+        let srv_clone = srv.clone();
+        let h = tokio::spawn(async move { serve_http_connection(srv_stream, srv_clone).await });
+        client.write_all(truncated_req.as_bytes()).await.unwrap();
+        drop(client); // Close write half prematurely before Content-Length bytes arrive!
+        let err = h
+            .await
+            .unwrap()
+            .expect_err("truncated body must fail with UnexpectedEof");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        // 2. Malformed Content-Length header -> MUST fail InvalidData, NOT default to 0!
+        let bad_cl_req =
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:3741\r\nContent-Length: abc\r\n\r\n{}";
+        let (mut client2, srv_stream2) = tokio::io::duplex(64 * 1024);
+        let srv_clone2 = srv.clone();
+        let h2 = tokio::spawn(async move { serve_http_connection(srv_stream2, srv_clone2).await });
+        client2.write_all(bad_cl_req.as_bytes()).await.unwrap();
+        drop(client2);
+        let err2 = h2
+            .await
+            .unwrap()
+            .expect_err("malformed Content-Length must fail with InvalidData");
+        assert_eq!(err2.kind(), std::io::ErrorKind::InvalidData);
+
+        // 3. Premature EOF mid-chunk in Transfer-Encoding: chunked -> MUST fail UnexpectedEof!
+        let bad_chunked = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:3741\r\nTransfer-Encoding: chunked\r\n\r\n20\r\n{\"jsonrpc\":\"2.0\"";
+        let (mut client3, srv_stream3) = tokio::io::duplex(64 * 1024);
+        let h3 = tokio::spawn(async move { serve_http_connection(srv_stream3, srv).await });
+        client3.write_all(bad_chunked.as_bytes()).await.unwrap();
+        drop(client3);
+        let err3 = h3
+            .await
+            .unwrap()
+            .expect_err("truncated chunked body must fail with UnexpectedEof");
+        assert_eq!(err3.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn evicts_expired_sessions_after_ttl_and_caps_total_sessions() {
+        let (_dir, base_srv) = mk_test_server().await;
+        let srv = base_srv.with_session_limits(Duration::from_millis(80), 2);
+
+        let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#;
+        let init_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:3741\r\nAccept: application/json\r\nContent-Length: {}\r\n\r\n{init_body}",
+            init_body.len()
+        );
+        let extract_sid = |resp: &str| -> String {
+            resp.lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("mcp-session-id:"))
+                .expect("must issue Mcp-Session-Id")
+                .split(':')
+                .nth(1)
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+
+        let sid1 = extract_sid(&roundtrip_http(srv.clone(), &init_req).await);
+        tokio::time::sleep(Duration::from_millis(12)).await;
+        let sid2 = extract_sid(&roundtrip_http(srv.clone(), &init_req).await);
+        tokio::time::sleep(Duration::from_millis(12)).await;
+        let sid3 = extract_sid(&roundtrip_http(srv.clone(), &init_req).await);
+
+        // Max sessions cap = 2 -> oldest session (sid1) MUST have been evicted!
+        assert_eq!(srv.sessions.len(), 2);
+
+        let ping_body = r#"{"jsonrpc":"2.0","id":2,"method":"ping","params":{}}"#;
+        let mk_ping = |sid: &str| {
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:3741\r\nMcp-Session-Id: {sid}\r\nContent-Length: {}\r\n\r\n{ping_body}",
+                ping_body.len()
+            )
+        };
+        assert!(
+            roundtrip_http(srv.clone(), &mk_ping(&sid1))
+                .await
+                .contains("404 Not Found")
+        );
+        assert!(
+            roundtrip_http(srv.clone(), &mk_ping(&sid2))
+                .await
+                .contains("200 OK")
+        );
+        assert!(
+            roundtrip_http(srv.clone(), &mk_ping(&sid3))
+                .await
+                .contains("200 OK")
+        );
+
+        // Wait past TTL -> remaining sessions MUST expire and return 404 (and be removed)!
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            roundtrip_http(srv.clone(), &mk_ping(&sid2))
+                .await
+                .contains("404 Not Found")
+        );
+        assert!(
+            roundtrip_http(srv.clone(), &mk_ping(&sid3))
+                .await
+                .contains("404 Not Found")
+        );
+        assert_eq!(srv.sessions.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn mcp_resources_read_blocks_config_secrets_and_percent_encoded_uris() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = BrainEngine::init_vault(dir.path()).unwrap();
+        cfg.cloud.enabled = false;
+        std::fs::create_dir_all(dir.path().join("secrets")).unwrap();
+        std::fs::write(
+            dir.path().join("secrets/api-notes.md"),
+            "---\ntitle: Secret\n---\n# Secret\nTOP_SECRET_VALUE\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("wiki/public.md"),
+            "---\ntitle: Public\n---\n# Public\nHello world.\n",
+        )
+        .unwrap();
+        let engine = BrainEngine::open(cfg, true).unwrap();
+        engine.reindex_all().await.unwrap();
+        let srv = HttpMcpServer::new(Arc::new(McpDispatcher::new(engine)));
+
+        for blocked_uri in [
+            "kb://doc/kb.toml",
+            "kb://doc/kb%2Etoml",
+            "kb://doc/secrets/api-notes.md",
+            "kb://doc/secrets%2Fapi-notes.md",
+            "kb://toc/secrets/api-notes.md",
+            "kb://claims/secrets/api-notes.md",
+        ] {
+            let body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "resources/read",
+                "params": { "uri": blocked_uri }
+            })
+            .to_string();
+            let raw_req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:3741\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let resp = roundtrip_http(srv.clone(), &raw_req).await;
+            assert!(
+                resp.contains("\"error\"") && !resp.contains("TOP_SECRET_VALUE"),
+                "resources/read MUST reject `{blocked_uri}`, got: {resp}"
+            );
+        }
+
+        // Public resource still reads cleanly
+        let ok_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "resources/read",
+            "params": { "uri": "kb://doc/wiki/public.md" }
+        })
+        .to_string();
+        let ok_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:3741\r\nContent-Length: {}\r\n\r\n{ok_body}",
+            ok_body.len()
+        );
+        let ok_resp = roundtrip_http(srv, &ok_req).await;
+        assert!(ok_resp.contains("Hello world."));
     }
 }

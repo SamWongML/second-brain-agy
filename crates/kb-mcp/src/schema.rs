@@ -119,7 +119,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["status", "health", "spend", "conflicts", "verify_policy", "reindex", "compact"], "description": "Administrative action." },
+                    "action": { "type": "string", "enum": ["status", "health", "spend", "conflicts", "verify_policy", "reindex", "compact", "clear_billing_paused"], "description": "Administrative action." },
                     "job_id": { "type": "string", "description": "Job ID to poll when action='status'." },
                     "as_of": { "type": "string", "description": "Optional ISO-8601 date for action='conflicts'." }
                 },
@@ -178,6 +178,14 @@ mod tests {
         assert!(
             violations.is_empty(),
             "forbidden schema union keywords found: {violations:?}"
+        );
+        let admin = tools.iter().find(|t| t["name"] == "kb_admin").unwrap();
+        let actions = admin["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(
+            actions.iter().any(|v| v == "clear_billing_paused"),
+            "kb_admin action enum must include clear_billing_paused: {actions:?}"
         );
     }
 }

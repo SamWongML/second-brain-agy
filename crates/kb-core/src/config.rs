@@ -177,6 +177,10 @@ pub fn is_valid_keychain_service_name(service: &str) -> bool {
 ///    `/usr/bin/security find-generic-password -s <service> -w`
 ///
 /// Fails safely to `None` if unavailable, locked, timed out, or sandboxed.
+///
+/// **Async callers:** this function may spawn `/usr/bin/security` and block briefly on macOS
+/// Keychain lookup. Async callers should check [`resolve_cloud_api_key_fast`] first and run
+/// [`lookup_macos_keychain_secret`] inside `tokio::task::spawn_blocking`.
 pub fn resolve_cloud_api_key(
     config: &CloudConfig,
     api_key_override: Option<&str>,
@@ -239,6 +243,9 @@ where
 ///
 /// Returns `None` safely if the service is missing, keychain is locked/sandboxed,
 /// or the lookup exceeds a short non-blocking timeout.
+///
+/// **Async callers:** this performs blocking subprocess I/O; check [`resolve_cloud_api_key_fast`]
+/// first and invoke this helper inside `tokio::task::spawn_blocking`.
 #[cfg(target_os = "macos")]
 pub fn lookup_macos_keychain_secret(service: &str) -> Option<String> {
     lookup_macos_keychain_secret_with_bin(
@@ -386,6 +393,8 @@ pub struct PolicyConfig {
     pub vault_profile: String,
     pub allow_non_commercial_models: bool,
     pub allow_agent_trust_elevation: bool,
+    #[serde(default)]
+    pub mcp_ingest_allowed_roots: Vec<PathBuf>,
 }
 
 impl Default for PolicyConfig {
@@ -395,7 +404,53 @@ impl Default for PolicyConfig {
             vault_profile: "commercial".to_string(),
             allow_non_commercial_models: false,
             allow_agent_trust_elevation: false,
+            mcp_ingest_allowed_roots: Vec::new(),
         }
+    }
+}
+
+impl PolicyConfig {
+    /// Validate a host `source_path` passed to MCP `kb_ingest` against
+    /// `policy.mcp_ingest_allowed_roots`.
+    ///
+    /// Fails closed when `mcp_ingest_allowed_roots` is empty (default), when `src_path`
+    /// cannot be canonicalized or is not a regular file, or when its canonical target lies
+    /// outside all valid (non-filesystem-root) allowlisted directories.
+    pub fn validate_mcp_ingest_source_path(&self, src_path: &Path) -> KbResult<PathBuf> {
+        if self.mcp_ingest_allowed_roots.is_empty() {
+            return Err(KbError::PrivacyBlocked {
+                reason: "MCP kb_ingest with host source_path is disabled by default; pass inline `content` or configure `policy.mcp_ingest_allowed_roots` in kb.toml".into(),
+            });
+        }
+
+        let canon_src = std::fs::canonicalize(src_path).map_err(|_| KbError::InvalidPath {
+            path: src_path.display().to_string(),
+        })?;
+        if !canon_src.is_file() {
+            return Err(KbError::InvalidPath {
+                path: src_path.display().to_string(),
+            });
+        }
+
+        for root in &self.mcp_ingest_allowed_roots {
+            let Ok(canon_root) = std::fs::canonicalize(root) else {
+                continue;
+            };
+            // Never permit filesystem root `/` to accidentally expose the entire host.
+            if canon_root.parent().is_none() {
+                continue;
+            }
+            if canon_src.starts_with(&canon_root) {
+                return Ok(canon_src);
+            }
+        }
+
+        Err(KbError::PrivacyBlocked {
+            reason: format!(
+                "source_path `{}` is outside configured policy.mcp_ingest_allowed_roots",
+                src_path.display()
+            ),
+        })
     }
 }
 
@@ -616,11 +671,23 @@ impl KbConfig {
             }
         }
 
-        let fence = LocalOnlyPrivacyFence::load_or_default(&self.local_only_ignore_path());
+        let fence =
+            LocalOnlyPrivacyFence::load_for_vault(&self.vault_root, &self.local_only_ignore_path());
         for inv in fence.invalid_patterns() {
             warnings.push(format!(
                 "local_only.ignore fail-closed active (all cloud egress blocked): {inv}"
             ));
+        }
+
+        for root in &self.policy.mcp_ingest_allowed_roots {
+            if let Ok(canon_root) = std::fs::canonicalize(root)
+                && canon_root.parent().is_none()
+            {
+                warnings.push(format!(
+                    "policy.mcp_ingest_allowed_roots contains filesystem root `{}` (ignored for safety)",
+                    root.display()
+                ));
+            }
         }
 
         if self.writer.allow_state_c_fallback {
@@ -902,5 +969,111 @@ mod tests {
         let mut cfg = KbConfig::default();
         cfg.cloud.api_key_keychain_service = Some("-s".into());
         assert!(cfg.validate_policy().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_ingest_source_path_allowlist_fails_closed_by_default_and_enforces_canonical_roots() {
+        use std::os::unix::fs::symlink;
+
+        let allowed_dir = tempfile::TempDir::new().unwrap();
+        let outside_dir = tempfile::TempDir::new().unwrap();
+        let allowed_file = allowed_dir.path().join("paper.md");
+        let outside_file = outside_dir.path().join("secret.md");
+        std::fs::write(&allowed_file, "# Paper").unwrap();
+        std::fs::write(&outside_file, "# Secret").unwrap();
+
+        let escape_link = allowed_dir.path().join("escape.md");
+        symlink(&outside_file, &escape_link).unwrap();
+        let dangling_link = allowed_dir.path().join("dangling.md");
+        symlink(outside_dir.path().join("missing.md"), &dangling_link).unwrap();
+
+        // 1. Default policy fails closed (disabled by default)
+        let default_policy = PolicyConfig::default();
+        assert!(default_policy.mcp_ingest_allowed_roots.is_empty());
+        let err = default_policy
+            .validate_mcp_ingest_source_path(&allowed_file)
+            .unwrap_err();
+        assert_eq!(err.code(), "POLICY_PRIVACY_BLOCKED");
+
+        // 2. Allowlisted root permits files inside it and returns canonical path
+        let policy = PolicyConfig {
+            mcp_ingest_allowed_roots: vec![
+                allowed_dir.path().join("nonexistent-root"),
+                allowed_dir.path().to_path_buf(),
+            ],
+            ..Default::default()
+        };
+        let canon_expected = std::fs::canonicalize(&allowed_file).unwrap();
+        assert_eq!(
+            policy
+                .validate_mcp_ingest_source_path(&allowed_file)
+                .unwrap(),
+            canon_expected
+        );
+
+        // 3. Rejects files outside allowlist and symlinks escaping allowlist
+        assert_eq!(
+            policy
+                .validate_mcp_ingest_source_path(&outside_file)
+                .unwrap_err()
+                .code(),
+            "POLICY_PRIVACY_BLOCKED"
+        );
+        assert_eq!(
+            policy
+                .validate_mcp_ingest_source_path(&escape_link)
+                .unwrap_err()
+                .code(),
+            "POLICY_PRIVACY_BLOCKED"
+        );
+
+        // 4. Rejects dangling symlinks, missing files, and directories
+        assert!(
+            policy
+                .validate_mcp_ingest_source_path(&dangling_link)
+                .is_err()
+        );
+        assert!(
+            policy
+                .validate_mcp_ingest_source_path(&allowed_dir.path().join("missing.md"))
+                .is_err()
+        );
+        assert!(
+            policy
+                .validate_mcp_ingest_source_path(allowed_dir.path())
+                .is_err()
+        );
+
+        // 5. Rejects filesystem root `/` as an allowlist root AND warns in verify_policy_report
+        let mut cfg = KbConfig {
+            vault_root: allowed_dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        cfg.policy.mcp_ingest_allowed_roots = vec![PathBuf::from("/")];
+        assert_eq!(
+            cfg.policy
+                .validate_mcp_ingest_source_path(&allowed_file)
+                .unwrap_err()
+                .code(),
+            "POLICY_PRIVACY_BLOCKED"
+        );
+        let report = cfg.verify_policy_report();
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("mcp_ingest_allowed_roots") && w.contains('/')),
+            "expected warning about filesystem root in mcp_ingest_allowed_roots, got: {:?}",
+            report.warnings
+        );
+
+        // 6. Verify root crate exports for fast API key & keychain service validator
+        assert!(crate::is_valid_keychain_service_name("kb-gemini-api-key"));
+        assert!(!crate::is_valid_keychain_service_name("-bad"));
+        assert_eq!(
+            crate::resolve_cloud_api_key_fast(&CloudConfig::default(), Some("  fast-key ")),
+            Some("fast-key".to_string())
+        );
     }
 }

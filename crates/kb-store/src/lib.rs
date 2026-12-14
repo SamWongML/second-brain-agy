@@ -9,8 +9,9 @@ pub mod writer;
 pub use cast::{CastOutput, CodeLanguage, parse_code_cast};
 pub use git::{CochangeEdge, is_git_operation_locked, mine_git_cochange_edges, resolve_git_dir};
 pub use graph::{
-    CsrEdge, DeltaOverlay, EdgeKind, ExpandedEdge, FrozenCsr, GraphEdgeInput, GraphExpansionResult,
-    GraphSnapshot, LiveGraph, NodeId, NodeKind, NodeMeta,
+    CsrEdge, DEFAULT_EXPAND_MAX_EDGES, DEFAULT_EXPAND_MAX_NODES, DeltaOverlay, EdgeKind,
+    ExpandOptions, ExpandedEdge, FrozenCsr, GraphEdgeInput, GraphExpansionResult, GraphSnapshot,
+    LiveGraph, NodeId, NodeKind, NodeMeta,
 };
 pub use store::{
     DocumentBundle, RetrievalStore, ScoredChunk, ScoredTriple, SearchFilter, SqliteRetrievalStore,

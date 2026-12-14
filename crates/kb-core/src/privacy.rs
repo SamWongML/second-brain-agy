@@ -172,8 +172,9 @@ impl LocalOnlyPrivacyFence {
     /// - unreadable/malformed `.kb/local_only.ignore` (`fail_closed_all`)
     /// - empty/unknown paths or `..` traversal paths
     /// - any path matching `.kb/local_only.ignore` or built-in secret defaults
-    /// - when `vault_root` is attached, any in-vault symlink whose canonical target is fenced
-    ///   OR escapes `vault_root` (or is broken/unresolvable).
+    /// - when `vault_root` is attached, any in-vault symlink whose canonical target is fenced,
+    ///   targets internal `.git`/`.obsidian`/`.kb` directories or `vault_root` itself,
+    ///   escapes `vault_root`, or is broken/unresolvable.
     pub fn is_local_only(&self, rel_path: &str) -> bool {
         if self.fail_closed_all {
             return true;
@@ -186,25 +187,14 @@ impl LocalOnlyPrivacyFence {
             return true;
         }
         if let Some(ref canon_root) = self.canonical_vault_root {
-            let candidate_abs = canon_root.join(&norm);
-            if std::fs::symlink_metadata(&candidate_abs).is_ok() {
-                let Ok(canon_target) = std::fs::canonicalize(&candidate_abs) else {
-                    // Broken or unreadable symlink -> fail closed!
-                    return true;
-                };
-                let Ok(target_rel) = canon_target.strip_prefix(canon_root) else {
-                    // Symlink escapes vault root -> fail closed!
-                    return true;
-                };
-                let target_str = target_rel.to_string_lossy();
-                match normalize_path_for_fence(&target_str) {
-                    FencePath::Empty | FencePath::Traversal => return true,
-                    FencePath::Valid(target_norm) => {
-                        if self.matcher.is_match(&target_norm) {
-                            return true;
-                        }
-                    }
-                }
+            let Ok((_, target_norm)) = crate::tokens::resolve_canonical_in_vault(canon_root, &norm)
+            else {
+                // Broken/unresolvable symlink, vault escape, self-root, or internal
+                // `.git`/`.obsidian`/`.kb` target -> fail closed!
+                return true;
+            };
+            if self.matcher.is_match(&target_norm) {
+                return true;
             }
         }
         false
@@ -584,6 +574,114 @@ mod tests {
         assert!(
             fence.is_external_source_local_only(&ext_link),
             "external symlink targeting secrets/prod.md MUST be fenced"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_ancestor_dirs_fence_nonexistent_targets_and_escapes() {
+        use std::os::unix::fs::symlink;
+
+        let vault = tempfile::TempDir::new().unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(vault.path().join("secrets")).unwrap();
+        std::fs::create_dir_all(vault.path().join("wiki")).unwrap();
+        std::fs::create_dir_all(vault.path().join("public_dir")).unwrap();
+
+        symlink(
+            vault.path().join("secrets"),
+            vault.path().join("wiki/link_secrets"),
+        )
+        .unwrap();
+        symlink(outside.path(), vault.path().join("wiki/link_outside")).unwrap();
+        symlink(
+            outside.path().join("does_not_exist"),
+            vault.path().join("wiki/dangling_dir"),
+        )
+        .unwrap();
+        symlink(
+            vault.path().join("public_dir"),
+            vault.path().join("wiki/link_public"),
+        )
+        .unwrap();
+
+        let fence = LocalOnlyPrivacyFence::builtin_defaults().with_vault_root(vault.path());
+
+        assert!(
+            fence.is_local_only("wiki/link_secrets/new.md"),
+            "non-existent file under symlink to secrets/ MUST be fenced"
+        );
+        assert!(
+            fence.is_local_only("wiki/link_secrets/nested/deep/new.md"),
+            "nested non-existent file under symlink to secrets/ MUST be fenced"
+        );
+        assert!(
+            fence.is_local_only("wiki/link_outside/new.md"),
+            "non-existent file under escaping symlink dir MUST fail closed"
+        );
+        assert!(
+            fence.is_local_only("wiki/dangling_dir/new.md"),
+            "non-existent file under dangling symlink dir MUST fail closed"
+        );
+        assert!(
+            !fence.is_local_only("wiki/link_public/new.md"),
+            "non-existent file under valid public symlink dir should remain Standard"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_targeting_internal_vault_dirs_or_self_root_fail_closed_as_local_only() {
+        use std::os::unix::fs::symlink;
+
+        let vault = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(vault.path().join("wiki")).unwrap();
+        std::fs::create_dir_all(vault.path().join(".git")).unwrap();
+        std::fs::create_dir_all(vault.path().join(".kb")).unwrap();
+        std::fs::create_dir_all(vault.path().join(".obsidian")).unwrap();
+        std::fs::write(vault.path().join(".git/config"), "[core]\n").unwrap();
+        std::fs::write(vault.path().join(".kb/index.db"), "sqlite").unwrap();
+        std::fs::write(vault.path().join(".obsidian/app.json"), "{}").unwrap();
+        std::fs::write(vault.path().join("wiki/public.md"), "ok").unwrap();
+
+        symlink(
+            vault.path().join(".git/config"),
+            vault.path().join("wiki/git-link.md"),
+        )
+        .unwrap();
+        symlink(
+            vault.path().join(".kb/index.db"),
+            vault.path().join("wiki/kb-link.md"),
+        )
+        .unwrap();
+        symlink(
+            vault.path().join(".obsidian/app.json"),
+            vault.path().join("wiki/obsidian-link.md"),
+        )
+        .unwrap();
+        symlink(vault.path().join(".git"), vault.path().join("wiki/git-dir")).unwrap();
+        symlink(vault.path().join(".kb"), vault.path().join("wiki/kb-dir")).unwrap();
+        symlink(vault.path(), vault.path().join("wiki/self-root")).unwrap();
+
+        let fence = LocalOnlyPrivacyFence::builtin_defaults().with_vault_root(vault.path());
+
+        for fenced in [
+            "wiki/git-link.md",
+            "wiki/kb-link.md",
+            "wiki/obsidian-link.md",
+            "wiki/git-dir/new_hook",
+            "wiki/kb-dir/new.db",
+            "wiki/self-root",
+        ] {
+            assert!(
+                fence.is_local_only(fenced),
+                "expected symlink path `{fenced}` to fail closed as local_only"
+            );
+        }
+
+        assert!(
+            !fence.is_local_only("wiki/public.md"),
+            "normal public note should remain Standard"
         );
     }
 }
