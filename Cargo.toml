@@ -18,9 +18,15 @@ license = "Apache-2.0"
 [workspace.dependencies]
 anyhow = "1.0.102"
 arc-swap = "1.9.0"
+# Arrow crates kept strictly lockstep with lancedb 0.41.0 (MSRV 1.94); ONLY kb-store may depend on them (Guardrail #3).
+arrow-array = "58.0.0"
+arrow-schema = "58.0.0"
+axum = { version = "0.8.9", features = ["http1", "http2", "json", "tokio"] }
+candle-core = "0.11.0"
 chrono = { version = "0.4.44", features = ["serde"] }
 clap = { version = "4.6.0", features = ["derive", "env"] }
 dashmap = "6.1.0"
+fastembed = { version = "7.8.2", default-features = false, features = ["qwen3-text", "hf-hub-rustls-tls", "fancy-regex"] }
 futures = "0.3.32"
 futures-util = "0.3.32"
 globset = "0.4.18"
@@ -28,15 +34,21 @@ hex = "0.4.3"
 http = "1.4.0"
 httparse = "1.10.1"
 ignore = "0.4.25"
+# lancedb 0.41.0 is the latest release with rust-version 1.94.0 (0.42.x requires rustc 1.95.0); ONLY kb-store may depend on it.
+lancedb = { version = "0.41.0", default-features = false }
 libc = "0.2.184"
 notify = "7.0.0"
 parking_lot = "0.12.5"
 percent-encoding = "2.3.2"
 pulldown-cmark = { version = "0.13.3", default-features = false }
+r2d2 = "0.8.10"
+r2d2_sqlite = "0.25.0"
 regex = "1.12.3"
 reqwest = { version = "0.13.2", default-features = false, features = ["json", "http2", "rustls", "charset"] }
+rmcp = { version = "3.13.0", features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
 rusqlite = { version = "0.32.1", features = ["bundled", "modern_sqlite", "load_extension"] }
 schemars = "1.2.1"
+semver = "1.0.28"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 serde_yaml_bw = "2.5.1"

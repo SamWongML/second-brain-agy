@@ -51,7 +51,12 @@ pub enum DocType {
     #[default]
     Note,
     Adr,
+    Rfc,
+    Guideline,
     Spec,
+    Postmortem,
+    Runbook,
+    Reference,
     Source,
     Moc,
     Proposal,
@@ -62,12 +67,310 @@ impl DocType {
         match self {
             Self::Note => "note",
             Self::Adr => "adr",
+            Self::Rfc => "rfc",
+            Self::Guideline => "guideline",
             Self::Spec => "spec",
+            Self::Postmortem => "postmortem",
+            Self::Runbook => "runbook",
+            Self::Reference => "reference",
             Self::Source => "source",
             Self::Moc => "moc",
             Self::Proposal => "proposal",
         }
     }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "adr" => Self::Adr,
+            "rfc" => Self::Rfc,
+            "guideline" | "policy" | "standard" => Self::Guideline,
+            "spec" | "architecture_spec" => Self::Spec,
+            "postmortem" | "incident" => Self::Postmortem,
+            "runbook" | "playbook" => Self::Runbook,
+            "reference" | "doc" | "docs" => Self::Reference,
+            "source" => Self::Source,
+            "moc" => Self::Moc,
+            "proposal" => Self::Proposal,
+            _ => Self::Note,
+        }
+    }
+}
+
+/// Authority hierarchy used for retrieval priors, `kb://standards/hot-core`, and `authority_min` filtering.
+///
+/// Ordered strictly from lowest (`Scratch`) to highest (`CanonicalStandard`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthorityTier {
+    #[default]
+    Scratch,
+    ExternalDoc,
+    OperationalMemory,
+    ArchitectureSpec,
+    DecisionRecord,
+    CanonicalStandard,
+}
+
+impl AuthorityTier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Scratch => "scratch",
+            Self::ExternalDoc => "external_doc",
+            Self::OperationalMemory => "operational_memory",
+            Self::ArchitectureSpec => "architecture_spec",
+            Self::DecisionRecord => "decision_record",
+            Self::CanonicalStandard => "canonical_standard",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "canonical_standard" | "canonical-standard" | "standard" => Self::CanonicalStandard,
+            "decision_record" | "decision-record" | "adr" => Self::DecisionRecord,
+            "architecture_spec" | "architecture-spec" | "spec" | "rfc" => Self::ArchitectureSpec,
+            "operational_memory" | "operational-memory" | "postmortem" | "runbook" => {
+                Self::OperationalMemory
+            }
+            "external_doc" | "external-doc" | "reference" | "source" => Self::ExternalDoc,
+            _ => Self::Scratch,
+        }
+    }
+
+    /// Infer a default authority tier from document type, trust tier, and pinned status.
+    pub fn infer(doc_type: &str, trust_tier: TrustTier, pinned: bool) -> Self {
+        if trust_tier == TrustTier::UntrustedExternal {
+            return Self::ExternalDoc;
+        }
+        if pinned {
+            return Self::CanonicalStandard;
+        }
+        match DocType::parse(doc_type) {
+            DocType::Guideline => Self::CanonicalStandard,
+            DocType::Adr => Self::DecisionRecord,
+            DocType::Rfc | DocType::Spec => Self::ArchitectureSpec,
+            DocType::Postmortem | DocType::Runbook => Self::OperationalMemory,
+            DocType::Reference | DocType::Source => Self::ExternalDoc,
+            DocType::Note | DocType::Moc | DocType::Proposal => Self::Scratch,
+        }
+    }
+
+    /// Small deterministic ranking prior boost applied in retrieval Stage 3.
+    pub fn prior_boost(&self) -> f32 {
+        match self {
+            Self::CanonicalStandard => 0.08,
+            Self::DecisionRecord => 0.05,
+            Self::ArchitectureSpec => 0.03,
+            Self::OperationalMemory => 0.02,
+            Self::ExternalDoc => 0.0,
+            Self::Scratch => -0.01,
+        }
+    }
+}
+
+/// Calibrated CRAG (Corrective RAG) retrieval confidence verdict.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CragVerdict {
+    #[default]
+    None,
+    Low,
+    Medium,
+    High,
+}
+
+impl CragVerdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+            Self::None => "none",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "high" => Self::High,
+            "medium" => Self::Medium,
+            "low" => Self::Low,
+            _ => Self::None,
+        }
+    }
+
+    pub fn is_weak(self) -> bool {
+        matches!(self, Self::Low | Self::None)
+    }
+}
+
+/// Integer-packed inclusive semver bounds (`major * 1_000_000 + minor * 1_000 + patch`)
+/// used as a sound superset pre-filter in LanceDB / DataFusion SQL `WHERE` clauses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct VersionBounds {
+    pub version_min_num: i64,
+    pub version_max_num: i64,
+}
+
+impl VersionBounds {
+    pub const fn new(version_min_num: i64, version_max_num: i64) -> Self {
+        Self {
+            version_min_num,
+            version_max_num,
+        }
+    }
+
+    pub const fn unbounded() -> Self {
+        Self {
+            version_min_num: 0,
+            version_max_num: i64::MAX,
+        }
+    }
+
+    pub const fn contains(&self, version_num: i64) -> bool {
+        self.version_min_num <= version_num && version_num <= self.version_max_num
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.version_min_num > self.version_max_num
+    }
+}
+
+/// Domain-agnostic document taxonomy & semver metadata attached to catalog records and search rows.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocTaxonomy {
+    pub doc_type: String,
+    pub authority_tier: AuthorityTier,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version_range: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version_bounds: Option<VersionBounds>,
+}
+
+/// Target LanceDB table family referenced by a standalone `lance_outbox` row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxTableKind {
+    ChunksFts,
+    ChunksVec,
+    ClaimsVec,
+    VisualPages,
+}
+
+impl OutboxTableKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ChunksFts => "chunks_fts",
+            Self::ChunksVec => "chunks_vec",
+            Self::ClaimsVec => "claims_vec",
+            Self::VisualPages => "visual_pages",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "chunks_fts" => Some(Self::ChunksFts),
+            "chunks_vec" => Some(Self::ChunksVec),
+            "claims_vec" => Some(Self::ClaimsVec),
+            "visual_pages" => Some(Self::VisualPages),
+            _ => None,
+        }
+    }
+}
+
+/// Idempotent mutation operation recorded inside SQLite WAL `lance_outbox`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxOp {
+    Upsert,
+    Delete,
+    UpdatePrivacy,
+}
+
+impl OutboxOp {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Upsert => "upsert",
+            Self::Delete => "delete",
+            Self::UpdatePrivacy => "update_privacy",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "upsert" => Some(Self::Upsert),
+            "delete" => Some(Self::Delete),
+            "update_privacy" => Some(Self::UpdatePrivacy),
+            _ => None,
+        }
+    }
+}
+
+/// Standalone non-cascading transactional outbox entry synchronizing SQLite WAL → Embedded LanceDB.
+///
+/// `chunk_hash` is verified against `chunks_manifest.chunk_hash` before embedding/upserting so
+/// superseded edits from rapid file saves are safely skipped (Guardrail #1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanceOutboxEntry {
+    pub outbox_id: i64,
+    pub table_kind: OutboxTableKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding_space_id: Option<String>,
+    pub target_id: String,
+    pub doc_id: String,
+    pub op: OutboxOp,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunk_hash: Option<String>,
+    pub enqueued_at: i64,
+    pub attempts: u32,
+}
+
+/// Classification of pre-materialized conflicts stored in `temporal_conflicts_cache`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TemporalConflictKind {
+    ActiveSupersedesActive,
+    OverlappingVersionPolicy,
+    DetectedContradiction,
+}
+
+impl TemporalConflictKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ActiveSupersedesActive => "active_supersedes_active",
+            Self::OverlappingVersionPolicy => "overlapping_version_policy",
+            Self::DetectedContradiction => "detected_contradiction",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "active_supersedes_active" => Some(Self::ActiveSupersedesActive),
+            "overlapping_version_policy" => Some(Self::OverlappingVersionPolicy),
+            "detected_contradiction" => Some(Self::DetectedContradiction),
+            _ => None,
+        }
+    }
+}
+
+/// Pre-materialized conflict entry cached in SQLite `temporal_conflicts_cache` for O(1) query-time lookup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedTemporalConflict {
+    pub conflict_id: String,
+    pub doc_a_id: String,
+    pub doc_b_id: String,
+    pub conflict_kind: TemporalConflictKind,
+    pub summary: String,
+    pub privacy_scope: PrivacyLevel,
+    pub detected_at: i64,
 }
 
 /// Lifecycle status of a vault document.
@@ -242,6 +545,37 @@ impl Frontmatter {
 
     pub fn valid_until_epoch(&self) -> Option<i64> {
         self.valid_until.as_deref().and_then(parse_date_to_epoch)
+    }
+
+    pub fn effective_authority_tier(&self, rel_path: &str) -> AuthorityTier {
+        let doc_type = self.doc_type.as_deref().unwrap_or("note");
+        AuthorityTier::infer(doc_type, self.effective_trust(rel_path), self.is_pinned())
+    }
+
+    /// Derive normalized document taxonomy and integer-packed semver bounds (when `version_range` parses cleanly).
+    pub fn taxonomy(&self, rel_path: &str) -> DocTaxonomy {
+        let version_bounds = self
+            .version_range
+            .as_deref()
+            .and_then(|raw| crate::taxonomy::version_range_bounds(raw).ok());
+        DocTaxonomy {
+            doc_type: self.doc_type.clone().unwrap_or_else(|| "note".to_string()),
+            authority_tier: self.effective_authority_tier(rel_path),
+            domain: self
+                .domain
+                .as_deref()
+                .and_then(crate::taxonomy::normalize_taxonomy_slug),
+            scope: self
+                .scope
+                .as_deref()
+                .and_then(crate::taxonomy::normalize_taxonomy_slug),
+            library: self
+                .library
+                .as_deref()
+                .and_then(crate::taxonomy::normalize_taxonomy_slug),
+            version_range: self.version_range.clone(),
+            version_bounds,
+        }
     }
 }
 
@@ -444,6 +778,37 @@ pub struct DocumentRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+impl DocumentRecord {
+    pub fn effective_authority_tier(&self) -> AuthorityTier {
+        AuthorityTier::infer(&self.doc_type, self.trust_tier, self.pinned)
+    }
+
+    pub fn taxonomy(&self) -> DocTaxonomy {
+        let version_bounds = self
+            .version_range
+            .as_deref()
+            .and_then(|raw| crate::taxonomy::version_range_bounds(raw).ok());
+        DocTaxonomy {
+            doc_type: self.doc_type.clone(),
+            authority_tier: self.effective_authority_tier(),
+            domain: self
+                .domain
+                .as_deref()
+                .and_then(crate::taxonomy::normalize_taxonomy_slug),
+            scope: self
+                .scope
+                .as_deref()
+                .and_then(crate::taxonomy::normalize_taxonomy_slug),
+            library: self
+                .library
+                .as_deref()
+                .and_then(crate::taxonomy::normalize_taxonomy_slug),
+            version_range: self.version_range.clone(),
+            version_bounds,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChunkRecord {
     pub chunk_id: String,
@@ -639,6 +1004,94 @@ mod tests {
         assert_eq!(
             fm_explicit_status.effective_status("PROPOSED/draft.md"),
             DocStatus::Active
+        );
+    }
+
+    #[test]
+    fn phase1_types_ordering_serde_and_taxonomy_derivation() {
+        assert!(AuthorityTier::Scratch < AuthorityTier::ExternalDoc);
+        assert!(AuthorityTier::ExternalDoc < AuthorityTier::OperationalMemory);
+        assert!(AuthorityTier::OperationalMemory < AuthorityTier::ArchitectureSpec);
+        assert!(AuthorityTier::ArchitectureSpec < AuthorityTier::DecisionRecord);
+        assert!(AuthorityTier::DecisionRecord < AuthorityTier::CanonicalStandard);
+
+        assert_eq!(
+            AuthorityTier::infer("adr", TrustTier::TrustedLocal, false),
+            AuthorityTier::DecisionRecord
+        );
+        assert_eq!(
+            AuthorityTier::infer("note", TrustTier::TrustedLocal, true),
+            AuthorityTier::CanonicalStandard
+        );
+        assert_eq!(
+            AuthorityTier::infer("adr", TrustTier::UntrustedExternal, true),
+            AuthorityTier::ExternalDoc
+        );
+
+        assert!(CragVerdict::None < CragVerdict::Low);
+        assert!(CragVerdict::Low < CragVerdict::Medium);
+        assert!(CragVerdict::Medium < CragVerdict::High);
+        assert!(CragVerdict::None.is_weak());
+        assert!(CragVerdict::Low.is_weak());
+        assert!(!CragVerdict::Medium.is_weak());
+        assert!(!CragVerdict::High.is_weak());
+
+        let outbox = LanceOutboxEntry {
+            outbox_id: 42,
+            table_kind: OutboxTableKind::ChunksVec,
+            embedding_space_id: Some("qwen3_06b_mrl512".into()),
+            target_id: "chunk-1".into(),
+            doc_id: "doc-1".into(),
+            op: OutboxOp::Upsert,
+            chunk_hash: Some("deadbeef".into()),
+            enqueued_at: 1_700_000_000,
+            attempts: 0,
+        };
+        let encoded = serde_json::to_string(&outbox).unwrap();
+        let decoded: LanceOutboxEntry = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, outbox);
+        assert_eq!(
+            OutboxTableKind::parse("chunks_fts"),
+            Some(OutboxTableKind::ChunksFts)
+        );
+        assert_eq!(
+            OutboxOp::parse("update_privacy"),
+            Some(OutboxOp::UpdatePrivacy)
+        );
+
+        let conflict = CachedTemporalConflict {
+            conflict_id: "c-1".into(),
+            doc_a_id: "doc-a".into(),
+            doc_b_id: "doc-b".into(),
+            conflict_kind: TemporalConflictKind::ActiveSupersedesActive,
+            summary: "ADR-02 supersedes active ADR-01".into(),
+            privacy_scope: PrivacyLevel::Standard,
+            detected_at: 1_700_000_123,
+        };
+        let c_json = serde_json::to_string(&conflict).unwrap();
+        let c_dec: CachedTemporalConflict = serde_json::from_str(&c_json).unwrap();
+        assert_eq!(c_dec, conflict);
+        assert_eq!(
+            TemporalConflictKind::parse("overlapping_version_policy"),
+            Some(TemporalConflictKind::OverlappingVersionPolicy)
+        );
+
+        let fm = Frontmatter {
+            doc_type: Some("adr".into()),
+            domain: Some(" Payments ".into()),
+            scope: Some("Backend".into()),
+            library: Some("RMCP".into()),
+            version_range: Some("3.x".into()),
+            ..Default::default()
+        };
+        let tax = fm.taxonomy("wiki/adr-001.md");
+        assert_eq!(tax.authority_tier, AuthorityTier::DecisionRecord);
+        assert_eq!(tax.domain.as_deref(), Some("payments"));
+        assert_eq!(tax.scope.as_deref(), Some("backend"));
+        assert_eq!(tax.library.as_deref(), Some("rmcp"));
+        assert_eq!(
+            tax.version_bounds,
+            Some(VersionBounds::new(3_000_000, 3_999_999))
         );
     }
 }
