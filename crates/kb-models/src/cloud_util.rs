@@ -1,10 +1,10 @@
-//! Shared internal cloud privacy-fence and non-blocking API key helpers for `kb-models`.
+//! Shared internal privacy-fence and non-blocking API key resolution helpers for `kb-models`.
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use kb_core::{
-    CloudConfig, LocalOnlyPrivacyFence, lookup_macos_keychain_secret, resolve_cloud_api_key_fast,
+    LocalOnlyPrivacyFence, TierCConfig, lookup_macos_keychain_secret, resolve_voyage_api_key_fast,
 };
 
 pub(crate) fn infer_vault_root_from_ignore_path(path: &Path) -> Option<PathBuf> {
@@ -40,11 +40,13 @@ pub(crate) fn load_effective_privacy_fence<'a>(
     }
 }
 
-pub(crate) async fn resolve_cloud_api_key_async(
-    config: &CloudConfig,
+/// Resolve Voyage AI API key without blocking async executors: checks in-memory override and
+/// environment variable first, only offloading macOS Keychain lookup to `spawn_blocking`.
+pub(crate) async fn resolve_voyage_api_key_async(
+    config: &TierCConfig,
     api_key_override: Option<&str>,
 ) -> Option<String> {
-    if let Some(key) = resolve_cloud_api_key_fast(config, api_key_override) {
+    if let Some(key) = resolve_voyage_api_key_fast(config, api_key_override) {
         return Some(key);
     }
     let service = config

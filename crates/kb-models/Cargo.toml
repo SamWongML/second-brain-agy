@@ -10,7 +10,9 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+candle-core.workspace = true
 chrono.workspace = true
+fastembed.workspace = true
 futures.workspace = true
 hex.workspace = true
 kb-core.workspace = true
@@ -24,10 +26,15 @@ serde_yaml_bw.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 url.workspace = true
 
+# Guardrail #2: Enable macOS Metal GPU acceleration cleanly via fastembed's native `metal` feature
+# (`metal` -> `qwen3`, `candle-core/metal`, `candle-nn/metal`, `candle-metal-kernels`).
+[target.'cfg(target_os = "macos")'.dependencies]
+fastembed = { workspace = true, features = ["metal"] }
+
 [dev-dependencies]
-http.workspace = true
-httparse.workspace = true
+axum.workspace = true
 tempfile.workspace = true
