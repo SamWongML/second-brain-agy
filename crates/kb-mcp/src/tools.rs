@@ -77,6 +77,19 @@ pub enum KbAuthorityTierArg {
     CanonicalStandard,
 }
 
+impl KbAuthorityTierArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Scratch => "scratch",
+            Self::ExternalDoc => "external_doc",
+            Self::OperationalMemory => "operational_memory",
+            Self::ArchitectureSpec => "architecture_spec",
+            Self::DecisionRecord => "decision_record",
+            Self::CanonicalStandard => "canonical_standard",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct KbQueryArgs {
@@ -118,7 +131,7 @@ pub struct KbQueryArgs {
     pub tags: Option<Vec<String>>,
     /// Include staged `proposed/` notes (default false).
     pub include_proposed: Option<bool>,
-    /// Include deprecated or superseded notes with warning banners (default true unless explicitly false).
+    /// Include deprecated or superseded notes with warning banners (default false).
     pub include_deprecated: Option<bool>,
     /// Force local-only retrieval with zero cloud egress (default false; MCP callers still NEVER receive `local_only` private documents).
     pub local_only: Option<bool>,
@@ -590,6 +603,41 @@ pub async fn dispatch_tool_call(
     }
 }
 
+pub(crate) fn build_query_request(
+    parsed: KbQueryArgs,
+) -> KbResult<(QueryRequest, bool, Option<usize>)> {
+    if let Some(expand_top) = parsed.expand_top
+        && expand_top > 2
+    {
+        return Err(KbError::BadRequest(
+            "`expand_top` must be between 0 and 2".into(),
+        ));
+    }
+    let include_deprecated = parsed.include_deprecated.unwrap_or(false);
+    let expand_top = parsed.expand_top;
+    let version_range = parsed.version_range.or(parsed.version);
+    let req = QueryRequest {
+        query: parsed.query,
+        subqueries: parsed.subqueries.unwrap_or_default(),
+        mode: parsed.mode.map(Into::into).unwrap_or(QueryMode::Auto),
+        max_hops: parsed.max_hops.unwrap_or(2),
+        limit: parsed.limit.unwrap_or(8),
+        token_budget: parsed.token_budget.unwrap_or(2500),
+        trust_filter: parsed.trust_filter.map(|t| t.as_str().to_string()),
+        as_of: parsed.as_of,
+        domain: parsed.domain,
+        scope: parsed.scope,
+        library: parsed.library,
+        version_range,
+        doc_types: parsed.doc_types.unwrap_or_default(),
+        authority_min: parsed.authority_min.map(|a| a.as_str().to_string()),
+        tags: parsed.tags.unwrap_or_default(),
+        include_proposed: parsed.include_proposed.unwrap_or(false),
+        local_only: parsed.local_only.unwrap_or(false),
+    };
+    Ok((req, include_deprecated, expand_top))
+}
+
 async fn execute_known_tool(
     engine: &Arc<BrainEngine>,
     tool_name: &str,
@@ -599,39 +647,15 @@ async fn execute_known_tool(
         "kb_query" => {
             let parsed: KbQueryArgs =
                 serde_json::from_value(args).map_err(|e| KbError::BadRequest(e.to_string()))?;
-            if let Some(expand_top) = parsed.expand_top
-                && expand_top > 2
-            {
-                return Err(KbError::BadRequest(
-                    "`expand_top` must be between 0 and 2".into(),
-                ));
-            }
-            let version_range = parsed.version_range.or(parsed.version);
-            let req = QueryRequest {
-                query: parsed.query,
-                subqueries: parsed.subqueries.unwrap_or_default(),
-                mode: parsed.mode.map(Into::into).unwrap_or(QueryMode::Auto),
-                max_hops: parsed.max_hops.unwrap_or(2),
-                limit: parsed.limit.unwrap_or(8),
-                token_budget: parsed.token_budget.unwrap_or(2500),
-                trust_filter: parsed.trust_filter.map(|t| t.as_str().to_string()),
-                as_of: parsed.as_of,
-                domain: parsed.domain,
-                scope: parsed.scope,
-                library: parsed.library,
-                version_range,
-                tags: parsed.tags.unwrap_or_default(),
-                include_proposed: parsed.include_proposed.unwrap_or(false),
-                local_only: parsed.local_only.unwrap_or(false),
-            };
+            let (req, include_deprecated, expand_top) = build_query_request(parsed)?;
             // STRICT FAIL-CLOSED PRIVACY: MCP tool calls ALWAYS execute under `CallerContext::McpAgent`!
             let mut resp = engine.kb_query(&req, CallerContext::McpAgent).await?;
 
-            if parsed.include_deprecated == Some(false) {
+            if !include_deprecated {
                 resp.hits
                     .retain(|h| h.status != "deprecated" && h.status != "superseded");
             }
-            if let Some(expand_top) = parsed.expand_top {
+            if let Some(expand_top) = expand_top {
                 for (idx, hit) in resp.hits.iter_mut().enumerate() {
                     if idx >= expand_top && hit.disclosure_level == "L2" {
                         hit.disclosure_level = "L0".to_string();

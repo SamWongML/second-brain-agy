@@ -202,12 +202,22 @@ async fn test_1_union_free_schema_gate_unit_and_live_http() {
         "version",
         "expand_top",
         "authority_min",
+        "doc_types",
+        "include_deprecated",
     ] {
         assert!(
             kb_query_props.contains_key(field),
             "kb_query missing expected property `{field}`"
         );
     }
+    assert!(
+        kb_query_props["include_deprecated"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("default false"),
+        "include_deprecated schema description must document default false: {:?}",
+        kb_query_props["include_deprecated"]
+    );
 
     // 1b. Live HTTP `tools/list` check over `rmcp 3.13.0` Streamable HTTP
     let fx = setup_live_fixture().await;
@@ -1215,4 +1225,282 @@ async fn test_7_live_http_kb_graph_and_kb_ingest_mcp_guards() {
     );
 
     fx.server.shutdown().await.unwrap();
+}
+
+// =============================================================================
+// Test 8 & 9: `kb_query` `include_deprecated` Default (`false`) & Filter Pass-Through
+// =============================================================================
+
+#[test]
+fn test_8_kb_query_args_mapping_wires_doc_types_authority_min_and_deprecated_default() {
+    let default_args: crate::tools::KbQueryArgs =
+        serde_json::from_value(json!({ "query": "architecture" })).unwrap();
+    let (default_req, include_deprecated, expand_top) =
+        crate::tools::build_query_request(default_args).unwrap();
+    assert!(!include_deprecated);
+    assert_eq!(expand_top, None);
+    assert!(default_req.doc_types.is_empty());
+    assert_eq!(default_req.authority_min, None);
+
+    for tier in [
+        "scratch",
+        "external_doc",
+        "operational_memory",
+        "architecture_spec",
+        "decision_record",
+        "canonical_standard",
+    ] {
+        let filtered_args: crate::tools::KbQueryArgs = serde_json::from_value(json!({
+            "query": "architecture",
+            "doc_types": ["adr", "guideline"],
+            "authority_min": tier,
+            "include_deprecated": true,
+            "expand_top": 1
+        }))
+        .unwrap();
+        let (req, inc_dep, exp_top) = crate::tools::build_query_request(filtered_args).unwrap();
+        assert!(inc_dep);
+        assert_eq!(exp_top, Some(1));
+        assert_eq!(
+            req.doc_types,
+            vec!["adr".to_string(), "guideline".to_string()]
+        );
+        assert_eq!(req.authority_min.as_deref(), Some(tier));
+    }
+}
+
+async fn call_kb_query_hit_paths(
+    client: &reqwest::Client,
+    url: &str,
+    id: u64,
+    arguments: Value,
+) -> Vec<String> {
+    let (status, _, body) = post_mcp_2026(
+        client,
+        url,
+        "tools/call",
+        Some("kb_query"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "_meta": meta_2026(false),
+                "name": "kb_query",
+                "arguments": arguments
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "kb_query failed: {body}");
+    assert_eq!(
+        body["result"]["isError"], false,
+        "kb_query returned tool error: {body}"
+    );
+    let inner: Value =
+        serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    inner["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["path"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[tokio::test]
+async fn test_9_kb_query_excludes_deprecated_by_default_and_enforces_filters() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = BrainEngine::init_vault(dir.path()).unwrap();
+    cfg.cloud.enabled = false;
+    cfg.server.host = "127.0.0.1".to_string();
+    cfg.server.port = 0;
+
+    std::fs::write(
+        dir.path().join("wiki/filter-active-adr.md"),
+        "---\ntitle: Active Filter ADR\ntype: adr\nstatus: active\n---\n# Decision\nMCP_FILTER_CANARY_009 architecture decision record.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("wiki/filter-active-note.md"),
+        "---\ntitle: Active Scratch Note\ntype: note\nstatus: active\n---\n# Scratch\nMCP_FILTER_CANARY_009 scratch note.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("wiki/filter-active-standard.md"),
+        "---\ntitle: Active Canonical Guideline\ntype: guideline\nstatus: active\n---\n# Standard\nMCP_FILTER_CANARY_009 canonical engineering guideline.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("wiki/filter-deprecated-adr.md"),
+        "---\ntitle: Deprecated Filter ADR\ntype: adr\nstatus: deprecated\n---\n# Legacy\nMCP_FILTER_CANARY_009 deprecated architecture decision.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("wiki/filter-superseded-note.md"),
+        "---\ntitle: Superseded Filter Note\ntype: note\nstatus: superseded\n---\n# Old\nMCP_FILTER_CANARY_009 superseded scratch note.\n",
+    )
+    .unwrap();
+
+    let engine = BrainEngine::open(cfg.clone(), true).unwrap();
+    engine.reindex_all().await.unwrap();
+
+    let http_cfg = HttpServerConfig::from_kb_config(&cfg).with_port(0);
+    let server = spawn_http_server(engine.clone(), http_cfg)
+        .await
+        .expect("spawn live rmcp HTTP server for filter tests");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let url = server.mcp_url();
+
+    // 9a. Default (omitted `include_deprecated`) MUST exclude deprecated & superseded docs.
+    let default_paths = call_kb_query_hit_paths(
+        &client,
+        &url,
+        90,
+        json!({
+            "query": "MCP_FILTER_CANARY_009",
+            "mode": "lexical",
+            "limit": 20
+        }),
+    )
+    .await;
+    assert!(
+        default_paths.contains(&"wiki/filter-active-adr.md".to_string()),
+        "default query missing active ADR: {default_paths:?}"
+    );
+    assert!(
+        default_paths.contains(&"wiki/filter-active-note.md".to_string()),
+        "default query missing active note: {default_paths:?}"
+    );
+    assert!(
+        default_paths.contains(&"wiki/filter-active-standard.md".to_string()),
+        "default query missing active standard: {default_paths:?}"
+    );
+    assert!(
+        !default_paths.contains(&"wiki/filter-deprecated-adr.md".to_string()),
+        "default query must exclude deprecated docs: {default_paths:?}"
+    );
+    assert!(
+        !default_paths.contains(&"wiki/filter-superseded-note.md".to_string()),
+        "default query must exclude superseded docs: {default_paths:?}"
+    );
+
+    // 9b. Explicit `include_deprecated: true` MUST include deprecated & superseded docs.
+    let with_deprecated = call_kb_query_hit_paths(
+        &client,
+        &url,
+        91,
+        json!({
+            "query": "MCP_FILTER_CANARY_009",
+            "mode": "lexical",
+            "limit": 20,
+            "include_deprecated": true
+        }),
+    )
+    .await;
+    assert!(
+        with_deprecated.contains(&"wiki/filter-deprecated-adr.md".to_string()),
+        "include_deprecated: true must include deprecated ADR: {with_deprecated:?}"
+    );
+    assert!(
+        with_deprecated.contains(&"wiki/filter-superseded-note.md".to_string()),
+        "include_deprecated: true must include superseded note: {with_deprecated:?}"
+    );
+
+    // 9c. `doc_types: ["adr"]` passes through to `kb-engine` and filters strictly to ADRs.
+    let adr_only = call_kb_query_hit_paths(
+        &client,
+        &url,
+        92,
+        json!({
+            "query": "MCP_FILTER_CANARY_009",
+            "mode": "lexical",
+            "limit": 20,
+            "doc_types": ["adr"]
+        }),
+    )
+    .await;
+    assert!(
+        adr_only.contains(&"wiki/filter-active-adr.md".to_string()),
+        "doc_types=[adr] missing active ADR: {adr_only:?}"
+    );
+    assert!(
+        !adr_only.contains(&"wiki/filter-active-note.md".to_string())
+            && !adr_only.contains(&"wiki/filter-active-standard.md".to_string())
+            && !adr_only.contains(&"wiki/filter-deprecated-adr.md".to_string()),
+        "doc_types=[adr] leaked non-ADR or deprecated docs: {adr_only:?}"
+    );
+
+    // 9d. `doc_types: ["adr", "guideline"]` returns both requested types and excludes `note`.
+    let adr_and_guideline = call_kb_query_hit_paths(
+        &client,
+        &url,
+        93,
+        json!({
+            "query": "MCP_FILTER_CANARY_009",
+            "mode": "lexical",
+            "limit": 20,
+            "doc_types": ["adr", "guideline"]
+        }),
+    )
+    .await;
+    assert!(
+        adr_and_guideline.contains(&"wiki/filter-active-adr.md".to_string())
+            && adr_and_guideline.contains(&"wiki/filter-active-standard.md".to_string()),
+        "doc_types=[adr, guideline] missing expected docs: {adr_and_guideline:?}"
+    );
+    assert!(
+        !adr_and_guideline.contains(&"wiki/filter-active-note.md".to_string()),
+        "doc_types=[adr, guideline] leaked note doc: {adr_and_guideline:?}"
+    );
+
+    // 9e. `authority_min: "decision_record"` excludes `scratch` notes while retaining ADR + guideline.
+    let decision_and_up = call_kb_query_hit_paths(
+        &client,
+        &url,
+        94,
+        json!({
+            "query": "MCP_FILTER_CANARY_009",
+            "mode": "lexical",
+            "limit": 20,
+            "authority_min": "decision_record"
+        }),
+    )
+    .await;
+    assert!(
+        decision_and_up.contains(&"wiki/filter-active-adr.md".to_string())
+            && decision_and_up.contains(&"wiki/filter-active-standard.md".to_string()),
+        "authority_min=decision_record missing expected docs: {decision_and_up:?}"
+    );
+    assert!(
+        !decision_and_up.contains(&"wiki/filter-active-note.md".to_string()),
+        "authority_min=decision_record leaked scratch note: {decision_and_up:?}"
+    );
+
+    // 9f. `authority_min: "canonical_standard"` retains ONLY canonical standards.
+    let canonical_only = call_kb_query_hit_paths(
+        &client,
+        &url,
+        95,
+        json!({
+            "query": "MCP_FILTER_CANARY_009",
+            "mode": "lexical",
+            "limit": 20,
+            "authority_min": "canonical_standard"
+        }),
+    )
+    .await;
+    assert!(
+        canonical_only.contains(&"wiki/filter-active-standard.md".to_string()),
+        "authority_min=canonical_standard missing guideline: {canonical_only:?}"
+    );
+    assert!(
+        !canonical_only.contains(&"wiki/filter-active-adr.md".to_string())
+            && !canonical_only.contains(&"wiki/filter-active-note.md".to_string()),
+        "authority_min=canonical_standard leaked lower-authority docs: {canonical_only:?}"
+    );
+
+    server.shutdown().await.unwrap();
 }

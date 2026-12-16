@@ -11,12 +11,12 @@
 //! - **Secret hygiene:** Resolves API keys via override -> `VOYAGE_API_KEY` env -> macOS Keychain
 //!   (`kb-voyage-api-key`) and NEVER logs secrets or includes them in `Debug` output.
 
-use std::borrow::Cow;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use kb_core::{
     KbError, KbResult, LocalOnlyPrivacyFence, PolicyConfig, PrivacyLevel, SpendLedger, TierCConfig,
     estimate_tokens,
@@ -25,7 +25,8 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::cloud_util::{
-    infer_vault_root_from_ignore_path, load_effective_privacy_fence, resolve_voyage_api_key_async,
+    EffectivePrivacyFence, infer_vault_root_from_ignore_path, load_effective_privacy_fence,
+    resolve_voyage_api_key_async,
 };
 use crate::common::{RerankCandidate, RerankScore, cmp_score_desc, finalize_mrl_vector};
 
@@ -192,6 +193,7 @@ pub struct VoyageClient {
     spend: Arc<Mutex<SpendLedger>>,
     http: reqwest::Client,
     api_key_override: Option<String>,
+    shared_privacy_fence: Option<Arc<ArcSwap<LocalOnlyPrivacyFence>>>,
     privacy_fence: LocalOnlyPrivacyFence,
     privacy_fence_path: Option<PathBuf>,
     vault_root: Option<PathBuf>,
@@ -207,6 +209,7 @@ impl fmt::Debug for VoyageClient {
             .field("context_embed_model", &self.config.context_embed_model)
             .field("rerank_model", &self.config.rerank_model)
             .field("mrl_dim", &self.config.mrl_dim)
+            .field("shared_privacy_fence", &self.shared_privacy_fence.is_some())
             .field(
                 "api_key_override",
                 &self.api_key_override.as_ref().map(|_| "<redacted>"),
@@ -234,6 +237,7 @@ impl VoyageClient {
             spend,
             http,
             api_key_override: None,
+            shared_privacy_fence: None,
             privacy_fence: LocalOnlyPrivacyFence::builtin_defaults(),
             privacy_fence_path: None,
             vault_root: None,
@@ -251,18 +255,28 @@ impl VoyageClient {
         self
     }
 
+    /// Attach a lock-free shared `ArcSwap<LocalOnlyPrivacyFence>` so pre-flight checks snapshot
+    /// live privacy updates with zero disk I/O.
+    pub fn with_shared_privacy_fence(mut self, fence: Arc<ArcSwap<LocalOnlyPrivacyFence>>) -> Self {
+        self.shared_privacy_fence = Some(fence);
+        self
+    }
+
     pub fn with_privacy_fence(mut self, fence: LocalOnlyPrivacyFence) -> Self {
+        self.shared_privacy_fence = None;
         self.privacy_fence = fence;
         self
     }
 
     pub fn with_vault_privacy_fence(mut self, vault_root: PathBuf, ignore_path: PathBuf) -> Self {
+        self.shared_privacy_fence = None;
         self.vault_root = Some(vault_root);
         self.privacy_fence_path = Some(ignore_path);
         self
     }
 
     pub fn with_privacy_fence_path(mut self, path: PathBuf) -> Self {
+        self.shared_privacy_fence = None;
         if self.vault_root.is_none()
             && let Some(inferred) = infer_vault_root_from_ignore_path(&path)
         {
@@ -280,8 +294,9 @@ impl VoyageClient {
         self.config.enabled
     }
 
-    fn effective_privacy_fence(&self) -> Cow<'_, LocalOnlyPrivacyFence> {
+    fn effective_privacy_fence(&self) -> EffectivePrivacyFence<'_> {
         load_effective_privacy_fence(
+            self.shared_privacy_fence.as_ref(),
             &self.privacy_fence,
             self.privacy_fence_path.as_deref(),
             self.vault_root.as_deref(),

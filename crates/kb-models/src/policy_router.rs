@@ -10,10 +10,10 @@
 //!    Voyage HTTP/2.
 //! 3. **Zero silent lexical fallback:** Neural rerankers NEVER silently degrade to lexical overlap.
 
-use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use kb_core::{
     InferenceConfig, InferenceTier, KbConfig, KbError, KbResult, LocalOnlyPrivacyFence,
     PolicyConfig, PrivacyLevel, SpendLedger, TierAConfig, VoyageProfile, derive_embedding_space_id,
@@ -21,7 +21,9 @@ use kb_core::{
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::cloud_util::{infer_vault_root_from_ignore_path, load_effective_privacy_fence};
+use crate::cloud_util::{
+    EffectivePrivacyFence, infer_vault_root_from_ignore_path, load_effective_privacy_fence,
+};
 use crate::cloud_voyage::{VoyageClient, VoyageContextDocument, VoyageEmbedItem, VoyageInputType};
 use crate::common::{
     DeterministicHashEmbedder, EmbedTask, RerankCandidate, RerankOutcome, RerankScore,
@@ -39,6 +41,7 @@ use crate::sidecar_client::{
 pub struct EmbedderRouter {
     inference: InferenceConfig,
     policy: PolicyConfig,
+    shared_privacy_fence: Option<Arc<ArcSwap<LocalOnlyPrivacyFence>>>,
     privacy_fence: LocalOnlyPrivacyFence,
     privacy_fence_path: Option<PathBuf>,
     vault_root: Option<PathBuf>,
@@ -55,6 +58,7 @@ impl std::fmt::Debug for EmbedderRouter {
             .field("tier_a", &self.tier_a)
             .field("tier_b_present", &self.tier_b.is_some())
             .field("tier_c_present", &self.tier_c.is_some())
+            .field("shared_privacy_fence", &self.shared_privacy_fence.is_some())
             .field(
                 "offline_deterministic",
                 &self.offline_deterministic.is_some(),
@@ -76,6 +80,7 @@ impl EmbedderRouter {
         Ok(Self {
             inference,
             policy,
+            shared_privacy_fence: None,
             privacy_fence: LocalOnlyPrivacyFence::builtin_defaults(),
             privacy_fence_path: None,
             vault_root: None,
@@ -104,18 +109,31 @@ impl EmbedderRouter {
         self
     }
 
+    /// Attach a lock-free shared `ArcSwap<LocalOnlyPrivacyFence>` so routing and Tier C guards
+    /// snapshot live privacy updates with zero disk I/O.
+    pub fn with_shared_privacy_fence(mut self, fence: Arc<ArcSwap<LocalOnlyPrivacyFence>>) -> Self {
+        if let Some(tier_c) = self.tier_c.take() {
+            self.tier_c = Some(tier_c.with_shared_privacy_fence(Arc::clone(&fence)));
+        }
+        self.shared_privacy_fence = Some(fence);
+        self
+    }
+
     pub fn with_privacy_fence(mut self, fence: LocalOnlyPrivacyFence) -> Self {
+        self.shared_privacy_fence = None;
         self.privacy_fence = fence;
         self
     }
 
     pub fn with_vault_privacy_fence(mut self, vault_root: PathBuf, ignore_path: PathBuf) -> Self {
+        self.shared_privacy_fence = None;
         self.vault_root = Some(vault_root);
         self.privacy_fence_path = Some(ignore_path);
         self
     }
 
     pub fn with_privacy_fence_path(mut self, path: PathBuf) -> Self {
+        self.shared_privacy_fence = None;
         if self.vault_root.is_none()
             && let Some(inferred) = infer_vault_root_from_ignore_path(&path)
         {
@@ -137,8 +155,9 @@ impl EmbedderRouter {
         &self.policy
     }
 
-    fn effective_privacy_fence(&self) -> Cow<'_, LocalOnlyPrivacyFence> {
+    fn effective_privacy_fence(&self) -> EffectivePrivacyFence<'_> {
         load_effective_privacy_fence(
+            self.shared_privacy_fence.as_ref(),
             &self.privacy_fence,
             self.privacy_fence_path.as_deref(),
             self.vault_root.as_deref(),
@@ -417,6 +436,7 @@ impl EmbedderRouter {
 pub struct RerankerRouter {
     inference: InferenceConfig,
     policy: PolicyConfig,
+    shared_privacy_fence: Option<Arc<ArcSwap<LocalOnlyPrivacyFence>>>,
     privacy_fence: LocalOnlyPrivacyFence,
     privacy_fence_path: Option<PathBuf>,
     vault_root: Option<PathBuf>,
@@ -432,6 +452,7 @@ impl std::fmt::Debug for RerankerRouter {
             .field("tier_a", &self.tier_a)
             .field("tier_b_present", &self.tier_b.is_some())
             .field("tier_c_present", &self.tier_c.is_some())
+            .field("shared_privacy_fence", &self.shared_privacy_fence.is_some())
             .finish()
     }
 }
@@ -449,6 +470,7 @@ impl RerankerRouter {
         Ok(Self {
             inference,
             policy,
+            shared_privacy_fence: None,
             privacy_fence: LocalOnlyPrivacyFence::builtin_defaults(),
             privacy_fence_path: None,
             vault_root: None,
@@ -458,18 +480,31 @@ impl RerankerRouter {
         })
     }
 
+    /// Attach a lock-free shared `ArcSwap<LocalOnlyPrivacyFence>` so routing and Tier C guards
+    /// snapshot live privacy updates with zero disk I/O.
+    pub fn with_shared_privacy_fence(mut self, fence: Arc<ArcSwap<LocalOnlyPrivacyFence>>) -> Self {
+        if let Some(tier_c) = self.tier_c.take() {
+            self.tier_c = Some(tier_c.with_shared_privacy_fence(Arc::clone(&fence)));
+        }
+        self.shared_privacy_fence = Some(fence);
+        self
+    }
+
     pub fn with_privacy_fence(mut self, fence: LocalOnlyPrivacyFence) -> Self {
+        self.shared_privacy_fence = None;
         self.privacy_fence = fence;
         self
     }
 
     pub fn with_vault_privacy_fence(mut self, vault_root: PathBuf, ignore_path: PathBuf) -> Self {
+        self.shared_privacy_fence = None;
         self.vault_root = Some(vault_root);
         self.privacy_fence_path = Some(ignore_path);
         self
     }
 
     pub fn with_privacy_fence_path(mut self, path: PathBuf) -> Self {
+        self.shared_privacy_fence = None;
         if self.vault_root.is_none()
             && let Some(inferred) = infer_vault_root_from_ignore_path(&path)
         {
@@ -483,8 +518,9 @@ impl RerankerRouter {
         &self.tier_a
     }
 
-    fn effective_privacy_fence(&self) -> Cow<'_, LocalOnlyPrivacyFence> {
+    fn effective_privacy_fence(&self) -> EffectivePrivacyFence<'_> {
         load_effective_privacy_fence(
+            self.shared_privacy_fence.as_ref(),
             &self.privacy_fence,
             self.privacy_fence_path.as_deref(),
             self.vault_root.as_deref(),
@@ -805,6 +841,15 @@ impl PolicyRouter {
             reranker,
             sidecar,
         })
+    }
+
+    /// Inject a lock-free shared `ArcSwap<LocalOnlyPrivacyFence>` across the embedder, reranker,
+    /// and Tier C Voyage privacy guards so every inference call snapshots live fence updates
+    /// without touching `.kb/local_only.ignore` on disk.
+    pub fn with_shared_privacy_fence(mut self, fence: Arc<ArcSwap<LocalOnlyPrivacyFence>>) -> Self {
+        self.embedder = self.embedder.with_shared_privacy_fence(Arc::clone(&fence));
+        self.reranker = self.reranker.with_shared_privacy_fence(fence);
+        self
     }
 
     /// Fail-closed commercial-safe license check for any embedding/reranker/MLX model ID.
@@ -1489,5 +1534,216 @@ mod tests {
         assert_eq!(res.vectors.len(), 1);
         assert_eq!(res.vectors[0].len(), 128);
         assert_eq!(res.tier, InferenceTier::TierALocalCandle);
+    }
+
+    #[tokio::test]
+    async fn policy_router_with_shared_privacy_fence_reflects_live_arc_swap_with_zero_disk_io() {
+        let dir = TempDir::new().unwrap();
+        let ignore_path = dir.path().join(".kb").join("local_only.ignore");
+        std::fs::create_dir_all(ignore_path.parent().unwrap()).unwrap();
+        // Deliberately write a broken glob to disk; if PolicyRouter ever touched disk instead
+        // of snapshotting the injected ArcSwap, every path would fail-closed to LocalOnly!
+        std::fs::write(&ignore_path, "[broken-disk-glob-must-never-be-read\n").unwrap();
+
+        let spend = Arc::new(Mutex::new(
+            SpendLedger::open(&dir.path().join("spend.sqlite"), 8.0, 9.5, 2.0).unwrap(),
+        ));
+        let (base_url, voyage_hits) = spawn_counting_voyage().await;
+
+        let mut inference = InferenceConfig {
+            active_tier: InferenceTier::TierCVoyageHybrid,
+            ..Default::default()
+        };
+        inference.tier_a.mrl_dim = 64;
+        inference.tier_c.enabled = true;
+        inference.tier_c.api_base_url = base_url;
+        inference.tier_c.mrl_dim = 64;
+
+        let local_embed_calls = Arc::new(AtomicUsize::new(0));
+        let ec = Arc::clone(&local_embed_calls);
+        let embed_factory: CandleEmbedFactory = Arc::new(move |_| {
+            Ok(Arc::new(CountingMockEmbed {
+                calls: Arc::clone(&ec),
+                dropped: Arc::new(AtomicBool::new(false)),
+            }))
+        });
+
+        let local_rerank_calls = Arc::new(AtomicUsize::new(0));
+        let rc = Arc::clone(&local_rerank_calls);
+        let rerank_factory: CandleRerankFactory = Arc::new(move |_| {
+            Ok(Arc::new(CountingMockRerank {
+                calls: Arc::clone(&rc),
+                dropped: Arc::new(AtomicBool::new(false)),
+                fail: false,
+            }))
+        });
+
+        let tier_a_embed = Arc::new(
+            CandleQwen3Embedder::with_factory(
+                inference.tier_a.clone(),
+                PolicyConfig::default(),
+                embed_factory,
+            )
+            .unwrap(),
+        );
+        let tier_a_rerank = Arc::new(
+            CandleQwen3Reranker::with_factory(
+                inference.tier_a.clone(),
+                PolicyConfig::default(),
+                rerank_factory,
+            )
+            .unwrap(),
+        );
+
+        let voyage = VoyageClient::new(inference.tier_c.clone(), PolicyConfig::default(), spend)
+            .unwrap()
+            .with_api_key("test-key")
+            .with_vault_privacy_fence(dir.path().to_path_buf(), ignore_path.clone());
+
+        let embedder_router = EmbedderRouter::new(
+            inference.clone(),
+            PolicyConfig::default(),
+            tier_a_embed,
+            None,
+            Some(voyage.clone()),
+        )
+        .unwrap()
+        .with_vault_privacy_fence(dir.path().to_path_buf(), ignore_path.clone());
+
+        let reranker_router = RerankerRouter::new(
+            inference.clone(),
+            PolicyConfig::default(),
+            tier_a_rerank,
+            None,
+            Some(voyage),
+        )
+        .unwrap()
+        .with_vault_privacy_fence(dir.path().to_path_buf(), ignore_path.clone());
+
+        let shared_fence = Arc::new(ArcSwap::from_pointee(
+            LocalOnlyPrivacyFence::from_str_with_defaults("vault-a/**\n")
+                .with_vault_root(dir.path()),
+        ));
+
+        let router = PolicyRouter::new(
+            PolicyConfig::default(),
+            inference,
+            embedder_router,
+            reranker_router,
+            None,
+        )
+        .unwrap()
+        .with_shared_privacy_fence(Arc::clone(&shared_fence));
+
+        // 1. Before swap: `vault-b/note.md` is Standard -> routes to Tier C Voyage (1 hit),
+        //    proving the corrupt disk ignore file was NOT read!
+        let r1 = router
+            .embedder()
+            .embed_texts(
+                &["vault-b standard content".into()],
+                false,
+                PrivacyLevel::Standard,
+                Some("vault-b/note.md"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.tier, InferenceTier::TierCVoyageHybrid);
+        assert_eq!(voyage_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(local_embed_calls.load(Ordering::SeqCst), 0);
+
+        // `vault-a/note.md` is fenced by the ArcSwap -> routes to Tier A local (0 new Voyage hits).
+        let r2 = router
+            .embedder()
+            .embed_texts(
+                &["vault-a fenced content".into()],
+                false,
+                PrivacyLevel::Standard,
+                Some("vault-a/note.md"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.tier, InferenceTier::TierALocalCandle);
+        assert_eq!(voyage_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(local_embed_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Live atomic swap: now fence `vault-b/**` instead of `vault-a/**` (zero disk writes!).
+        shared_fence.store(Arc::new(
+            LocalOnlyPrivacyFence::from_str_with_defaults("vault-b/**\n")
+                .with_vault_root(dir.path()),
+        ));
+
+        // Remove the on-disk ignore file entirely to prove zero disk I/O even if file disappears.
+        std::fs::remove_file(&ignore_path).unwrap();
+
+        // `vault-b/note.md` is now immediately fenced on BOTH embedder and reranker!
+        let r3 = router
+            .embedder()
+            .embed_texts(
+                &["vault-b now fenced".into()],
+                false,
+                PrivacyLevel::Standard,
+                Some("vault-b/note.md"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.tier, InferenceTier::TierALocalCandle);
+        assert_eq!(voyage_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(local_embed_calls.load(Ordering::SeqCst), 2);
+
+        let cand_b = vec![RerankCandidate {
+            chunk_id: "cb1".into(),
+            doc_id: "db1".into(),
+            rel_path: "vault-b/note.md".into(),
+            section_path: "# B".into(),
+            text: "vault-b secret".into(),
+            prior_score: 0.5,
+            status: DocStatus::Active,
+            trust_tier: TrustTier::TrustedLocal,
+            privacy: PrivacyLevel::Standard,
+        }];
+        let rr_b = router
+            .reranker()
+            .rerank("secret", PrivacyLevel::Standard, &cand_b, None)
+            .await
+            .unwrap();
+        assert_eq!(rr_b.tier, InferenceTier::TierALocalCandle);
+        assert_eq!(voyage_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(local_rerank_calls.load(Ordering::SeqCst), 1);
+
+        // `vault-a/note.md` is now Standard -> routes to Tier C Voyage on BOTH embedder and reranker!
+        let r4 = router
+            .embedder()
+            .embed_texts(
+                &["vault-a now standard".into()],
+                false,
+                PrivacyLevel::Standard,
+                Some("vault-a/note.md"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r4.tier, InferenceTier::TierCVoyageHybrid);
+        assert_eq!(voyage_hits.load(Ordering::SeqCst), 2);
+
+        let cand_a = vec![RerankCandidate {
+            chunk_id: "ca1".into(),
+            doc_id: "da1".into(),
+            rel_path: "vault-a/note.md".into(),
+            section_path: "# A".into(),
+            text: "vault-a public".into(),
+            prior_score: 0.5,
+            status: DocStatus::Active,
+            trust_tier: TrustTier::TrustedLocal,
+            privacy: PrivacyLevel::Standard,
+        }];
+        let rr_a = router
+            .reranker()
+            .rerank("public", PrivacyLevel::Standard, &cand_a, None)
+            .await
+            .unwrap();
+        assert_eq!(rr_a.tier, InferenceTier::TierCVoyageHybrid);
+        assert_eq!(voyage_hits.load(Ordering::SeqCst), 3);
+
+        // Confirm zero disk reloads occurred for `ignore_path` throughout the entire test.
+        assert_eq!(crate::cloud_util::disk_reload_count(&ignore_path), 0);
     }
 }
