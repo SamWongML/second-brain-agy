@@ -287,6 +287,7 @@ pub struct HealthEndpointResponse {
 /// `CallerContext::LocalCli` (distinct from `CallerContext::McpAgent` on `/mcp`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum DaemonProxyRequest {
     Query(QueryRequest),
     Read(ReadRequest),
