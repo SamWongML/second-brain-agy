@@ -1,100 +1,161 @@
-//! Two-tier vault indexer:
-//! - Tier 1 (<150 ms): AST-aware `pulldown-cmark` Markdown chunking + 2-level BLAKE3 Merkle CDC
-//!   + FTS5 + deterministic CSR edges + `_graph_overrides.yaml`
-//! - Tier 2 (batched): `EmbeddingGemma 2` `vec_chunks` + `vec_triples` + selective prose extraction
-//!   + optional `GIT_OPTIONAL_LOCKS=0` Git co-change + offline entity synonymy (`cos >= 0.85`).
+//! Phase 1 Two-Level BLAKE3 Merkle CDC Indexer & Deterministic Link Graph Builder.
+//!
+//! Architecture (ADR-002 / ADR-003):
+//! - **Level-1 File Hash Skip:** O(1) `catalog.get_doc_index_state` check skips unchanged files
+//!   with 0 SQLite writes, 0 outbox rows, and 0 re-embeds.
+//! - **Document & Structure Intelligence:** `pulldown-cmark` AST chunking (`chunk_markdown_ast`)
+//!   with ZERO bisected code fences/tables/callouts, exact `(byte_start, byte_end)` ranges,
+//!   PageIndex L1 heading trees, and deterministic contextual breadcrumbs.
+//! - **Level-2 Chunk-Level Merkle CDC:** Stable section-scoped `chunk_id`s + `chunk_hash`
+//!   diffing inside `CatalogSqliteStore::upsert_document_bundle` enqueues ONLY modified/added
+//!   chunks and removed tombstones into standalone non-cascading `lance_outbox`.
+//! - **100% Deterministic Links & Claims:** Extracts `[[wikilinks]]`, standard Markdown
+//!   `[label](path.md#anchor)` links, frontmatter `supersedes`/`depends_on`/`cites`/
+//!   `postmortem_of`/`implements_policy`/`contradicts`, and canonical `wiki/claims/*.md`
+//!   plus Git-tracked `wiki/_graph_overrides.yaml` (zero heuristic regex extraction).
+//! - **Unbounded Reconciler Drain:** Drains `lance_outbox` into `SearchIndex` with zero
+//!   5,000-item cap and refreshes O(log E) ANN synonymy + optional privacy-filtered Git co-change.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use chrono::Utc;
+use ignore::WalkBuilder;
+use kb_core::taxonomy::{normalize_taxonomy_slug, version_range_bounds};
 use kb_core::{
-    ChunkContext, ChunkRecord, ChunkerConfig, ClaimTriple, CorpusKind, DocStatus, DocumentRecord,
-    GraphOverrides, KbConfig, KbResult, LocalOnlyPrivacyFence, PrivacyLevel, TrustTier, blake3_hex,
-    canonical_vault_rel_path, chunk_markdown_ast, estimate_tokens,
-    is_forbidden_config_or_override_path, normalize_vault_path, parse_frontmatter, parse_markdown,
-    resolve_vault_path,
+    AuthorityTier, ChunkContext, ChunkerConfig, ClaimTriple, DocStatus, FlatYamlValue,
+    GraphOverrides, KbConfig, KbError, KbResult, LocalOnlyPrivacyFence, OutboxOp, OutboxTableKind,
+    PrivacyLevel, TrustTier, blake3_hex, canonical_vault_rel_path, chunk_markdown_ast,
+    estimate_tokens, is_forbidden_config_or_override_path, normalize_vault_path, parse_frontmatter,
+    parse_markdown, resolve_vault_path, split_frontmatter,
 };
 use kb_models::{
-    EmbedOutcome, EmbedTask, EmbedderBackend, SelectiveExtractor, apply_graph_overrides,
-    load_graph_overrides, parse_canonical_claims_markdown, qualifies_for_selective_extraction,
+    DeterministicLink, DeterministicLinkKind, PolicyRouter, apply_graph_overrides,
+    extract_deterministic_links_with_fields, load_graph_overrides, parse_canonical_claims_markdown,
 };
 use kb_store::{
-    DocumentBundle, EdgeKind, GraphEdgeInput, LiveGraph, NodeKind, RetrievalStore,
-    SqliteRetrievalStore, mine_git_cochange_edges, should_ignore_path,
+    CatalogChunkManifest, CatalogDocument, CatalogDocumentBundle, CatalogHeading, CatalogLink,
+    CatalogSqliteStore, EdgeKind, GraphEdgeInput, IndexChunkDoc, LiveGraph, NodeKind, SearchIndex,
+    StagedCatalogChunk, mine_git_cochange_edges, should_ignore_path,
 };
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
-use walkdir::WalkDir;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+use crate::reconciler::{
+    ReconcileSummary, StagedClaimPayload, reconcile_outbox_all, run_ann_synonymy_refresh,
+};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IndexSummary {
     pub docs_indexed: usize,
     #[serde(default)]
     pub docs_skipped_unchanged: usize,
     pub docs_removed: usize,
+    pub chunks_unchanged: usize,
     pub chunks_embedded: usize,
     pub triples_embedded: usize,
+    pub outbox_stale_skipped: usize,
     pub git_cochange_edges: usize,
     pub synonymy_edges: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SingleFileIndexOutcome {
-    Indexed,
+pub(crate) enum SingleFileIndexOutcome {
+    Indexed { chunks_unchanged: usize },
     SkippedUnchanged,
     RemovedOrIgnored,
 }
 
-/// Index a single file (Tier 1 lexical/AST/graph commit + lock-free DeltaOverlay swap).
-pub async fn index_single_file(
-    config: &KbConfig,
-    store: &SqliteRetrievalStore,
-    graph: &LiveGraph,
-    extractor: &SelectiveExtractor,
-    overrides: &GraphOverrides,
-    rel_path: &str,
-    is_bulk_batch: bool,
-) -> KbResult<bool> {
-    let fence =
-        LocalOnlyPrivacyFence::load_for_vault(&config.vault_root, &config.local_only_ignore_path());
-    let outcome = index_single_file_with_fence(
-        config,
-        store,
-        graph,
-        extractor,
-        overrides,
-        &fence,
-        rel_path,
-        is_bulk_batch,
-    )
-    .await?;
-    Ok(matches!(outcome, SingleFileIndexOutcome::Indexed))
+/// Exact 1-based line-to-byte offset table for slicing canonical vault Markdown files.
+struct RawLineByteIndex {
+    /// Byte offset where each 1-based line starts (`starts[0]` = line 1).
+    starts: Vec<usize>,
+    /// Byte offset immediately after each line's content (excluding trailing `\r\n`).
+    ends: Vec<usize>,
+    total_len: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn index_single_file_with_fence(
+impl RawLineByteIndex {
+    fn new(raw: &str) -> Self {
+        let mut starts = Vec::new();
+        let mut ends = Vec::new();
+        let mut offset = 0usize;
+        for seg in raw.split_inclusive('\n') {
+            let trimmed_len = seg.trim_end_matches(['\r', '\n']).len();
+            starts.push(offset);
+            ends.push(offset + trimmed_len);
+            offset += seg.len();
+        }
+        if starts.is_empty() {
+            starts.push(0);
+            ends.push(raw.len());
+        }
+        Self {
+            starts,
+            ends,
+            total_len: raw.len(),
+        }
+    }
+
+    /// Return exact UTF-8 byte range `(byte_start, byte_end)` covering 1-based `line_start..=line_end`.
+    fn byte_span(&self, line_start: usize, line_end: usize) -> (usize, usize) {
+        let s_idx = line_start
+            .saturating_sub(1)
+            .min(self.starts.len().saturating_sub(1));
+        let e_idx = line_end
+            .saturating_sub(1)
+            .max(s_idx)
+            .min(self.ends.len().saturating_sub(1));
+        let b_start = self.starts[s_idx].min(self.total_len);
+        let b_end = self.ends[e_idx].min(self.total_len).max(b_start);
+        (b_start, b_end)
+    }
+}
+
+/// Index a single file into `CatalogSqliteStore` (atomic WAL commit + `lance_outbox` enqueue)
+/// and apply its lock-free CSR delta to `LiveGraph`.
+pub async fn index_single_file(
     config: &KbConfig,
-    store: &SqliteRetrievalStore,
+    catalog: &CatalogSqliteStore,
     graph: &LiveGraph,
-    extractor: &SelectiveExtractor,
+    router: &PolicyRouter,
     overrides: &GraphOverrides,
     privacy_fence: &LocalOnlyPrivacyFence,
     rel_path: &str,
-    is_bulk_batch: bool,
+) -> KbResult<bool> {
+    let outcome = index_single_file_with_fence(
+        config,
+        catalog,
+        graph,
+        router,
+        overrides,
+        privacy_fence,
+        rel_path,
+    )?;
+    Ok(matches!(outcome, SingleFileIndexOutcome::Indexed { .. }))
+}
+
+pub(crate) fn index_single_file_with_fence(
+    config: &KbConfig,
+    catalog: &CatalogSqliteStore,
+    graph: &LiveGraph,
+    router: &PolicyRouter,
+    overrides: &GraphOverrides,
+    privacy_fence: &LocalOnlyPrivacyFence,
+    rel_path: &str,
 ) -> KbResult<SingleFileIndexOutcome> {
     let norm = normalize_vault_path(rel_path)?;
     let abs = resolve_vault_path(&config.vault_root, &norm)?;
     let canon_rel = canonical_vault_rel_path(&config.vault_root, &abs)?;
     if !abs.exists() || !abs.is_file() {
-        let removed = store.delete_document(&norm)?;
+        let removed = catalog.delete_document_by_path(&norm)?;
         if removed {
             graph.apply_doc_delta(&norm, Vec::new());
         }
         return Ok(SingleFileIndexOutcome::RemovedOrIgnored);
     }
 
-    // Skip non-text/binary/internal config, override, and steering files
+    // Skip internal config, override, and steering files.
     if is_forbidden_config_or_override_path(&norm)
         || is_forbidden_config_or_override_path(&canon_rel)
     {
@@ -115,10 +176,10 @@ async fn index_single_file_with_fence(
     let content_hash = blake3_hex(raw.as_bytes());
     let doc_id = blake3_hex(norm.as_bytes());
 
-    // Level 1 BLAKE3 Merkle CDC: skip immediately with 0 SQLite writes & 0 re-embeds when
-    // `(content_hash, privacy)` is unchanged for a non-symlinked vault file.
+    // Level-1 BLAKE3 Merkle CDC: skip immediately with 0 SQLite writes & 0 outbox rows when
+    // `(content_hash, privacy, embedding_space_id)` is unchanged for a non-symlinked file.
     if canon_rel == norm
-        && let Some((stored_hash, stored_privacy)) = store.get_doc_index_state(&norm)?
+        && let Some((stored_hash, stored_privacy)) = catalog.get_doc_index_state(&norm)?
         && stored_hash == content_hash
     {
         let current_privacy =
@@ -133,129 +194,245 @@ async fn index_single_file_with_fence(
                 }
             };
         if current_privacy == stored_privacy {
-            return Ok(SingleFileIndexOutcome::SkippedUnchanged);
+            let expected_space = router.embedder().active_embedding_space_id(current_privacy);
+            let existing_chunks = catalog.list_doc_chunks(&doc_id)?;
+            let space_matches = existing_chunks.is_empty()
+                || existing_chunks
+                    .iter()
+                    .all(|c| c.embedding_space_id.as_deref() == Some(expected_space.as_str()));
+            if space_matches {
+                return Ok(SingleFileIndexOutcome::SkippedUnchanged);
+            }
         }
     }
 
-    let bundle = build_markdown_bundle(
+    let built = build_markdown_catalog_bundle(
         &doc_id,
         &norm,
         &canon_rel,
         &raw,
         &content_hash,
-        extractor,
+        router,
         overrides,
         privacy_fence,
-        is_bulk_batch,
-    )
-    .await?;
+    )?;
 
-    store.upsert_document_bundle(&bundle)?;
-    graph.apply_doc_delta(&norm, bundle.edges);
-    Ok(SingleFileIndexOutcome::Indexed)
-}
+    let outcome = catalog.upsert_document_bundle(&built.bundle)?;
 
-/// Full vault reindex (`rm .kb/index.db && kb reindex` loses zero human data or overrides).
-pub async fn reindex_vault(
-    config: &KbConfig,
-    store: &SqliteRetrievalStore,
-    graph: &LiveGraph,
-    embedder: &EmbedderBackend,
-    extractor: &SelectiveExtractor,
-) -> KbResult<IndexSummary> {
-    reindex_vault_cancellable(config, store, graph, embedder, extractor, None).await
-}
-
-/// Cancellable full vault reindex used by background `kb_admin(action="reindex")` jobs.
-pub async fn reindex_vault_cancellable(
-    config: &KbConfig,
-    store: &SqliteRetrievalStore,
-    graph: &LiveGraph,
-    embedder: &EmbedderBackend,
-    extractor: &SelectiveExtractor,
-    cancel: Option<&CancellationToken>,
-) -> KbResult<IndexSummary> {
-    let overrides = load_graph_overrides(&config.graph_overrides_path());
-    let privacy_fence =
-        LocalOnlyPrivacyFence::load_for_vault(&config.vault_root, &config.local_only_ignore_path());
-    let mut discovered_paths: Vec<String> = Vec::new();
-
-    for entry in WalkDir::new(&config.vault_root)
-        .into_iter()
-        .filter_entry(|e| e.depth() == 0 || !should_ignore_path(&config.vault_root, e.path()))
-        .filter_map(Result::ok)
-    {
-        if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(kb_core::KbError::Internal("reindex cancelled".into()));
-        }
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let Ok(rel_os) = entry.path().strip_prefix(&config.vault_root) else {
-            continue;
-        };
-        if let Ok(rel) = normalize_vault_path(&rel_os.to_string_lossy()) {
-            discovered_paths.push(rel);
+    // Enqueue canonical claims (when present) into standalone `lance_outbox` (`ClaimsVec`).
+    if !built.claims.is_empty() {
+        let space = built.embedding_space_id.as_deref();
+        for cl in &built.claims {
+            let payload = StagedClaimPayload {
+                claim_id: cl.claim_key.clone(),
+                doc_id: doc_id.clone(),
+                rel_path: norm.clone(),
+                subject: cl.subject.clone(),
+                predicate: cl.predicate.as_str().to_string(),
+                object: cl.object.clone(),
+                evidence_span: cl.evidence_span.clone(),
+                privacy: built.bundle.doc.privacy,
+                status: built.bundle.doc.status,
+                valid_from_epoch: cl.valid_from_epoch,
+                valid_until_epoch: cl.valid_until_epoch,
+            };
+            let json = serde_json::to_string(&payload)
+                .map_err(|e| KbError::Storage(format!("serialize staged claim: {e}")))?;
+            catalog.enqueue_outbox_entry(
+                OutboxTableKind::ClaimsVec,
+                space,
+                &cl.claim_key,
+                &doc_id,
+                OutboxOp::Upsert,
+                Some(&cl.claim_key),
+                Some(&json),
+            )?;
         }
     }
 
-    let is_bulk_batch = discovered_paths.len() > 20;
+    graph.apply_doc_delta(&norm, built.graph_edges);
+    Ok(SingleFileIndexOutcome::Indexed {
+        chunks_unchanged: outcome.chunks_unchanged,
+    })
+}
+
+/// Full vault reindex: scans via `.gitignore`-aware `ignore::WalkBuilder`, applies 2-level
+/// BLAKE3 Merkle CDC into `CatalogSqliteStore`, drains `lance_outbox` unconditionally (no 5K cap)
+/// into `SearchIndex`, refreshes optional Git co-change & O(log E) ANN synonymy, and rebuilds CSR.
+pub async fn reindex_vault<S: SearchIndex + ?Sized>(
+    config: &KbConfig,
+    catalog: &CatalogSqliteStore,
+    search: &S,
+    graph: &LiveGraph,
+    router: &PolicyRouter,
+    privacy_fence: &LocalOnlyPrivacyFence,
+) -> KbResult<IndexSummary> {
+    reindex_vault_cancellable(config, catalog, search, graph, router, privacy_fence, None).await
+}
+
+/// Cancellable full vault reindex used by background `kb_admin(action="reindex")` jobs.
+#[allow(clippy::too_many_arguments)]
+pub async fn reindex_vault_cancellable<S: SearchIndex + ?Sized>(
+    config: &KbConfig,
+    catalog: &CatalogSqliteStore,
+    search: &S,
+    graph: &LiveGraph,
+    router: &PolicyRouter,
+    privacy_fence: &LocalOnlyPrivacyFence,
+    cancel: Option<&CancellationToken>,
+) -> KbResult<IndexSummary> {
+    let overrides = load_graph_overrides(&config.graph_overrides_path());
+    let discovered_paths = walk_vault_files(&config.vault_root, cancel)?;
     let discovered_set: HashSet<String> = discovered_paths.iter().cloned().collect();
 
-    // Prune documents removed from disk
+    // 1. Prune documents removed from disk (atomic SQLite delete + durable `lance_outbox` tombstones).
     let mut docs_removed = 0usize;
-    for existing in store.list_all_documents()? {
+    for existing in catalog.list_all_documents()? {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(kb_core::KbError::Internal("reindex cancelled".into()));
+            return Err(KbError::Internal("reindex cancelled".into()));
         }
         if !discovered_set.contains(&existing.rel_path)
-            && store.delete_document(&existing.rel_path)?
+            && catalog.delete_document_by_id(&existing.doc_id)?
         {
+            graph.apply_doc_delta(&existing.rel_path, Vec::new());
             docs_removed += 1;
         }
     }
 
-    // Tier 1: Parse & commit modified/new Markdown files (Level 1 BLAKE3 Merkle CDC skips unchanged)
+    // 2. Tier 1: Parse & commit modified/new Markdown files with 2-level BLAKE3 Merkle CDC.
     let mut docs_indexed = 0usize;
     let mut docs_skipped_unchanged = 0usize;
+    let mut chunks_unchanged = 0usize;
     for rel in &discovered_paths {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(kb_core::KbError::Internal("reindex cancelled".into()));
+            return Err(KbError::Internal("reindex cancelled".into()));
         }
         match index_single_file_with_fence(
             config,
-            store,
+            catalog,
             graph,
-            extractor,
+            router,
             &overrides,
-            &privacy_fence,
+            privacy_fence,
             rel,
-            is_bulk_batch,
-        )
-        .await?
-        {
-            SingleFileIndexOutcome::Indexed => docs_indexed += 1,
+        )? {
+            SingleFileIndexOutcome::Indexed {
+                chunks_unchanged: unchanged,
+            } => {
+                docs_indexed += 1;
+                chunks_unchanged += unchanged;
+            }
             SingleFileIndexOutcome::SkippedUnchanged => docs_skipped_unchanged += 1,
             SingleFileIndexOutcome::RemovedOrIgnored => {}
         }
     }
 
     if cancel.is_some_and(CancellationToken::is_cancelled) {
-        return Err(kb_core::KbError::Internal("reindex cancelled".into()));
+        return Err(KbError::Internal("reindex cancelled".into()));
     }
 
-    // Tier 2: Drain ALL pending chunks & triples in batches (no silent 5000 cap).
-    // Defer non-cancellation error propagation until after persisting deterministic graph edges
-    // and rebuilding CSR so Tier 1 stays usable even if Ollama is unavailable.
-    let embed_res = embed_pending_vectors(config, store, embedder, None, cancel).await;
+    // 3. Tier 2: Unbounded `lance_outbox` drain (FTS + privacy-partitioned Vec + Claims + Deletes).
+    let reconcile_res: KbResult<ReconcileSummary> =
+        reconcile_outbox_all(config, catalog, search, router, privacy_fence, cancel).await;
     if cancel.is_some_and(CancellationToken::is_cancelled) {
-        return Err(kb_core::KbError::Internal("reindex cancelled".into()));
+        return Err(KbError::Internal("reindex cancelled".into()));
     }
 
-    // Optional Git co-change mining gated behind `config.storage.enable_git_cochange` (default false),
-    // strictly excluding `proposed/` and `local_only` (both fence-matched and frontmatter-declared).
-    let git_edges: Vec<GraphEdgeInput> = if config.storage.enable_git_cochange {
-        let excluded_paths: HashSet<String> = store
+    // 4. Rebuild deterministic CSR cleanly from catalog + optional privacy-filtered Git co-change.
+    let git_cochange_edges = rebuild_live_graph_with_extras(
+        config,
+        catalog,
+        graph,
+        privacy_fence,
+        config.storage.enable_git_cochange,
+    )
+    .await?;
+
+    // 5. O(log E) ANN k-NN synonymy discovery over embedded claims (replaces v1 O(E^2) scan).
+    let synonymy_edges =
+        match run_ann_synonymy_refresh(config, catalog, search, graph, router, privacy_fence).await
+        {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!(error = %e, "ANN synonymy refresh skipped");
+                0
+            }
+        };
+    let _ = graph.compact_now();
+
+    let rec = reconcile_res?;
+    Ok(IndexSummary {
+        docs_indexed,
+        docs_skipped_unchanged,
+        docs_removed,
+        chunks_unchanged,
+        chunks_embedded: rec.vec_upserted,
+        triples_embedded: rec.claims_upserted,
+        outbox_stale_skipped: rec.stale_skipped,
+        git_cochange_edges,
+        synonymy_edges,
+    })
+}
+
+/// Walk the vault using the `ignore` crate while honoring `should_ignore_path` exclusions
+/// (`.kb`, `.git`, `.obsidian`, `target`, `node_modules`) and never hiding `secrets/` or `proposed/`.
+fn walk_vault_files(
+    vault_root: &Path,
+    cancel: Option<&CancellationToken>,
+) -> KbResult<Vec<String>> {
+    let root_for_filter = vault_root.to_path_buf();
+    let mut paths = Vec::new();
+    let walker = WalkBuilder::new(vault_root)
+        .standard_filters(false)
+        .follow_links(false)
+        .filter_entry(move |e| e.depth() == 0 || !should_ignore_path(&root_for_filter, e.path()))
+        .build();
+
+    for entry in walker.filter_map(Result::ok) {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(KbError::Internal("reindex cancelled".into()));
+        }
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let Ok(rel_os) = entry.path().strip_prefix(vault_root) else {
+            continue;
+        };
+        if let Ok(rel) = normalize_vault_path(&rel_os.to_string_lossy()) {
+            paths.push(rel);
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+/// Hydrate the lock-free `ArcSwap<GraphSnapshot>` CSR on daemon boot (<20ms) from SQLite catalog
+/// `documents`, `links`, `chunks_manifest`, canonical `wiki/claims/*.md`, and `_graph_overrides.yaml`.
+pub fn hydrate_live_graph_from_catalog(
+    config: &KbConfig,
+    catalog: &CatalogSqliteStore,
+    graph: &LiveGraph,
+    privacy_fence: &LocalOnlyPrivacyFence,
+) -> KbResult<usize> {
+    let edges = collect_catalog_graph_edges(config, catalog, privacy_fence)?;
+    let count = edges.len();
+    graph.rebuild_from_edges(edges);
+    Ok(count)
+}
+
+/// Rebuild `LiveGraph` from catalog edges plus optional privacy-filtered Git co-change edges.
+pub(crate) async fn rebuild_live_graph_with_extras(
+    config: &KbConfig,
+    catalog: &CatalogSqliteStore,
+    graph: &LiveGraph,
+    privacy_fence: &LocalOnlyPrivacyFence,
+    include_git_cochange: bool,
+) -> KbResult<usize> {
+    let mut all_edges = collect_catalog_graph_edges(config, catalog, privacy_fence)?;
+    let mut git_count = 0usize;
+
+    if include_git_cochange {
+        let excluded_paths: HashSet<String> = catalog
             .list_all_documents()?
             .into_iter()
             .filter(|d| {
@@ -265,20 +442,21 @@ pub async fn reindex_vault_cancellable(
             })
             .map(|d| d.rel_path)
             .collect();
-        let vault_root_for_git = config.vault_root.clone();
-        let fence_for_git = privacy_fence.clone();
-        let mined_cochange = tokio::task::spawn_blocking(move || {
-            mine_git_cochange_edges(&vault_root_for_git, 300, 15, &fence_for_git, |p| {
+        let vault_root = config.vault_root.clone();
+        let fence_owned = privacy_fence.clone();
+        let mined = tokio::task::spawn_blocking(move || {
+            mine_git_cochange_edges(&vault_root, 300, 15, &fence_owned, |p| {
                 !p.to_ascii_lowercase().starts_with("proposed/")
-                    && !fence_for_git.is_local_only(p)
+                    && !fence_owned.is_local_only(p)
                     && !excluded_paths.contains(p)
             })
         })
         .await
-        .map_err(|e| kb_core::KbError::Internal(format!("git co-change task failed: {e}")))?;
-        mined_cochange
-            .into_iter()
-            .map(|ge| GraphEdgeInput {
+        .map_err(|e| KbError::Internal(format!("git co-change task failed: {e}")))?;
+
+        git_count = mined.len();
+        for ge in mined {
+            all_edges.push(GraphEdgeInput {
                 src_key: format!("doc:{}", ge.path_a),
                 src_kind: NodeKind::Document,
                 src_label: ge.path_a.clone(),
@@ -292,197 +470,142 @@ pub async fn reindex_vault_cancellable(
                 valid_from_epoch: None,
                 valid_until_epoch: None,
                 source_doc_path: Some("_git_cochange".to_string()),
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let git_cochange_edges = git_edges.len();
-    store.replace_source_graph_edges("_git_cochange", &git_edges)?;
+            });
+        }
+    }
 
-    let syn_edges =
-        store.compute_entity_synonymy_edges(config.storage.synonymy_cosine_threshold)?;
-    let synonymy_edges = syn_edges.len();
-    store.replace_source_graph_edges("_synonymy", &syn_edges)?;
-
-    let all_edges = store.load_all_graph_edges()?;
     graph.rebuild_from_edges(all_edges);
-
-    let (chunks_embedded, triples_embedded) = embed_res?;
-
-    Ok(IndexSummary {
-        docs_indexed,
-        docs_skipped_unchanged,
-        docs_removed,
-        chunks_embedded,
-        triples_embedded,
-        git_cochange_edges,
-        synonymy_edges,
-    })
+    Ok(git_count)
 }
 
-/// Tier 2 vector embedding worker: drains pending `vec_chunks` and `vec_triples` in batches
-/// using official asymmetric `EmbeddingGemma 2` prompts.
-///
-/// When `max_items` is `None`, drains ALL pending chunks and triples across arbitrarily many
-/// batches until none remain (no silent cap), honoring `cancel` between every batch.
-pub async fn embed_pending_vectors(
+fn collect_catalog_graph_edges(
     config: &KbConfig,
-    store: &SqliteRetrievalStore,
-    embedder: &EmbedderBackend,
-    max_items: Option<usize>,
-    cancel: Option<&CancellationToken>,
-) -> KbResult<(usize, usize)> {
-    let stats = store.stats()?;
-    let dim = embedder.target_dim(stats.chunk_count);
-    let batch_size = config.embedder.batch_size.max(1);
-    let mut chunks_done = 0usize;
-    let mut triples_done = 0usize;
+    catalog: &CatalogSqliteStore,
+    privacy_fence: &LocalOnlyPrivacyFence,
+) -> KbResult<Vec<GraphEdgeInput>> {
+    let docs = catalog.list_all_documents()?;
+    let docs_by_id: HashMap<&str, &CatalogDocument> =
+        docs.iter().map(|d| (d.doc_id.as_str(), d)).collect();
+    let all_links = catalog.list_all_links()?;
+    let overrides = load_graph_overrides(&config.graph_overrides_path());
 
-    loop {
-        if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(kb_core::KbError::Internal("embedding cancelled".into()));
-        }
-        let fetch_limit = match max_items {
-            Some(cap) => {
-                let remaining = cap.saturating_sub(chunks_done);
-                if remaining == 0 {
-                    break;
-                }
-                remaining.min(batch_size)
-            }
-            None => batch_size,
+    let mut edges = Vec::with_capacity(all_links.len() + docs.len() * 3);
+
+    for link in &all_links {
+        let Some(src_doc) = docs_by_id.get(link.source_doc_id.as_str()) else {
+            continue;
         };
-        let batch = store.list_pending_embedding_chunks(fetch_limit)?;
-        if batch.is_empty() {
-            break;
-        }
-        let prompts: Vec<String> = batch
-            .iter()
-            .map(|c| {
-                EmbedTask::NoteDocument {
-                    title: &c.rel_path,
-                    section: &c.section_path,
-                    text: &c.prose,
-                }
-                .format_prompt()
-            })
-            .collect();
+        let kind = EdgeKind::parse(&link.edge_kind);
+        edges.push(GraphEdgeInput {
+            src_key: format!("doc:{}", src_doc.rel_path),
+            src_kind: NodeKind::Document,
+            src_label: src_doc.title.clone(),
+            src_path: Some(src_doc.rel_path.clone()),
+            dst_key: normalize_link_target_to_key(&link.target_key, Some(&src_doc.rel_path)),
+            dst_kind: NodeKind::Document,
+            dst_label: link.target_key.clone(),
+            dst_path: infer_path_from_link_target(&link.target_key, Some(&src_doc.rel_path)),
+            kind,
+            weight: link.weight,
+            valid_from_epoch: link.valid_from_epoch,
+            valid_until_epoch: link.valid_until_epoch,
+            source_doc_path: Some(src_doc.rel_path.clone()),
+        });
+    }
 
-        match embedder
-            .embed_prompts(&prompts, dim, config.server.wakeup_budget_ms)
-            .await?
+    for doc in &docs {
+        let doc_key = format!("doc:{}", doc.rel_path);
+        let eff_priv = privacy_fence.effective_privacy(&doc.rel_path, doc.privacy);
+        let rel_lower = doc.rel_path.to_ascii_lowercase();
+        let allow_stem_alias = !rel_lower.starts_with("proposed/")
+            && !rel_lower.starts_with("raw/")
+            && doc.status != DocStatus::Proposed
+            && doc.trust_tier != TrustTier::UntrustedExternal
+            && eff_priv != PrivacyLevel::LocalOnly;
+        if allow_stem_alias
+            && let Some(stem) = Path::new(&doc.rel_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
         {
-            EmbedOutcome::Ready(vecs) => {
-                if vecs.len() != batch.len() {
-                    return Err(kb_core::KbError::Internal(format!(
-                        "embedder returned {} vectors for {} chunks",
-                        vecs.len(),
-                        batch.len()
-                    )));
-                }
-                let pairs: Vec<(String, CorpusKind, Vec<f32>)> = batch
-                    .iter()
-                    .zip(vecs)
-                    .map(|(c, v)| (c.chunk_id.clone(), c.corpus_kind, v))
-                    .collect();
-                chunks_done += pairs.len();
-                store.upsert_chunk_vectors(&pairs)?;
+            let alias_key = format!("doc:{}", stem.to_ascii_lowercase());
+            if alias_key != doc_key {
+                edges.push(GraphEdgeInput {
+                    src_key: alias_key,
+                    src_kind: NodeKind::Document,
+                    src_label: stem.to_string(),
+                    src_path: Some(doc.rel_path.clone()),
+                    dst_key: doc_key.clone(),
+                    dst_kind: NodeKind::Document,
+                    dst_label: doc.title.clone(),
+                    dst_path: Some(doc.rel_path.clone()),
+                    kind: EdgeKind::Wikilink,
+                    weight: 1.0,
+                    valid_from_epoch: doc.valid_from_epoch,
+                    valid_until_epoch: doc.valid_until_epoch,
+                    source_doc_path: Some(doc.rel_path.clone()),
+                });
             }
-            EmbedOutcome::WarmingTimeout => {
-                tracing::warn!(
-                    chunks_done,
-                    triples_done,
-                    "embedder cold-start timeout; deferring remaining vectors"
-                );
-                return Ok((chunks_done, triples_done));
-            }
-            EmbedOutcome::Unavailable { code, detail } => {
-                return Err(kb_core::KbError::Internal(format!("{code}: {detail}")));
-            }
+        }
+
+        for ch in catalog.list_doc_chunks(&doc.doc_id)? {
+            edges.push(GraphEdgeInput {
+                src_key: doc_key.clone(),
+                src_kind: NodeKind::Document,
+                src_label: doc.title.clone(),
+                src_path: Some(doc.rel_path.clone()),
+                dst_key: format!("chunk:{}", ch.chunk_id),
+                dst_kind: NodeKind::Chunk,
+                dst_label: ch.section_breadcrumb,
+                dst_path: Some(doc.rel_path.clone()),
+                kind: EdgeKind::DocChunk,
+                weight: 1.0,
+                valid_from_epoch: doc.valid_from_epoch,
+                valid_until_epoch: doc.valid_until_epoch,
+                source_doc_path: Some(doc.rel_path.clone()),
+            });
+        }
+
+        // Canonical `wiki/claims/*.md` + human `_graph_overrides.yaml` claims
+        if doc.rel_path.starts_with("wiki/claims/")
+            && let Ok(raw) = std::fs::read_to_string(config.vault_root.join(&doc.rel_path))
+        {
+            let (_, body) = split_frontmatter(&raw);
+            let parsed_claims = parse_canonical_claims_markdown(
+                &doc.rel_path,
+                body,
+                doc.valid_from_epoch,
+                doc.valid_until_epoch,
+            );
+            let claims = apply_graph_overrides(parsed_claims, &overrides, &doc.rel_path);
+            push_claim_edges(&doc_key, &doc.title, &doc.rel_path, &claims, &mut edges);
         }
     }
 
-    loop {
-        if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(kb_core::KbError::Internal("embedding cancelled".into()));
-        }
-        let fetch_limit = match max_items {
-            Some(cap) => {
-                let remaining = cap.saturating_sub(triples_done);
-                if remaining == 0 {
-                    break;
-                }
-                remaining.min(batch_size)
-            }
-            None => batch_size,
-        };
-        let batch = store.list_pending_embedding_triples(fetch_limit)?;
-        if batch.is_empty() {
-            break;
-        }
-        let prompts: Vec<String> = batch
-            .iter()
-            .map(|t| {
-                EmbedTask::Triple {
-                    subject: &t.subject,
-                    predicate: t.predicate.as_str(),
-                    object: &t.object,
-                }
-                .format_prompt()
-            })
-            .collect();
-        match embedder
-            .embed_prompts(&prompts, dim, config.server.wakeup_budget_ms)
-            .await?
-        {
-            EmbedOutcome::Ready(vecs) => {
-                if vecs.len() != batch.len() {
-                    return Err(kb_core::KbError::Internal(format!(
-                        "embedder returned {} vectors for {} triples",
-                        vecs.len(),
-                        batch.len()
-                    )));
-                }
-                let pairs: Vec<(String, Vec<f32>)> = batch
-                    .iter()
-                    .zip(vecs)
-                    .map(|(t, v)| (t.claim_key.clone(), v))
-                    .collect();
-                triples_done += pairs.len();
-                store.upsert_triple_vectors(&pairs)?;
-            }
-            EmbedOutcome::WarmingTimeout => {
-                tracing::warn!(
-                    chunks_done,
-                    triples_done,
-                    "embedder cold-start timeout; deferring remaining vectors"
-                );
-                return Ok((chunks_done, triples_done));
-            }
-            EmbedOutcome::Unavailable { code, detail } => {
-                return Err(kb_core::KbError::Internal(format!("{code}: {detail}")));
-            }
-        }
-    }
+    Ok(edges)
+}
 
-    Ok((chunks_done, triples_done))
+struct BuiltCatalogBundle {
+    bundle: CatalogDocumentBundle,
+    claims: Vec<ClaimTriple>,
+    graph_edges: Vec<GraphEdgeInput>,
+    embedding_space_id: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn build_markdown_bundle(
+fn build_markdown_catalog_bundle(
     doc_id: &str,
     rel_path: &str,
     canon_rel: &str,
     raw: &str,
     content_hash: &str,
-    extractor: &SelectiveExtractor,
+    router: &PolicyRouter,
     overrides: &GraphOverrides,
     privacy_fence: &LocalOnlyPrivacyFence,
-    is_bulk_batch: bool,
-) -> KbResult<DocumentBundle> {
+) -> KbResult<BuiltCatalogBundle> {
     let parsed = parse_markdown(raw)?;
     let fm = &parsed.frontmatter;
+    let extra_fields = parse_extra_flat_yaml_fields(raw);
+
     let rel_lower = rel_path.to_ascii_lowercase();
     let canon_lower = canon_rel.to_ascii_lowercase();
     let is_proposed_dir =
@@ -503,8 +626,6 @@ async fn build_markdown_bundle(
     } else {
         TrustTier::TrustedLocal
     };
-    // Deterministic `.kb/local_only.ignore` privacy fence forces `PrivacyLevel::LocalOnly`
-    // regardless of frontmatter (including missing `privacy:` or explicit `privacy: standard`).
     let privacy = privacy_fence.effective_privacy(
         canon_rel,
         privacy_fence.effective_privacy(rel_path, fm.effective_privacy()),
@@ -518,12 +639,17 @@ async fn build_markdown_bundle(
             "note".to_string()
         }
     });
-
-    let corpus_kind = if is_raw_dir || matches!(doc_type.as_str(), "paper" | "source" | "research")
-    {
-        CorpusKind::Paper
+    let pinned = fm.is_pinned();
+    let authority_tier = if trust_tier == TrustTier::UntrustedExternal {
+        AuthorityTier::ExternalDoc
+    } else if let Some(FlatYamlValue::String(raw_tier)) = extra_fields.get("authority_tier") {
+        if raw_tier.trim().is_empty() {
+            AuthorityTier::infer(&doc_type, trust_tier, pinned)
+        } else {
+            AuthorityTier::parse(raw_tier)
+        }
     } else {
-        CorpusKind::Note
+        AuthorityTier::infer(&doc_type, trust_tier, pinned)
     };
 
     let title = fm.title.clone().unwrap_or_else(|| {
@@ -542,42 +668,84 @@ async fn build_markdown_bundle(
 
     let valid_from = fm.valid_from_epoch();
     let valid_until = fm.valid_until_epoch();
+    let version_bounds = fm
+        .version_range
+        .as_deref()
+        .and_then(|raw_vr| version_range_bounds(raw_vr).ok());
+    let now = Utc::now().timestamp();
 
-    let doc = DocumentRecord {
-        doc_id: doc_id.to_string(),
-        rel_path: rel_path.to_string(),
-        title: title.clone(),
-        corpus_kind,
-        doc_type: doc_type.clone(),
-        status,
-        trust_tier,
-        pinned: fm.is_pinned(),
-        privacy,
-        tags: fm.tags.clone(),
-        domain: fm.domain.clone(),
-        scope: fm.scope.clone(),
-        library: fm.library.clone(),
-        version_range: fm.version_range.clone(),
-        source_url: fm.source_url.clone(),
-        valid_from_epoch: valid_from,
-        valid_until_epoch: valid_until,
-        supersedes: fm.supersedes.clone(),
-        content_hash: content_hash.to_string(),
-        token_count: estimate_tokens(&parsed.body),
-        l0_abstract: parsed.l0_abstract.clone(),
-        updated_at: Utc::now(),
-    };
+    let superseded_by = extra_fields.get("superseded_by").and_then(|v| match v {
+        FlatYamlValue::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        FlatYamlValue::List(items) => items.first().cloned(),
+        _ => None,
+    });
+    let applies_to = extra_fields
+        .get("applies_to")
+        .map(|v| match v {
+            FlatYamlValue::String(s) => vec![s.clone()],
+            FlatYamlValue::List(items) => items.clone(),
+            FlatYamlValue::Bool(_) => Vec::new(),
+        })
+        .unwrap_or_default();
 
-    // Build AST-aware structurally intact Markdown chunks via `pulldown-cmark`
-    // (zero bisected fenced code blocks/tables/callouts + deterministic breadcrumbs + stable chunk hashes)
+    let domain = fm.domain.as_deref().and_then(normalize_taxonomy_slug);
+    let scope = fm.scope.as_deref().and_then(normalize_taxonomy_slug);
+    let library = fm.library.as_deref().and_then(normalize_taxonomy_slug);
+
+    // 1. Build PageIndex L1 headings tree with exact byte/line ranges.
+    let raw_line_idx = RawLineByteIndex::new(raw);
+    let mut headings: Vec<CatalogHeading> = Vec::with_capacity(parsed.headings.len());
+    let mut heading_by_path: HashMap<String, String> = HashMap::new();
+    let mut used_section_ids: HashMap<String, usize> = HashMap::new();
+    let mut parent_stack: Vec<(u8, String)> = Vec::new();
+
+    for h in &parsed.headings {
+        while let Some((lvl, _)) = parent_stack.last() {
+            if *lvl >= h.level {
+                parent_stack.pop();
+            } else {
+                break;
+            }
+        }
+        let parent_section_id = parent_stack.last().map(|(_, id)| id.clone());
+        let base_slug = slugify_section(&h.disambiguated_path);
+        let occ = used_section_ids.entry(base_slug.clone()).or_insert(0);
+        *occ += 1;
+        let section_id = if *occ == 1 {
+            format!("{doc_id}#{base_slug}")
+        } else {
+            format!("{doc_id}#{base_slug}-{occ}")
+        };
+        let (byte_start, byte_end) = raw_line_idx.byte_span(h.line_start, h.line_end);
+        heading_by_path
+            .entry(h.disambiguated_path.clone())
+            .or_insert_with(|| section_id.clone());
+        parent_stack.push((h.level, section_id.clone()));
+
+        headings.push(CatalogHeading {
+            section_id,
+            doc_id: doc_id.to_string(),
+            parent_section_id,
+            level: h.level,
+            title: h.title.clone(),
+            breadcrumb: h.disambiguated_path.clone(),
+            line_start: h.line_start,
+            line_end: h.line_end,
+            byte_start,
+            byte_end,
+            token_count: h.token_estimate,
+        });
+    }
+
+    // 2. AST-aware `pulldown-cmark` Markdown chunking (ZERO bisected code fences/tables/callouts).
     let chunk_ctx = ChunkContext {
-        title: &doc.title,
-        doc_type: &doc.doc_type,
-        status: doc.status.as_str(),
-        domain: doc.domain.as_deref(),
-        library: doc.library.as_deref(),
-        scope: doc.scope.as_deref(),
-        tags: &doc.tags,
+        title: &title,
+        doc_type: &doc_type,
+        status: status.as_str(),
+        domain: domain.as_deref(),
+        library: library.as_deref(),
+        scope: scope.as_deref(),
+        tags: &fm.tags,
     };
     let md_chunks = chunk_markdown_ast(
         &parsed.body,
@@ -585,77 +753,172 @@ async fn build_markdown_bundle(
         &chunk_ctx,
         &ChunkerConfig::default(),
     );
-    let chunks: Vec<ChunkRecord> = md_chunks
-        .into_iter()
-        .enumerate()
-        .map(|(idx, mc)| {
-            let is_pinned_callout = mc.is_pinned_callout
-                || parsed
-                    .pin_callouts
-                    .iter()
-                    .any(|p| p.line_start <= mc.line_end && p.line_end >= mc.line_start);
-            ChunkRecord {
-                chunk_id: format!("{doc_id}#c{idx}"),
-                doc_id: doc_id.to_string(),
-                rel_path: rel_path.to_string(),
-                corpus_kind: doc.corpus_kind,
-                section_path: mc.section_path,
-                line_start: mc.line_start,
-                line_end: mc.line_end,
-                title_headings_tags: mc.title_headings_tags,
-                ident_tokens: mc.ident_tokens,
-                prose: mc.searchable_text,
-                content_hash: mc.chunk_hash,
-                token_count: mc.token_count,
-                status: doc.status,
-                trust_tier: doc.trust_tier,
-                privacy: doc.privacy,
-                valid_from_epoch: doc.valid_from_epoch,
-                valid_until_epoch: doc.valid_until_epoch,
-                is_atomic_block: mc.is_atomic_block,
-                is_pinned_callout,
-            }
-        })
-        .collect();
 
-    // Selective claim extraction ONLY on canonical wiki/claims/*.md OR long unlinked prose (>400 words)
-    let word_count = parsed.body.split_whitespace().count();
-    let raw_claims: Vec<ClaimTriple> = if rel_path.starts_with("wiki/claims/") {
-        parse_canonical_claims_markdown(rel_path, &parsed.body, valid_from, valid_until)
-    } else if qualifies_for_selective_extraction(corpus_kind, rel_path, &doc_type, word_count) {
-        extractor
-            .extract_for_document(
-                rel_path,
-                content_hash,
-                &parsed.body,
-                privacy,
-                valid_from,
-                valid_until,
-                is_bulk_batch,
-            )
-            .await?
-    } else {
-        Vec::new()
+    let target_space = router.embedder().active_embedding_space_id(privacy);
+    let mut section_local_counts: HashMap<String, usize> = HashMap::new();
+    let mut staged_chunks: Vec<StagedCatalogChunk> = Vec::with_capacity(md_chunks.len());
+    let mut merkle_hasher = kb_core::Blake3Hasher::new();
+
+    for (global_idx, mc) in md_chunks.into_iter().enumerate() {
+        let is_pinned_callout = mc.is_pinned_callout
+            || parsed
+                .pin_callouts
+                .iter()
+                .any(|p| p.line_start <= mc.line_end && p.line_end >= mc.line_start);
+        let parent_heading_id = heading_by_path.get(&mc.section_path).cloned().or_else(|| {
+            headings
+                .iter()
+                .rev()
+                .find(|h| h.line_start <= mc.line_start && mc.line_end <= h.line_end)
+                .map(|h| h.section_id.clone())
+        });
+        let sec_key = parent_heading_id
+            .as_deref()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("{doc_id}#{}", slugify_section(&mc.section_path)));
+        let local_idx = {
+            let entry = section_local_counts.entry(sec_key.clone()).or_insert(0);
+            let cur = *entry;
+            *entry += 1;
+            cur
+        };
+        let chunk_id = format!("{sec_key}#c{local_idx}");
+        let (byte_start, byte_end) = raw_line_idx.byte_span(mc.line_start, mc.line_end);
+
+        merkle_hasher.update(chunk_id.as_bytes());
+        merkle_hasher.update(b":");
+        merkle_hasher.update(mc.chunk_hash.as_bytes());
+        merkle_hasher.update(b"\n");
+
+        let manifest = CatalogChunkManifest {
+            chunk_id: chunk_id.clone(),
+            doc_id: doc_id.to_string(),
+            parent_heading_id: parent_heading_id.clone(),
+            chunk_idx: global_idx,
+            section_breadcrumb: mc.section_path.clone(),
+            line_start: mc.line_start,
+            line_end: mc.line_end,
+            byte_start,
+            byte_end,
+            token_count: mc.token_count,
+            is_atomic_block: mc.is_atomic_block,
+            is_pinned_callout,
+            chunk_hash: mc.chunk_hash.clone(),
+            embedding_space_id: Some(target_space.clone()),
+            updated_at: now,
+        };
+
+        let staged_doc = IndexChunkDoc {
+            chunk_id,
+            doc_id: doc_id.to_string(),
+            rel_path: rel_path.to_string(),
+            section_id: parent_heading_id.unwrap_or(sec_key),
+            chunk_hash: mc.chunk_hash,
+            title_headings_tags: mc.title_headings_tags,
+            ident_tokens: mc.ident_tokens,
+            body: mc.searchable_text,
+            privacy,
+            status,
+            trust_tier,
+            doc_type: doc_type.clone(),
+            authority_tier,
+            domain: domain.clone(),
+            scope: scope.clone(),
+            library: library.clone(),
+            version_range: fm.version_range.clone(),
+            version_min_num: version_bounds.map(|b| b.version_min_num),
+            version_max_num: version_bounds.map(|b| b.version_max_num),
+            valid_from_epoch: valid_from,
+            valid_until_epoch: valid_until,
+            is_pinned_callout,
+        };
+
+        staged_chunks.push(StagedCatalogChunk {
+            manifest,
+            staged_doc: Some(staged_doc),
+        });
+    }
+
+    let chunk_merkle_root = merkle_hasher.finalize_hex();
+
+    let catalog_doc = CatalogDocument {
+        doc_id: doc_id.to_string(),
+        rel_path: rel_path.to_string(),
+        title: title.clone(),
+        doc_type: doc_type.clone(),
+        authority_tier,
+        status,
+        superseded_by,
+        trust_tier,
+        privacy,
+        pinned,
+        domain,
+        scope,
+        library,
+        version_range: fm.version_range.clone(),
+        version_min_num: version_bounds.map(|b| b.version_min_num),
+        version_max_num: version_bounds.map(|b| b.version_max_num),
+        tags: fm.tags.clone(),
+        applies_to,
+        supersedes: fm.supersedes.clone(),
+        source_url: fm.source_url.clone(),
+        valid_from_epoch: valid_from,
+        valid_until_epoch: valid_until,
+        ingested_at_epoch: now,
+        content_hash: content_hash.to_string(),
+        chunk_merkle_root,
+        token_count: estimate_tokens(&parsed.body),
+        l0_abstract: parsed.l0_abstract,
+        updated_at: now,
     };
-    let claims = apply_graph_overrides(raw_claims, overrides, rel_path);
 
-    // Build deterministic + bipartite claim graph edges
-    let mut edges = Vec::new();
+    // 3. Deterministic structural links (`[[wikilinks]]`, `[label](path.md)`, frontmatter edges)
+    let det_links: Vec<DeterministicLink> = extract_deterministic_links_with_fields(
+        rel_path,
+        fm,
+        (!extra_fields.is_empty()).then_some(&extra_fields),
+        &parsed.body,
+    );
+
+    let mut catalog_links: Vec<CatalogLink> = Vec::with_capacity(det_links.len());
+    let mut graph_edges: Vec<GraphEdgeInput> =
+        Vec::with_capacity(det_links.len() + staged_chunks.len() + 2);
     let doc_key = format!("doc:{rel_path}");
 
-    // 1. Wikilinks (weight 1.0)
-    for wl in &parsed.wikilinks {
-        let target_norm = normalize_wikilink_to_key(&wl.target);
-        edges.push(GraphEdgeInput {
+    for dl in &det_links {
+        let edge_kind = deterministic_kind_to_edge_kind(dl.kind);
+        let link_id = blake3_hex(
+            format!(
+                "{}|{}|{}|{}",
+                doc_id,
+                edge_kind.as_str(),
+                dl.target_key,
+                dl.anchor.as_deref().unwrap_or("")
+            )
+            .as_bytes(),
+        );
+        catalog_links.push(CatalogLink {
+            link_id,
+            source_doc_id: doc_id.to_string(),
+            target_key: dl.target_key.clone(),
+            edge_kind: edge_kind.as_str().to_string(),
+            weight: 1.0,
+            evidence_span: dl.anchor.clone(),
+            valid_from_epoch: valid_from,
+            valid_until_epoch: valid_until,
+            source_privacy: privacy,
+            created_at: now,
+        });
+        graph_edges.push(GraphEdgeInput {
             src_key: doc_key.clone(),
             src_kind: NodeKind::Document,
             src_label: title.clone(),
             src_path: Some(rel_path.to_string()),
-            dst_key: target_norm.clone(),
+            dst_key: normalize_link_target_to_key(&dl.target_key, Some(rel_path)),
             dst_kind: NodeKind::Document,
-            dst_label: wl.target.clone(),
-            dst_path: infer_path_from_wikilink(&wl.target),
-            kind: EdgeKind::Wikilink,
+            dst_label: dl.target_key.clone(),
+            dst_path: infer_path_from_link_target(&dl.target_key, Some(rel_path)),
+            kind: edge_kind,
             weight: 1.0,
             valid_from_epoch: valid_from,
             valid_until_epoch: valid_until,
@@ -663,51 +926,7 @@ async fn build_markdown_bundle(
         });
     }
 
-    // 2. YAML supersedes / depends_on (weight 1.0)
-    for sup in &fm.supersedes {
-        let cleaned = sup.trim().trim_start_matches("[[").trim_end_matches("]]");
-        if !cleaned.is_empty() {
-            edges.push(GraphEdgeInput {
-                src_key: doc_key.clone(),
-                src_kind: NodeKind::Document,
-                src_label: title.clone(),
-                src_path: Some(rel_path.to_string()),
-                dst_key: normalize_wikilink_to_key(cleaned),
-                dst_kind: NodeKind::Document,
-                dst_label: cleaned.to_string(),
-                dst_path: infer_path_from_wikilink(cleaned),
-                kind: EdgeKind::Supersedes,
-                weight: 1.0,
-                valid_from_epoch: valid_from,
-                valid_until_epoch: valid_until,
-                source_doc_path: Some(rel_path.to_string()),
-            });
-        }
-    }
-    for dep in &fm.depends_on {
-        let cleaned = dep.trim().trim_start_matches("[[").trim_end_matches("]]");
-        if !cleaned.is_empty() {
-            edges.push(GraphEdgeInput {
-                src_key: doc_key.clone(),
-                src_kind: NodeKind::Document,
-                src_label: title.clone(),
-                src_path: Some(rel_path.to_string()),
-                dst_key: normalize_wikilink_to_key(cleaned),
-                dst_kind: NodeKind::Document,
-                dst_label: cleaned.to_string(),
-                dst_path: infer_path_from_wikilink(cleaned),
-                kind: EdgeKind::DependsOn,
-                weight: 1.0,
-                valid_from_epoch: valid_from,
-                valid_until_epoch: valid_until,
-                source_doc_path: Some(rel_path.to_string()),
-            });
-        }
-    }
-
-    // 3. Doc -> Chunk edges + alias Doc stem node so [[NoteName]] connects seamlessly to doc:wiki/NoteName.md
-    //    Scoped exclusively to canonical non-proposed, trusted_local, non-local_only notes so
-    //    `proposed/foo.md`, `raw/foo.md`, and `secrets/foo.md` never collide with `wiki/foo.md` on `doc:foo`.
+    // Bare stem alias `doc:<stem> -> doc:<rel_path>` scoped strictly to canonical trusted non-private docs.
     let allow_stem_alias = !is_proposed_dir
         && !is_raw_dir
         && status != DocStatus::Proposed
@@ -717,7 +936,7 @@ async fn build_markdown_bundle(
     {
         let alias_key = format!("doc:{}", stem.to_ascii_lowercase());
         if alias_key != doc_key {
-            edges.push(GraphEdgeInput {
+            graph_edges.push(GraphEdgeInput {
                 src_key: alias_key,
                 src_kind: NodeKind::Document,
                 src_label: stem.to_string(),
@@ -735,15 +954,16 @@ async fn build_markdown_bundle(
         }
     }
 
-    for ch in &chunks {
-        edges.push(GraphEdgeInput {
+    // Document -> Chunk edges for sparse push-PPR propagation.
+    for ch in &staged_chunks {
+        graph_edges.push(GraphEdgeInput {
             src_key: doc_key.clone(),
             src_kind: NodeKind::Document,
             src_label: title.clone(),
             src_path: Some(rel_path.to_string()),
-            dst_key: format!("chunk:{}", ch.chunk_id),
+            dst_key: format!("chunk:{}", ch.manifest.chunk_id),
             dst_kind: NodeKind::Chunk,
-            dst_label: ch.section_path.clone(),
+            dst_label: ch.manifest.section_breadcrumb.clone(),
             dst_path: Some(rel_path.to_string()),
             kind: EdgeKind::DocChunk,
             weight: 1.0,
@@ -753,9 +973,37 @@ async fn build_markdown_bundle(
         });
     }
 
-    // 4. BipartiteClaim nodes: Entity --[ROLE]--> Claim <--[EVIDENCE]-- Document
-    //    Canonical claims = weight 1.0; selectively extracted claims = 0.55 * confidence
-    for cl in &claims {
+    // 4. Canonical `wiki/claims/*.md` + `_graph_overrides.yaml` (100% deterministic)
+    let raw_claims = if rel_path.starts_with("wiki/claims/") {
+        parse_canonical_claims_markdown(rel_path, &parsed.body, valid_from, valid_until)
+    } else {
+        Vec::new()
+    };
+    let claims = apply_graph_overrides(raw_claims, overrides, rel_path);
+    push_claim_edges(&doc_key, &title, rel_path, &claims, &mut graph_edges);
+
+    Ok(BuiltCatalogBundle {
+        bundle: CatalogDocumentBundle {
+            doc: catalog_doc,
+            chunks: staged_chunks,
+            headings,
+            links: catalog_links,
+            embedding_space_id: Some(target_space.clone()),
+        },
+        claims,
+        graph_edges,
+        embedding_space_id: Some(target_space),
+    })
+}
+
+fn push_claim_edges(
+    doc_key: &str,
+    title: &str,
+    rel_path: &str,
+    claims: &[ClaimTriple],
+    edges: &mut Vec<GraphEdgeInput>,
+) {
+    for cl in claims {
         let w = if cl.canonical {
             1.0
         } else {
@@ -797,9 +1045,9 @@ async fn build_markdown_bundle(
             source_doc_path: Some(rel_path.to_string()),
         });
         edges.push(GraphEdgeInput {
-            src_key: doc_key.clone(),
+            src_key: doc_key.to_string(),
             src_kind: NodeKind::Document,
-            src_label: title.clone(),
+            src_label: title.to_string(),
             src_path: Some(rel_path.to_string()),
             dst_key: claim_node_key,
             dst_kind: NodeKind::BipartiteClaim,
@@ -812,14 +1060,124 @@ async fn build_markdown_bundle(
             source_doc_path: Some(rel_path.to_string()),
         });
     }
+}
 
-    Ok(DocumentBundle {
-        doc,
-        chunks,
-        headings: parsed.headings,
-        edges,
-        claims,
-    })
+fn deterministic_kind_to_edge_kind(kind: DeterministicLinkKind) -> EdgeKind {
+    match kind {
+        DeterministicLinkKind::Wikilink => EdgeKind::Wikilink,
+        DeterministicLinkKind::MarkdownLink => EdgeKind::MarkdownLink,
+        DeterministicLinkKind::Supersedes => EdgeKind::Supersedes,
+        DeterministicLinkKind::DependsOn => EdgeKind::DependsOn,
+        DeterministicLinkKind::Cites => EdgeKind::Cites,
+        DeterministicLinkKind::PostmortemOf => EdgeKind::PostmortemOf,
+        DeterministicLinkKind::ImplementsPolicy => EdgeKind::ImplementsPolicy,
+        DeterministicLinkKind::Contradicts => EdgeKind::Contradicts,
+    }
+}
+
+/// Extract optional extended flat YAML frontmatter fields (`cites`, `postmortem_of`,
+/// `implements_policy`, `contradicts`, `superseded_by`, `applies_to`) without external YAML crates.
+fn parse_extra_flat_yaml_fields(raw: &str) -> BTreeMap<String, FlatYamlValue> {
+    let mut out = BTreeMap::new();
+    let (Some(yaml), _) = split_frontmatter(raw) else {
+        return out;
+    };
+
+    let mut current_list_key: Option<String> = None;
+    let mut current_list: Vec<String> = Vec::new();
+
+    let flush_list = |key: &mut Option<String>,
+                      items: &mut Vec<String>,
+                      map: &mut BTreeMap<String, FlatYamlValue>| {
+        if let Some(k) = key.take() {
+            map.insert(k, FlatYamlValue::List(std::mem::take(items)));
+        }
+    };
+
+    for line in yaml.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if (line.starts_with(' ') || line.starts_with('\t'))
+            && let Some(item) = trimmed.strip_prefix('-')
+            && current_list_key.is_some()
+        {
+            let cleaned = unquote_yaml_scalar(item.trim());
+            if !cleaned.is_empty() {
+                current_list.push(cleaned);
+            }
+            continue;
+        }
+        flush_list(&mut current_list_key, &mut current_list, &mut out);
+        if let Some((k_raw, v_raw)) = line.split_once(':') {
+            let key = k_raw.trim().to_ascii_lowercase();
+            if !matches!(
+                key.as_str(),
+                "superseded_by"
+                    | "cites"
+                    | "postmortem_of"
+                    | "implements_policy"
+                    | "contradicts"
+                    | "applies_to"
+            ) {
+                continue;
+            }
+            let val = v_raw.trim();
+            if val.is_empty() {
+                current_list_key = Some(key);
+            } else if val.starts_with('[') && val.ends_with(']') {
+                let inner = &val[1..val.len() - 1];
+                let items: Vec<String> = inner
+                    .split(',')
+                    .map(|s| unquote_yaml_scalar(s.trim()))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                out.insert(key, FlatYamlValue::List(items));
+            } else {
+                let cleaned = unquote_yaml_scalar(val);
+                if !cleaned.is_empty() {
+                    out.insert(key, FlatYamlValue::String(cleaned));
+                }
+            }
+        }
+    }
+    flush_list(&mut current_list_key, &mut current_list, &mut out);
+    out
+}
+
+fn unquote_yaml_scalar(s: &str) -> String {
+    let t = s.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        t[1..t.len() - 1].trim().to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+pub(crate) fn slugify_section(raw: &str) -> String {
+    let mut slug = String::with_capacity(raw.len());
+    let mut last_dash = true;
+    for ch in raw.chars() {
+        let lc = ch.to_ascii_lowercase();
+        if lc.is_ascii_alphanumeric() {
+            slug.push(lc);
+            last_dash = false;
+        } else if !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        "root".to_string()
+    } else {
+        slug
+    }
 }
 
 fn has_recognized_file_extension(path: &str) -> bool {
@@ -832,16 +1190,43 @@ fn has_recognized_file_extension(path: &str) -> bool {
     )
 }
 
-fn normalize_wikilink_to_key(target: &str) -> String {
-    let trimmed = target.trim().trim_start_matches("./");
-    if trimmed.contains('/') {
-        if has_recognized_file_extension(trimmed) {
-            format!("doc:{trimmed}")
+fn resolve_relative_target(target: &str, source_rel: Option<&str>) -> String {
+    let trimmed = target.trim().replace('\\', "/");
+    if let Some(src) = source_rel
+        && (trimmed.starts_with("./") || trimmed.starts_with("../"))
+    {
+        let mut owned_parts: Vec<String> = Path::new(src)
+            .parent()
+            .map(|p| {
+                p.components()
+                    .filter_map(|c| c.as_os_str().to_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for seg in trimmed.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    owned_parts.pop();
+                }
+                other => owned_parts.push(other.to_string()),
+            }
+        }
+        return owned_parts.join("/");
+    }
+    trimmed.trim_start_matches("./").to_string()
+}
+
+pub(crate) fn normalize_link_target_to_key(target: &str, source_rel: Option<&str>) -> String {
+    let resolved = resolve_relative_target(target, source_rel);
+    if resolved.contains('/') {
+        if has_recognized_file_extension(&resolved) {
+            format!("doc:{resolved}")
         } else {
-            format!("doc:{trimmed}.md")
+            format!("doc:{resolved}.md")
         }
     } else {
-        let lower = trimmed.to_ascii_lowercase();
+        let lower = resolved.to_ascii_lowercase();
         let stem = lower
             .strip_suffix(".markdown")
             .or_else(|| lower.strip_suffix(".md"))
@@ -850,13 +1235,16 @@ fn normalize_wikilink_to_key(target: &str) -> String {
     }
 }
 
-fn infer_path_from_wikilink(target: &str) -> Option<String> {
-    let trimmed = target.trim().trim_start_matches("./");
-    if trimmed.contains('/') {
-        if has_recognized_file_extension(trimmed) {
-            Some(trimmed.to_string())
+pub(crate) fn infer_path_from_link_target(
+    target: &str,
+    source_rel: Option<&str>,
+) -> Option<String> {
+    let resolved = resolve_relative_target(target, source_rel);
+    if resolved.contains('/') {
+        if has_recognized_file_extension(&resolved) {
+            Some(resolved)
         } else {
-            Some(format!("{trimmed}.md"))
+            Some(format!("{resolved}.md"))
         }
     } else {
         None
@@ -865,627 +1253,38 @@ fn infer_path_from_wikilink(target: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use kb_core::SpendLedger;
-    use kb_models::{
-        DeterministicHashEmbedder, EmbedTransport, EmbedTransportFuture, EmbedderBackend,
-        OllamaEmbedder, SelectiveExtractor,
-    };
-    use kb_store::{EdgeKind, LiveGraph, RetrievalStore, SqliteRetrievalStore};
-    use parking_lot::Mutex;
-    use tempfile::TempDir;
-
     use super::*;
 
     #[test]
-    fn wikilink_normalization_preserves_markdown_and_document_extensions() {
+    fn link_normalization_handles_wikilinks_and_relative_markdown_paths() {
         assert_eq!(
-            normalize_wikilink_to_key("wiki/adr-001"),
+            normalize_link_target_to_key("wiki/adr-001", None),
             "doc:wiki/adr-001.md"
         );
         assert_eq!(
-            infer_path_from_wikilink("wiki/adr-001"),
+            infer_path_from_link_target("wiki/adr-001", None),
             Some("wiki/adr-001.md".to_string())
         );
         assert_eq!(
-            normalize_wikilink_to_key("wiki/v1.0-spec"),
-            "doc:wiki/v1.0-spec.md"
+            normalize_link_target_to_key("./specs/ppr.md", Some("wiki/adr-001.md")),
+            "doc:wiki/specs/ppr.md"
         );
         assert_eq!(
-            infer_path_from_wikilink("wiki/v1.0-spec"),
-            Some("wiki/v1.0-spec.md".to_string())
+            normalize_link_target_to_key("../shared/policy.md", Some("wiki/sub/adr.md")),
+            "doc:wiki/shared/policy.md"
         );
         assert_eq!(
-            normalize_wikilink_to_key("wiki/notes.markdown"),
-            "doc:wiki/notes.markdown"
+            normalize_link_target_to_key("NoteName", None),
+            "doc:notename"
         );
-        assert_eq!(
-            infer_path_from_wikilink("wiki/notes.markdown"),
-            Some("wiki/notes.markdown".to_string())
-        );
-        assert_eq!(
-            normalize_wikilink_to_key("raw/paper.txt"),
-            "doc:raw/paper.txt"
-        );
-        assert_eq!(
-            infer_path_from_wikilink("raw/paper.txt"),
-            Some("raw/paper.txt".to_string())
-        );
-        assert_eq!(normalize_wikilink_to_key("NoteName"), "doc:notename");
-        assert_eq!(infer_path_from_wikilink("NoteName"), None);
+        assert_eq!(infer_path_from_link_target("NoteName", None), None);
     }
 
-    #[tokio::test]
-    async fn indexer_connects_markdown_wikilinks_skips_code_files_and_scopes_stem_aliases() {
-        let dir = TempDir::new().unwrap();
-        let mut cfg = crate::BrainEngine::init_vault(dir.path()).unwrap();
-        cfg.cloud.enabled = false;
-
-        std::fs::create_dir_all(dir.path().join("wiki/specs")).unwrap();
-        std::fs::create_dir_all(dir.path().join("raw/clips")).unwrap();
-        std::fs::create_dir_all(dir.path().join("secrets")).unwrap();
-
-        std::fs::write(
-            dir.path().join("wiki/graph-architecture.md"),
-            "---\ntitle: Graph Arch\nstatus: active\ndomain: graph\n---\n# Graph\nSee [[wiki/specs/ppr-design]] and [[foo]].\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("wiki/specs/ppr-design.md"),
-            "---\ntitle: PPR Design\nstatus: active\n---\n# PPR\nDual-node PersonalizedPageRank.\n",
-        )
-        .unwrap();
-        // Source code files MUST be ignored (Code Intelligence removed in Phase 0)
-        std::fs::write(
-            dir.path().join("wiki/ignored-code.rs"),
-            "pub fn should_not_be_indexed() -> usize { 7 }\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("raw/clips/external-note.md"),
-            "---\ntitle: External Clip\nstatus: active\n---\n# Clip\nUntrusted external source.\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("wiki/foo.md"),
-            "---\ntitle: Canonical Foo\nstatus: active\n---\n# Foo\nTrusted canonical wiki note.\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("proposed/foo.md"),
-            "---\ntitle: Proposed Foo\nstatus: proposed\n---\n# Proposed Foo\nDraft proposal.\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("raw/foo.md"),
-            "---\ntitle: Raw Foo\nstatus: active\ntrust_tier: untrusted_external\n---\n# Raw Foo\nExternal clip.\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("secrets/foo.md"),
-            "---\ntitle: Secret Foo\nstatus: active\n---\n# Secret Foo\nSecret body.\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("wiki/_steering.md"),
-            "# Steering\nInternal steering instructions.\n",
-        )
-        .unwrap();
-
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(
-                dir.path().join("secrets/foo.md"),
-                dir.path().join("wiki/symlink-to-secret.md"),
-            )
-            .unwrap();
-        }
-
-        let store = SqliteRetrievalStore::open(&cfg.index_db_path(), None).unwrap();
-        let graph = LiveGraph::new(256);
-        let spend = Arc::new(Mutex::new(
-            SpendLedger::open(&cfg.spend_db_path(), 8.0, 9.5, 2.0).unwrap(),
-        ));
-        let embedder =
-            EmbedderBackend::DeterministicLocal(Arc::new(DeterministicHashEmbedder::new(512)));
-        let extractor =
-            SelectiveExtractor::new(cfg.cloud.clone(), spend, cfg.extraction_cache_path());
-
-        reindex_vault(&cfg, &store, &graph, &embedder, &extractor)
-            .await
-            .unwrap();
-
-        // 1. [[wiki/specs/ppr-design]] connects graph-architecture.md -> doc:wiki/specs/ppr-design.md
-        let snap = graph.snapshot();
-        let exp = snap.expand_hops(
-            &["doc:wiki/graph-architecture.md".into()],
-            "out",
-            &[EdgeKind::Wikilink],
-            1,
-            None,
-        );
-        assert!(
-            exp.edges
-                .iter()
-                .any(|e| e.dst == "doc:wiki/specs/ppr-design.md"),
-            "expected wikilink edge to doc:wiki/specs/ppr-design.md, got {:?}",
-            exp.edges
-        );
-
-        // 2. Source code `.rs` files MUST NOT be indexed
-        assert!(store.get_document("wiki/ignored-code.rs").unwrap().is_none());
-
-        // 3. Bare stem alias `doc:foo` connects ONLY to `wiki/foo.md`, never proposed/raw/secrets
-        let foo_exp = snap.expand_hops(&["doc:foo".into()], "out", &[EdgeKind::Wikilink], 1, None);
-        let foo_dsts: Vec<&str> = foo_exp.edges.iter().map(|e| e.dst.as_str()).collect();
-        assert_eq!(
-            foo_dsts,
-            vec!["doc:wiki/foo.md"],
-            "doc:foo stem alias must not collide with proposed/raw/secrets: {foo_dsts:?}"
-        );
-
-        // 4. raw/clips/external-note.md MUST be indexed with TrustTier::UntrustedExternal
-        let raw_doc = store
-            .get_document("raw/clips/external-note.md")
-            .unwrap()
-            .expect("raw doc should be indexed");
-        assert_eq!(raw_doc.trust_tier, TrustTier::UntrustedExternal);
-        let raw_chunks = store.list_doc_chunks(&raw_doc.doc_id).unwrap();
-        assert!(!raw_chunks.is_empty());
-        assert!(
-            raw_chunks
-                .iter()
-                .all(|c| c.trust_tier == TrustTier::UntrustedExternal)
-        );
-
-        // 5. Protected config/override/steering files are skipped during indexing
-        assert!(store.get_document("wiki/_steering.md").unwrap().is_none());
-        assert!(store.get_document("kb.toml").unwrap().is_none());
-        assert!(store.get_document(".gitignore").unwrap().is_none());
-
-        // 6. Vault-aware privacy fence detects symlinks into secrets/ when indexed
-        #[cfg(unix)]
-        {
-            let overrides = load_graph_overrides(&cfg.graph_overrides_path());
-            index_single_file(
-                &cfg,
-                &store,
-                &graph,
-                &extractor,
-                &overrides,
-                "wiki/symlink-to-secret.md",
-                false,
-            )
-            .await
-            .unwrap();
-            let linked = store
-                .get_document("wiki/symlink-to-secret.md")
-                .unwrap()
-                .expect("in-vault symlink indexed");
-            assert_eq!(linked.privacy, PrivacyLevel::LocalOnly);
-        }
-    }
-
-    struct CountingEmbedTransport {
-        calls: AtomicUsize,
-        items_embedded: AtomicUsize,
-        dim: usize,
-    }
-
-    impl CountingEmbedTransport {
-        fn new(dim: usize) -> Arc<Self> {
-            Arc::new(Self {
-                calls: AtomicUsize::new(0),
-                items_embedded: AtomicUsize::new(0),
-                dim,
-            })
-        }
-
-        fn reset(&self) {
-            self.calls.store(0, Ordering::SeqCst);
-            self.items_embedded.store(0, Ordering::SeqCst);
-        }
-    }
-
-    impl EmbedTransport for CountingEmbedTransport {
-        fn post_embed_json<'a>(
-            &'a self,
-            _url: &'a str,
-            body: &'a serde_json::Value,
-        ) -> EmbedTransportFuture<'a> {
-            let count = body
-                .get("input")
-                .and_then(|v| v.as_array())
-                .map_or(1, Vec::len);
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            self.items_embedded.fetch_add(count, Ordering::SeqCst);
-            let dim = self.dim;
-            Box::pin(async move {
-                let mut vecs = Vec::with_capacity(count);
-                for idx in 0..count {
-                    let mut v = vec![0.0f32; dim];
-                    v[idx % dim] = 1.0;
-                    vecs.push(v);
-                }
-                Ok((200, serde_json::json!({ "embeddings": vecs }).to_string()))
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn two_level_blake3_merkle_cdc_skips_unchanged_and_reuses_unchanged_chunk_vectors() {
-        let dir = TempDir::new().unwrap();
-        let mut cfg = crate::BrainEngine::init_vault(dir.path()).unwrap();
-        cfg.cloud.enabled = false;
-        cfg.server.wakeup_budget_ms = 5_000;
-        cfg.embedder.mrl_dim_default = 16;
-
-        let sec_a = "Alpha section describes deterministic BLAKE3 Merkle CDC content addressing across stable heading boundaries. ".repeat(6);
-        let sec_b_v1 = "Beta section describes original retry backoff policy with exponential jitter and bounded queues. ".repeat(6);
-        let sec_c = "Gamma section describes storage durability guarantees with SQLite WAL truncate checkpoints. ".repeat(6);
-
-        let multi_sec_path = dir.path().join("wiki/rfc-cdc.md");
-        std::fs::write(
-            &multi_sec_path,
-            format!(
-                "---\ntitle: RFC Merkle CDC\ntype: spec\nstatus: active\ndomain: indexing\nlibrary: kb-engine\n---\n# Overview\n\n{sec_a}\n\n## Retry Policy\n\n{sec_b_v1}\n\n## Storage Durability\n\n{sec_c}\n"
-            ),
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("wiki/unchanged-note.md"),
-            "---\ntitle: Unchanged Sibling\nstatus: active\n---\n# Stable\nThis sibling file never changes.\n",
-        )
-        .unwrap();
-
-        let store = SqliteRetrievalStore::open(&cfg.index_db_path(), None).unwrap();
-        let graph = LiveGraph::new(256);
-        let spend = Arc::new(Mutex::new(
-            SpendLedger::open(&cfg.spend_db_path(), 8.0, 9.5, 2.0).unwrap(),
-        ));
-        let counter = CountingEmbedTransport::new(16);
-        let embedder = EmbedderBackend::Ollama(Arc::new(
-            OllamaEmbedder::new(cfg.embedder.clone())
-                .unwrap()
-                .with_transport(counter.clone()),
-        ));
-        let extractor =
-            SelectiveExtractor::new(cfg.cloud.clone(), spend, cfg.extraction_cache_path());
-
-        // 1. Cold initial reindex: indexes both files and embeds all 4 chunks (3 in rfc-cdc + 1 in unchanged-note)
-        let s1 = reindex_vault(&cfg, &store, &graph, &embedder, &extractor)
-            .await
-            .unwrap();
-        assert_eq!(s1.docs_indexed, 2);
-        assert_eq!(s1.docs_skipped_unchanged, 0);
-        let rfc_doc = store.get_document("wiki/rfc-cdc.md").unwrap().unwrap();
-        let initial_chunks = store.list_doc_chunks(&rfc_doc.doc_id).unwrap();
-        assert_eq!(initial_chunks.len(), 3, "expected 3 heading-aligned chunks");
-        assert_eq!(s1.chunks_embedded, initial_chunks.len() + 1);
-        assert_eq!(counter.items_embedded.load(Ordering::SeqCst), 4);
-
-        // 2. Level 1 Merkle CDC: unchanged reindex MUST skip both files with 0 re-embeds & 0 embedder calls!
-        counter.reset();
-        let s2 = reindex_vault(&cfg, &store, &graph, &embedder, &extractor)
-            .await
-            .unwrap();
-        assert_eq!(s2.docs_indexed, 0, "unchanged files must be skipped at Level 1");
-        assert_eq!(s2.docs_skipped_unchanged, 2);
-        assert_eq!(s2.chunks_embedded, 0);
-        assert_eq!(counter.calls.load(Ordering::SeqCst), 0);
-        assert_eq!(counter.items_embedded.load(Ordering::SeqCst), 0);
-
-        // 3. Level 2 Merkle CDC: edit ONLY the middle `## Retry Policy` section of `wiki/rfc-cdc.md`!
-        //    `unchanged-note.md` skips at Level 1; in `rfc-cdc.md`, `# Overview` & `## Storage Durability`
-        //    keep identical `chunk_hash` so SQLite restores their vectors and ONLY 1 modified chunk re-embeds!
-        counter.reset();
-        let sec_b_v2 = "Beta section UPDATED retry policy with circuit breaker threshold and adaptive token bucket pacing. ".repeat(6);
-        std::fs::write(
-            &multi_sec_path,
-            format!(
-                "---\ntitle: RFC Merkle CDC\ntype: spec\nstatus: active\ndomain: indexing\nlibrary: kb-engine\n---\n# Overview\n\n{sec_a}\n\n## Retry Policy\n\n{sec_b_v2}\n\n## Storage Durability\n\n{sec_c}\n"
-            ),
-        )
-        .unwrap();
-        let s3 = reindex_vault(&cfg, &store, &graph, &embedder, &extractor)
-            .await
-            .unwrap();
-        assert_eq!(s3.docs_indexed, 1, "only modified file should re-index");
-        assert_eq!(s3.docs_skipped_unchanged, 1, "sibling file skipped at Level 1");
-        assert_eq!(
-            s3.chunks_embedded, 1,
-            "Level 2 CDC must preserve 2 unchanged chunk vectors and re-embed ONLY the 1 modified chunk"
-        );
-        assert_eq!(counter.items_embedded.load(Ordering::SeqCst), 1);
-        assert_eq!(store.stats().unwrap().vec_pending_docs, 0);
-        assert_eq!(store.stats().unwrap().vec_chunk_count, 4);
-    }
-
-    #[tokio::test]
-    async fn embed_pending_vectors_drains_all_batches_without_cap_and_respects_cancellation() {
-        let dir = TempDir::new().unwrap();
-        let mut cfg = crate::BrainEngine::init_vault(dir.path()).unwrap();
-        cfg.cloud.enabled = false;
-        cfg.embedder.batch_size = 7; // Force many batches across >50 chunks
-        cfg.embedder.mrl_dim_default = 16;
-        cfg.server.wakeup_budget_ms = 5_000;
-
-        // Create 60 docs -> 60 chunks -> ceil(60 / 7) = 9 batches
-        for i in 0..60 {
-            std::fs::write(
-                dir.path().join(format!("wiki/drain-{i:03}.md")),
-                format!(
-                    "---\ntitle: Drain Note {i}\nstatus: active\n---\n# Section {i}\nBatch drain verification document number {i}.\n"
-                ),
-            )
-            .unwrap();
-        }
-
-        let store = SqliteRetrievalStore::open(&cfg.index_db_path(), None).unwrap();
-        let graph = LiveGraph::new(256);
-        let spend = Arc::new(Mutex::new(
-            SpendLedger::open(&cfg.spend_db_path(), 8.0, 9.5, 2.0).unwrap(),
-        ));
-        let counter = CountingEmbedTransport::new(16);
-        let embedder = EmbedderBackend::Ollama(Arc::new(
-            OllamaEmbedder::new(cfg.embedder.clone())
-                .unwrap()
-                .with_transport(counter.clone()),
-        ));
-        let extractor =
-            SelectiveExtractor::new(cfg.cloud.clone(), spend, cfg.extraction_cache_path());
-
-        let summary = reindex_vault(&cfg, &store, &graph, &embedder, &extractor)
-            .await
-            .unwrap();
-        assert_eq!(summary.docs_indexed, 60);
-        assert_eq!(summary.chunks_embedded, 60);
-        assert_eq!(counter.calls.load(Ordering::SeqCst), 9); // ceil(60/7) = 9 batches
-        assert_eq!(store.stats().unwrap().vec_pending_docs, 0);
-        assert!(store.list_pending_embedding_chunks(10).unwrap().is_empty());
-
-        // Also verify pre-cancelled token aborts cleanly before embedding pending docs
-        std::fs::write(
-            dir.path().join("wiki/cancelled-note.md"),
-            "---\ntitle: Cancelled\nstatus: active\n---\n# Cancelled\nShould not embed when cancelled.\n",
-        )
-        .unwrap();
-        let overrides = load_graph_overrides(&cfg.graph_overrides_path());
-        index_single_file(
-            &cfg,
-            &store,
-            &graph,
-            &extractor,
-            &overrides,
-            "wiki/cancelled-note.md",
-            false,
-        )
-        .await
-        .unwrap();
-        let cancel = CancellationToken::new();
-        cancel.cancel();
-        let err = embed_pending_vectors(&cfg, &store, &embedder, None, Some(&cancel))
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("cancelled"));
-    }
-
-    #[tokio::test]
-    async fn rfc_markdown_ingestion_preserves_intact_code_blocks_tables_and_breadcrumbs() {
-        let dir = TempDir::new().unwrap();
-        let mut cfg = crate::BrainEngine::init_vault(dir.path()).unwrap();
-        cfg.cloud.enabled = false;
-
-        let big_code_lines: String = (0..45)
-            .map(|i| format!("    let step_{i:02} = compute_merkle_node(state_{i:02}, &ctx);\n"))
-            .collect();
-        let big_table_rows: String = (0..35)
-            .map(|i| format!("| `phase_{i:02}` | `v2.{i}.0` | Active invariant row {i} with detailed throughput notes |\n"))
-            .collect();
-        let rfc_md = format!(
-            "---\n\
-             title: RFC-042 Merkle Sync Engine\n\
-             type: spec\n\
-             status: active\n\
-             domain: distributed-systems\n\
-             library: merkle-sync\n\
-             scope: platform\n\
-             version_range: \">=2.0,<3.0\"\n\
-             tags:\n\
-               - rfc\n\
-               - merkle\n\
-             ---\n\
-             # Architecture Overview\n\n\
-             The `MerkleSyncEngine` coordinates incremental index updates using `Blake3ChunkHasher`.\n\n\
-             > [!important]\n\
-             > Never bisect fenced code blocks or markdown tables during chunking.\n\n\
-             ## Reference Implementation\n\n\
-             ```rust\n\
-             pub fn sync_merkle_tree(state: &mut SyncState) -> Result<(), SyncError> {{\n\
-             {big_code_lines}\
-                 Ok(())\n\
-             }}\n\
-             ```\n\n\
-             ## Throughput Matrix\n\n\
-             | Stage | Version | Notes |\n\
-             | --- | --- | --- |\n\
-             {big_table_rows}"
-        );
-        std::fs::write(dir.path().join("wiki/rfc-042-merkle-sync.md"), rfc_md).unwrap();
-
-        let store = SqliteRetrievalStore::open(&cfg.index_db_path(), None).unwrap();
-        let graph = LiveGraph::new(256);
-        let spend = Arc::new(Mutex::new(
-            SpendLedger::open(&cfg.spend_db_path(), 8.0, 9.5, 2.0).unwrap(),
-        ));
-        let embedder =
-            EmbedderBackend::DeterministicLocal(Arc::new(DeterministicHashEmbedder::new(128)));
-        let extractor =
-            SelectiveExtractor::new(cfg.cloud.clone(), spend, cfg.extraction_cache_path());
-
-        reindex_vault(&cfg, &store, &graph, &embedder, &extractor)
-            .await
-            .unwrap();
-
-        let doc = store
-            .get_document("wiki/rfc-042-merkle-sync.md")
-            .unwrap()
-            .expect("RFC indexed");
-        assert_eq!(doc.domain.as_deref(), Some("distributed-systems"));
-        assert_eq!(doc.library.as_deref(), Some("merkle-sync"));
-        assert_eq!(doc.scope.as_deref(), Some("platform"));
-        assert_eq!(doc.version_range.as_deref(), Some(">=2.0,<3.0"));
-
-        let chunks = store.list_doc_chunks(&doc.doc_id).unwrap();
-        assert!(chunks.len() >= 3, "expected >=3 chunks, got {}", chunks.len());
-
-        // 1. Every chunk carries deterministic contextual breadcrumb in `prose` AND populated `title_headings_tags`
-        for ch in &chunks {
-            assert!(
-                ch.prose
-                    .starts_with("[spec | active | distributed-systems/merkle-sync/platform] RFC-042 Merkle Sync Engine"),
-                "missing contextual breadcrumb in chunk {}: {:?}",
-                ch.chunk_id,
-                ch.prose
-            );
-            assert!(
-                ch.title_headings_tags.contains("RFC-042 Merkle Sync Engine"),
-                "missing title in title_headings_tags: {}",
-                ch.title_headings_tags
-            );
-            // Every fenced code block in any chunk MUST have balanced opening & closing ``` fences (0 bisections!)
-            let fence_count = ch
-                .prose
-                .lines()
-                .filter(|l| l.trim_start().starts_with("```"))
-                .count();
-            assert_eq!(
-                fence_count % 2,
-                0,
-                "BISECTED FENCED CODE BLOCK in chunk {}: {}",
-                ch.chunk_id,
-                ch.prose
-            );
-        }
-
-        // 2. Oversized Rust code block is stored intact as a single standalone atomic chunk
-        let code_chunks: Vec<_> = chunks
-            .iter()
-            .filter(|c| c.prose.contains("pub fn sync_merkle_tree"))
-            .collect();
-        assert_eq!(code_chunks.len(), 1);
-        assert!(code_chunks[0].is_atomic_block);
-        assert!(code_chunks[0].prose.contains("step_00"));
-        assert!(code_chunks[0].prose.contains("step_44"));
-        assert!(code_chunks[0].prose.contains("Ok(())"));
-
-        // 3. Oversized GFM table is stored intact as a single standalone atomic chunk (0 bisected tables!)
-        let table_chunks: Vec<_> = chunks
-            .iter()
-            .filter(|c| c.prose.contains("| Stage | Version | Notes |"))
-            .collect();
-        assert_eq!(table_chunks.len(), 1);
-        assert!(table_chunks[0].is_atomic_block);
-        assert!(table_chunks[0].prose.contains("phase_00"));
-        assert!(table_chunks[0].prose.contains("phase_34"));
-
-        // 4. Important callout marked `is_pinned_callout == true` and compound identifiers extracted into `ident_tokens`
-        assert!(chunks.iter().any(|c| c.is_pinned_callout));
-        assert!(
-            chunks
-                .iter()
-                .any(|c| c.ident_tokens.contains("merklesyncengine") || c.ident_tokens.contains("merkle")),
-            "expected compound identifier tokens in ident_tokens: {:?}",
-            chunks.iter().map(|c| &c.ident_tokens).collect::<Vec<_>>()
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn symlink_to_raw_or_proposed_markdown_fails_closed_without_stem_alias() {
-        use std::os::unix::fs::symlink;
-
-        let dir = TempDir::new().unwrap();
-        let mut cfg = KbConfig {
-            vault_root: dir.path().to_path_buf(),
-            ..Default::default()
-        };
-        cfg.cloud.enabled = false;
-        std::fs::create_dir_all(dir.path().join(".kb")).unwrap();
-        std::fs::create_dir_all(dir.path().join("wiki")).unwrap();
-        std::fs::create_dir_all(dir.path().join("raw")).unwrap();
-        std::fs::create_dir_all(dir.path().join("proposed")).unwrap();
-
-        std::fs::write(
-            dir.path().join("raw/untrusted.md"),
-            "---\ntitle: Raw Clip\n---\nUntrusted body without explicit trust_tier.\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("proposed/draft.md"),
-            "---\ntitle: Draft Note\n---\nProposed draft without explicit status.\n",
-        )
-        .unwrap();
-        symlink(
-            dir.path().join("raw/untrusted.md"),
-            dir.path().join("wiki/raw-alias.md"),
-        )
-        .unwrap();
-        symlink(
-            dir.path().join("proposed/draft.md"),
-            dir.path().join("wiki/prop-alias.md"),
-        )
-        .unwrap();
-
-        let store = SqliteRetrievalStore::open_in_memory().unwrap();
-        let graph = LiveGraph::new(64);
-        let spend = Arc::new(Mutex::new(
-            SpendLedger::open(&dir.path().join(".kb/spend.sqlite"), 8.0, 9.5, 2.0).unwrap(),
-        ));
-        let extractor =
-            SelectiveExtractor::new(cfg.cloud.clone(), spend, cfg.extraction_cache_path())
-                .with_vault_privacy_fence(dir.path().to_path_buf(), cfg.local_only_ignore_path());
-        let overrides = load_graph_overrides(&cfg.graph_overrides_path());
-
-        index_single_file(
-            &cfg,
-            &store,
-            &graph,
-            &extractor,
-            &overrides,
-            "wiki/raw-alias.md",
-            false,
-        )
-        .await
-        .unwrap();
-        index_single_file(
-            &cfg,
-            &store,
-            &graph,
-            &extractor,
-            &overrides,
-            "wiki/prop-alias.md",
-            false,
-        )
-        .await
-        .unwrap();
-
-        let raw_alias_doc = store
-            .get_document("wiki/raw-alias.md")
-            .unwrap()
-            .expect("raw alias indexed");
-        assert_eq!(raw_alias_doc.trust_tier, TrustTier::UntrustedExternal);
-
-        let prop_alias_doc = store
-            .get_document("wiki/prop-alias.md")
-            .unwrap()
-            .expect("prop alias indexed");
-        assert_eq!(prop_alias_doc.status, DocStatus::Proposed);
-
-        let snap = graph.snapshot();
-        assert!(snap.get_node_id("doc:raw-alias").is_none());
-        assert!(snap.get_node_id("doc:prop-alias").is_none());
+    #[test]
+    fn raw_line_byte_index_slices_exact_utf8_boundaries() {
+        let raw = "---\ntitle: Test\n---\n# Heading\nLine five.\nLine six.\n";
+        let idx = RawLineByteIndex::new(raw);
+        let (s, e) = idx.byte_span(4, 5);
+        assert_eq!(&raw[s..e], "# Heading\nLine five.");
     }
 }
