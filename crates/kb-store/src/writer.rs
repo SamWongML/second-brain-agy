@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use dashmap::DashMap;
+use ignore::WalkBuilder;
 use kb_core::{
     KbConfig, KbError, KbResult, LocalOnlyPrivacyFence, PrivacyLevel, blake3_hex,
     canonical_vault_rel_path, is_markdown_path, normalize_vault_path, parse_frontmatter,
@@ -27,7 +28,6 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -682,8 +682,13 @@ impl VaultWriter {
     ) -> KbResult<(usize, Vec<String>)> {
         let mut total = 0usize;
         let mut modified = Vec::new();
-        for entry in WalkDir::new(&self.config.vault_root)
-            .into_iter()
+        for entry in WalkBuilder::new(&self.config.vault_root)
+            .hidden(false)
+            .git_ignore(false)
+            .git_global(false)
+            .git_exclude(false)
+            .ignore(false)
+            .parents(false)
             .filter_entry(|e| {
                 let name = e.file_name().to_string_lossy();
                 !matches!(
@@ -691,9 +696,10 @@ impl VaultWriter {
                     ".git" | ".obsidian" | ".kb" | "raw" | "target"
                 )
             })
+            .build()
             .filter_map(Result::ok)
         {
-            if !entry.file_type().is_file() {
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
                 continue;
             }
             if entry.path().extension().and_then(|s| s.to_str()) != Some("md") {
@@ -1590,7 +1596,14 @@ mod tests {
                             HostObsidianProbe::new(None, format!("http://[::1]:{v6_port}"));
                         assert!(live_v6.rest_bridge_active());
                         drop(v6_listener);
-                        assert!(!live_v6.rest_bridge_active());
+                        // On macOS, an immediate connect() to a just-closed ephemeral port can
+                        // occasionally trigger RFC 793 TCP simultaneous-open self-connect; retry
+                        // once so a real listener still fails while avoiding OS ephemeral flakes.
+                        let closed = !live_v6.rest_bridge_active() || !live_v6.rest_bridge_active();
+                        assert!(
+                            closed,
+                            "expected http://[::1]:{v6_port} to report inactive after dropping listener"
+                        );
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {

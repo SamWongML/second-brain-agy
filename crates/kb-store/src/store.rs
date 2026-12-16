@@ -84,7 +84,6 @@ pub struct ScoredTriple {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoreStats {
     pub sqlite_version: String,
-    pub sqlite_vec_loaded: bool,
     pub doc_count: usize,
     pub chunk_count: usize,
     pub vec_chunk_count: usize,
@@ -163,37 +162,21 @@ pub trait RetrievalStore: Send + Sync {
     fn stats(&self) -> KbResult<StoreStats>;
 }
 
-/// V1 Single-file ACID SQLite WAL store.
+/// Compatibility SQLite WAL store retained during the Wave 2 -> Wave 3 cutover.
+/// New Wave 3 engine code should use [`crate::CatalogSqliteStore`] + [`crate::LanceSearchIndex`].
 pub struct SqliteRetrievalStore {
     conn: Mutex<Connection>,
-    sqlite_vec_loaded: bool,
 }
 
 impl SqliteRetrievalStore {
-    pub fn open(path: &Path, sqlite_vec_ext: Option<&Path>) -> KbResult<Self> {
+    pub fn open(path: &Path, _unused_ext: Option<&Path>) -> KbResult<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path).map_err(|e| KbError::Storage(e.to_string()))?;
-        let mut sqlite_vec_loaded = false;
-        if let Some(ext_path) = sqlite_vec_ext
-            && ext_path.exists()
-        {
-            // SAFETY: Loading an explicit user-configured SQLite extension path.
-            unsafe {
-                if conn.load_extension_enable().is_ok() {
-                    if conn.load_extension(ext_path, None).is_ok() {
-                        sqlite_vec_loaded = true;
-                    }
-                    let _ = conn.load_extension_disable();
-                }
-            }
-        }
-
         Self::init_schema(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
-            sqlite_vec_loaded,
         })
     }
 
@@ -202,7 +185,6 @@ impl SqliteRetrievalStore {
         Self::init_schema(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
-            sqlite_vec_loaded: false,
         })
     }
 
@@ -245,7 +227,6 @@ impl SqliteRetrievalStore {
                      DROP TABLE IF EXISTS symbols;
                      DROP TABLE IF EXISTS triples;
                      DROP TABLE IF EXISTS graph_edges;
-                     DROP TABLE IF EXISTS mental_models;
                      DROP TABLE IF EXISTS documents;
                      PRAGMA foreign_keys=ON;",
                 )
@@ -463,85 +444,40 @@ impl SqliteRetrievalStore {
         })
     }
 
-    /// Build offline entity synonymy edges (`sim >= threshold`, weight `0.70`) from entity surface
-    /// forms in stored triples, excluding `contradicts`/`compares_to` pairs and distinct
-    /// numbered/versioned entities.
-    pub fn compute_entity_synonymy_edges(&self, threshold: f32) -> KbResult<Vec<GraphEdgeInput>> {
+    /// Linear-time O(E) canonical-form synonymy bucketing retained strictly for Wave-2 engine
+    /// compatibility; O(E^2) lexical pairwise comparison has been removed in favor of O(log E)
+    /// ANN k-NN synonymy via [`crate::discover_ann_synonymy_edges`] and
+    /// [`crate::SearchIndex::search_claim_neighbors`].
+    pub fn compute_entity_synonymy_edges(&self, _threshold: f32) -> KbResult<Vec<GraphEdgeInput>> {
         let TripleEntityCorpus {
             entities: entities_map,
             excluded_pairs,
         } = self.load_triple_entities_and_exclusions()?;
-        let prepared: Vec<(String, String, HashMap<String, f32>)> = entities_map
-            .into_iter()
-            .map(|(norm, raw)| {
-                let canon = canonical_alnum_form(&norm);
-                let feats = entity_surface_features(&raw, &norm);
-                (norm, canon, feats)
-            })
-            .collect();
 
-        let mut syn_edges = Vec::new();
-        for i in 0..prepared.len() {
-            for j in (i + 1)..prepared.len() {
-                let (ref norm_a, ref canon_a, ref feats_a) = prepared[i];
-                let (ref norm_b, ref canon_b, ref feats_b) = prepared[j];
-                if excluded_pairs.contains(&ordered_entity_pair(norm_a, norm_b)) {
-                    continue;
-                }
-                if has_conflicting_digit_sequences(norm_a, norm_b) {
-                    continue;
-                }
-                let sim = if !canon_a.is_empty() && canon_a == canon_b {
-                    1.0
-                } else {
-                    sparse_cosine(feats_a, feats_b)
-                };
-                if sim >= threshold {
-                    syn_edges.push(build_synonymy_edge(norm_a, norm_b));
-                }
+        let mut buckets: HashMap<String, Vec<String>> = HashMap::new();
+        for norm in entities_map.into_keys() {
+            let canon = canonical_alnum_form(&norm);
+            if !canon.is_empty() {
+                buckets.entry(canon).or_default().push(norm);
             }
         }
-        Ok(syn_edges)
-    }
 
-    /// Build entity synonymy edges (`cos >= threshold`, weight `0.70`) from dedicated per-entity
-    /// embeddings, still excluding `contradicts`/`compares_to` pairs and distinct
-    /// numbered/versioned entities.
-    #[cfg(test)]
-    pub(crate) fn compute_entity_synonymy_edges_with_embeddings(
-        &self,
-        threshold: f32,
-        entity_embeddings: &HashMap<String, Vec<f32>>,
-    ) -> KbResult<Vec<GraphEdgeInput>> {
-        let TripleEntityCorpus { excluded_pairs, .. } =
-            self.load_triple_entities_and_exclusions()?;
-        let mut sorted_inputs: Vec<(&String, &Vec<f32>)> = entity_embeddings.iter().collect();
-        sorted_inputs.sort_by(|a, b| a.0.cmp(b.0));
-        let mut norm_embeds: BTreeMap<String, &[f32]> = BTreeMap::new();
-        for (raw_key, vec) in sorted_inputs {
-            let norm = raw_key.trim().to_ascii_lowercase();
-            if norm.is_empty() || vec.is_empty() {
+        let mut syn_edges = Vec::new();
+        for mut group in buckets.into_values() {
+            if group.len() < 2 {
                 continue;
             }
-            norm_embeds.entry(norm).or_insert(vec.as_slice());
-        }
-        let entities: Vec<(String, &[f32])> = norm_embeds.into_iter().collect();
-
-        let mut syn_edges = Vec::new();
-        for i in 0..entities.len() {
-            for j in (i + 1)..entities.len() {
-                let (ref norm_a, vec_a) = entities[i];
-                let (ref norm_b, vec_b) = entities[j];
-                if excluded_pairs.contains(&ordered_entity_pair(norm_a, norm_b)) {
+            group.sort();
+            // Link canonical surface variants within this O(1) collision bucket via star anchor.
+            let anchor = &group[0];
+            for other in group.iter().skip(1) {
+                if excluded_pairs.contains(&ordered_entity_pair(anchor, other)) {
                     continue;
                 }
-                if has_conflicting_digit_sequences(norm_a, norm_b) {
+                if has_conflicting_digit_sequences(anchor, other) {
                     continue;
                 }
-                let sim = cosine_f32(vec_a, vec_b);
-                if sim >= threshold {
-                    syn_edges.push(build_synonymy_edge(norm_a, norm_b));
-                }
+                syn_edges.push(build_synonymy_edge(anchor, other));
             }
         }
         Ok(syn_edges)
@@ -1112,7 +1048,15 @@ impl RetrievalStore for SqliteRetrievalStore {
                 let version_range: Option<String> = r.get(22)?;
                 let tags_json: String = r.get(23)?;
                 let rank: f64 = r.get(24)?;
-                Ok((chunk, domain, scope, library, version_range, tags_json, rank))
+                Ok((
+                    chunk,
+                    domain,
+                    scope,
+                    library,
+                    version_range,
+                    tags_json,
+                    rank,
+                ))
             })
             .map_err(|e| KbError::Storage(e.to_string()))?;
 
@@ -1676,7 +1620,6 @@ impl RetrievalStore for SqliteRetrievalStore {
         );
         Ok(StoreStats {
             sqlite_version,
-            sqlite_vec_loaded: self.sqlite_vec_loaded,
             doc_count: count("SELECT COUNT(*) FROM documents"),
             chunk_count: count("SELECT COUNT(*) FROM chunks"),
             vec_chunk_count: count("SELECT COUNT(*) FROM vec_chunks"),
@@ -1983,7 +1926,7 @@ fn has_conflicting_digit_sequences(a: &str, b: &str) -> bool {
         return true;
     }
     // Also reject unversioned vs versioned pairs sharing the exact same non-digit stem
-    // (e.g. `EmbeddingGemma` vs `EmbeddingGemma2`).
+    // (e.g. `PolicyModel` vs `PolicyModel2`).
     if da != db {
         let stem_a: String = canonical_alnum_form(a)
             .chars()
@@ -1998,41 +1941,6 @@ fn has_conflicting_digit_sequences(a: &str, b: &str) -> bool {
         }
     }
     false
-}
-
-fn entity_surface_features(raw: &str, norm: &str) -> HashMap<String, f32> {
-    let mut feats: HashMap<String, f32> = HashMap::new();
-    for tok in kb_core::tokenize_with_identifiers(raw).split_whitespace() {
-        *feats.entry(format!("t:{tok}")).or_insert(0.0) += 1.0;
-    }
-    let chars: Vec<char> = norm.chars().collect();
-    if chars.len() >= 3 {
-        for window in chars.windows(3) {
-            let gram: String = window.iter().collect();
-            *feats.entry(format!("g:{gram}")).or_insert(0.0) += 1.0;
-        }
-    }
-    feats
-}
-
-fn sparse_cosine(a: &HashMap<String, f32>, b: &HashMap<String, f32>) -> f32 {
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
-    }
-    let mut dot = 0.0f32;
-    let (smaller, larger) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    for (k, &va) in smaller {
-        if let Some(&vb) = larger.get(k) {
-            dot += va * vb;
-        }
-    }
-    let norm_a: f32 = a.values().map(|v| v * v).sum::<f32>().sqrt();
-    let norm_b: f32 = b.values().map(|v| v * v).sum::<f32>().sqrt();
-    if norm_a <= 1e-12 || norm_b <= 1e-12 {
-        0.0
-    } else {
-        (dot / (norm_a * norm_b)).clamp(0.0, 1.0)
-    }
 }
 
 fn build_synonymy_edge(norm_a: &str, norm_b: &str) -> GraphEdgeInput {
@@ -2623,83 +2531,6 @@ mod tests {
     }
 
     #[test]
-    fn compute_entity_synonymy_edges_with_embeddings_respects_exclusions_and_digits() {
-        let store = SqliteRetrievalStore::open_in_memory().unwrap();
-        let mut bundle = sample_bundle(
-            "wiki/emb.md",
-            DocStatus::Active,
-            PrivacyLevel::Standard,
-            None,
-            "Entity embedding synonymy tests.",
-        );
-        bundle.claims = vec![
-            ClaimTriple {
-                claim_key: claim_deterministic_key(
-                    "wiki/emb.md",
-                    "AuthModel",
-                    RelationPredicate::Contradicts,
-                    "OAuthModel",
-                ),
-                source_path: "wiki/emb.md".into(),
-                chunk_id: None,
-                subject: "AuthModel".into(),
-                predicate: RelationPredicate::Contradicts,
-                object: "OAuthModel".into(),
-                confidence: 0.9,
-                canonical: false,
-                evidence_span: None,
-                valid_from_epoch: None,
-                valid_until_epoch: None,
-            },
-            ClaimTriple {
-                claim_key: claim_deterministic_key(
-                    "wiki/emb.md",
-                    "RedisCache",
-                    RelationPredicate::ComparesTo,
-                    "ValkeyCache",
-                ),
-                source_path: "wiki/emb.md".into(),
-                chunk_id: None,
-                subject: "RedisCache".into(),
-                predicate: RelationPredicate::ComparesTo,
-                object: "ValkeyCache".into(),
-                confidence: 0.9,
-                canonical: false,
-                evidence_span: None,
-                valid_from_epoch: None,
-                valid_until_epoch: None,
-            },
-        ];
-        store.upsert_document_bundle(&bundle).unwrap();
-
-        let mut embeddings = HashMap::new();
-        // Contradicting pair with identical vectors -> MUST still be excluded
-        embeddings.insert("AuthModel".into(), vec![1.0, 0.0, 0.0, 0.0]);
-        embeddings.insert("OAuthModel".into(), vec![1.0, 0.0, 0.0, 0.0]);
-        // ComparesTo pair with identical vectors -> MUST still be excluded
-        embeddings.insert("RedisCache".into(), vec![0.0, 1.0, 0.0, 0.0]);
-        embeddings.insert("ValkeyCache".into(), vec![0.0, 1.0, 0.0, 0.0]);
-        // Distinct version numbers with identical vectors -> MUST still be excluded
-        embeddings.insert("PolicyV1".into(), vec![0.0, 0.0, 1.0, 0.0]);
-        embeddings.insert("PolicyV2".into(), vec![0.0, 0.0, 1.0, 0.0]);
-        // Genuine semantic synonyms with high cosine -> MUST be linked
-        embeddings.insert("VectorIndex".into(), vec![0.0, 0.0, 0.0, 1.0]);
-        embeddings.insert("EmbeddingStore".into(), vec![0.0, 0.0, 0.1, 0.995]);
-
-        let edges = store
-            .compute_entity_synonymy_edges_with_embeddings(0.90, &embeddings)
-            .unwrap();
-        assert_eq!(edges.len(), 1);
-        let e = &edges[0];
-        assert!(
-            (e.src_key == "ent:embeddingstore" && e.dst_key == "ent:vectorindex")
-                || (e.src_key == "ent:vectorindex" && e.dst_key == "ent:embeddingstore")
-        );
-        assert_eq!(e.kind, EdgeKind::Synonymy);
-        assert!((e.weight - 0.70).abs() < 1e-6);
-    }
-
-    #[test]
     fn sqlite_retrieval_store_sets_busy_timeout_5000_and_synonymy_excludes_private_proposed_untrusted()
      {
         let dir = tempfile::TempDir::new().unwrap();
@@ -2711,7 +2542,7 @@ mod tests {
             .unwrap();
         assert_eq!(timeout, 5000);
 
-        // Public doc defines unversioned & versioned pair (`EmbeddingGemma` vs `EmbeddingGemma2`)
+        // Public doc defines unversioned & versioned pair (`PolicyModel` vs `PolicyModel2`)
         // plus one half of a synonym pair whose twin lives ONLY in private/proposed/untrusted docs.
         let mut pub_doc = sample_bundle(
             "wiki/pub.md",
@@ -2734,17 +2565,12 @@ mod tests {
             valid_until_epoch: None,
         };
         pub_doc.claims = vec![
+            mk_c("wiki/pub.md", "PolicyModel", RelationPredicate::Uses, "MRL"),
             mk_c(
                 "wiki/pub.md",
-                "EmbeddingGemma",
+                "PolicyModel2",
                 RelationPredicate::Uses,
-                "MRL",
-            ),
-            mk_c(
-                "wiki/pub.md",
-                "EmbeddingGemma2",
-                RelationPredicate::Uses,
-                "Ollama",
+                "Candle",
             ),
             mk_c(
                 "wiki/pub.md",
@@ -2834,7 +2660,7 @@ mod tests {
         let syn_edges = store.compute_entity_synonymy_edges(0.85).unwrap();
         assert!(
             syn_edges.is_empty(),
-            "expected zero synonymy edges from private/proposed/untrusted docs or versioned EmbeddingGemma2, got: {syn_edges:?}"
+            "expected zero synonymy edges from private/proposed/untrusted docs or versioned PolicyModel2, got: {syn_edges:?}"
         );
     }
 
@@ -2843,7 +2669,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let db_path = dir.path().join("index.db");
 
-        // Create a legacy v1 SQLite database (`user_version = 0`) with `repo`, `symbols`, `mental_models`,
+        // Create a legacy v1 SQLite database (`user_version = 0`) with `repo`, `symbols`,
         // and legacy `chunks_fts(chunk_id, symbols, code_tokens, prose)`.
         {
             let conn = Connection::open(&db_path).unwrap();
@@ -2855,11 +2681,9 @@ mod tests {
                      repo TEXT
                  );
                  CREATE TABLE symbols (symbol_id TEXT PRIMARY KEY, name TEXT NOT NULL);
-                 CREATE TABLE mental_models (model_key TEXT PRIMARY KEY, topic TEXT NOT NULL);
                  CREATE VIRTUAL TABLE chunks_fts USING fts5(chunk_id UNINDEXED, symbols, code_tokens, prose);
                  INSERT INTO documents VALUES ('d1', 'repos/a.rs', 'a', 'myrepo');
                  INSERT INTO symbols VALUES ('s1', 'run');
-                 INSERT INTO mental_models VALUES ('m1', 'old');
                  PRAGMA user_version = 0;",
             )
             .unwrap();
@@ -2876,7 +2700,7 @@ mod tests {
 
             let legacy_tables: i64 = conn
                 .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('symbols', 'mental_models')",
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = 'symbols'",
                     [],
                     |r| r.get(0),
                 )
@@ -2937,7 +2761,12 @@ mod tests {
         b1.chunks = vec![
             mk_chunk(0, "# Alpha", "Alpha initial prose.", DocStatus::Active),
             mk_chunk(1, "# Beta", "Beta stable section text.", DocStatus::Active),
-            mk_chunk(2, "# Gamma", "Gamma stable section text.", DocStatus::Active),
+            mk_chunk(
+                2,
+                "# Gamma",
+                "Gamma stable section text.",
+                DocStatus::Active,
+            ),
         ];
         store.upsert_document_bundle(&b1).unwrap();
 
@@ -2955,8 +2784,16 @@ mod tests {
         store
             .upsert_chunk_vectors(&[
                 (b1.chunks[0].chunk_id.clone(), CorpusKind::Note, v_alpha),
-                (b1.chunks[1].chunk_id.clone(), CorpusKind::Note, v_beta.clone()),
-                (b1.chunks[2].chunk_id.clone(), CorpusKind::Note, v_gamma.clone()),
+                (
+                    b1.chunks[1].chunk_id.clone(),
+                    CorpusKind::Note,
+                    v_beta.clone(),
+                ),
+                (
+                    b1.chunks[2].chunk_id.clone(),
+                    CorpusKind::Note,
+                    v_gamma.clone(),
+                ),
             ])
             .unwrap();
         assert!(store.list_pending_embedding_chunks(10).unwrap().is_empty());
@@ -2971,10 +2808,30 @@ mod tests {
             "full doc v2",
         );
         b2.chunks = vec![
-            mk_chunk(0, "# Alpha", "Alpha COMPLETELY REWRITTEN.", DocStatus::Deprecated),
-            mk_chunk(1, "# Alpha Part 2", "Brand new extra chunk.", DocStatus::Deprecated),
-            mk_chunk(2, "# Beta", "Beta stable section text.", DocStatus::Deprecated),
-            mk_chunk(3, "# Gamma", "Gamma stable section text.", DocStatus::Deprecated),
+            mk_chunk(
+                0,
+                "# Alpha",
+                "Alpha COMPLETELY REWRITTEN.",
+                DocStatus::Deprecated,
+            ),
+            mk_chunk(
+                1,
+                "# Alpha Part 2",
+                "Brand new extra chunk.",
+                DocStatus::Deprecated,
+            ),
+            mk_chunk(
+                2,
+                "# Beta",
+                "Beta stable section text.",
+                DocStatus::Deprecated,
+            ),
+            mk_chunk(
+                3,
+                "# Gamma",
+                "Gamma stable section text.",
+                DocStatus::Deprecated,
+            ),
         ];
         store.upsert_document_bundle(&b2).unwrap();
 
@@ -3061,9 +2918,21 @@ mod tests {
         let qvec = vec![1.0, 0.0, 0.0, 0.0];
         store
             .upsert_chunk_vectors(&[
-                (b_pub.chunks[0].chunk_id.clone(), CorpusKind::Note, qvec.clone()),
-                (b_fenced.chunks[0].chunk_id.clone(), CorpusKind::Note, qvec.clone()),
-                (b_fm.chunks[0].chunk_id.clone(), CorpusKind::Note, qvec.clone()),
+                (
+                    b_pub.chunks[0].chunk_id.clone(),
+                    CorpusKind::Note,
+                    qvec.clone(),
+                ),
+                (
+                    b_fenced.chunks[0].chunk_id.clone(),
+                    CorpusKind::Note,
+                    qvec.clone(),
+                ),
+                (
+                    b_fm.chunks[0].chunk_id.clone(),
+                    CorpusKind::Note,
+                    qvec.clone(),
+                ),
             ])
             .unwrap();
 
@@ -3077,11 +2946,19 @@ mod tests {
         assert_eq!(sweep1.affected_paths, vec!["wiki/newly-fenced.md"]);
 
         assert_eq!(
-            store.get_document("wiki/newly-fenced.md").unwrap().unwrap().privacy,
+            store
+                .get_document("wiki/newly-fenced.md")
+                .unwrap()
+                .unwrap()
+                .privacy,
             PrivacyLevel::LocalOnly
         );
         assert_eq!(
-            store.get_chunk(&b_fenced.chunks[0].chunk_id).unwrap().unwrap().privacy,
+            store
+                .get_chunk(&b_fenced.chunks[0].chunk_id)
+                .unwrap()
+                .unwrap()
+                .privacy,
             PrivacyLevel::LocalOnly
         );
         // Vector search with `exclude_local_only = true` MUST now return ONLY `wiki/public.md`!
@@ -3105,7 +2982,11 @@ mod tests {
         assert!(sweep2.upgraded_to_local_only.is_empty());
         assert_eq!(sweep2.downgraded_to_standard, vec!["wiki/newly-fenced.md"]);
         assert_eq!(
-            store.get_document("wiki/fm-private.md").unwrap().unwrap().privacy,
+            store
+                .get_document("wiki/fm-private.md")
+                .unwrap()
+                .unwrap()
+                .privacy,
             PrivacyLevel::LocalOnly
         );
     }
@@ -3160,8 +3041,16 @@ mod tests {
         let q = vec![1.0, 0.0, 0.0, 0.0];
         store
             .upsert_chunk_vectors(&[
-                (pub_doc.chunks[0].chunk_id.clone(), CorpusKind::Note, q.clone()),
-                (priv_doc.chunks[0].chunk_id.clone(), CorpusKind::Note, q.clone()),
+                (
+                    pub_doc.chunks[0].chunk_id.clone(),
+                    CorpusKind::Note,
+                    q.clone(),
+                ),
+                (
+                    priv_doc.chunks[0].chunk_id.clone(),
+                    CorpusKind::Note,
+                    q.clone(),
+                ),
             ])
             .unwrap();
         store
