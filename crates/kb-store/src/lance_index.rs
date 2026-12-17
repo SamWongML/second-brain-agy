@@ -17,6 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow_array::types::Float32Type;
 use arrow_array::{
@@ -35,7 +36,7 @@ use lancedb::index::Index;
 use lancedb::index::scalar::{CombinedFieldsQuery, FtsIndexBuilder, FtsQuery, FullTextSearchQuery};
 use lancedb::index::vector::IvfRqIndexBuilder;
 use lancedb::query::{ExecutableQuery, QueryBase, Select};
-use lancedb::table::{CompactionOptions, OptimizeAction};
+use lancedb::table::{CompactionOptions, OptimizeAction, OptimizeOptions};
 use lancedb::{ApproxMode, Connection, DistanceType, Table};
 use tokio::sync::{Mutex, RwLock};
 
@@ -52,6 +53,9 @@ pub const VEC_TABLE_PREFIX: &str = "chunks_vec__";
 pub const CLAIMS_TABLE_PREFIX: &str = "claims_vec__";
 /// Minimum row count required before training an IVF_RQ index (smaller tables use exact scan).
 pub const IVF_RQ_MIN_ROWS: usize = 256;
+/// Number of newly merged FTS rows before automatically running incremental `OptimizeAction::Index`
+/// so bulk ingests never accumulate tens of thousands of unindexed linear-scanned FTS fragments.
+pub const FTS_AUTO_INDEX_THRESHOLD: usize = 4_096;
 
 const FTS_COLUMNS: [&str; 3] = ["title_headings_tags", "ident_tokens", "body"];
 const FTS_BOOSTS: [f32; 3] = [3.0, 1.5, 1.0];
@@ -64,6 +68,7 @@ pub struct LanceSearchIndex {
     db: Connection,
     tables: RwLock<HashMap<String, Table>>,
     ivf_bits_built: RwLock<HashMap<String, u32>>,
+    unindexed_fts_rows: AtomicUsize,
     write_lock: Mutex<()>,
     storage_config: StorageConfig,
 }
@@ -83,6 +88,7 @@ impl LanceSearchIndex {
             db,
             tables: RwLock::new(HashMap::new()),
             ivf_bits_built: RwLock::new(HashMap::new()),
+            unindexed_fts_rows: AtomicUsize::new(0),
             write_lock: Mutex::new(()),
             storage_config,
         })
@@ -152,6 +158,31 @@ impl LanceSearchIndex {
             .await
     }
 
+    /// Ensure all 3 BM25F inverted indices exist on `chunks_fts_v2` and incrementally index any
+    /// unindexed rows (`OptimizeAction::Index`), followed by `checkout_latest()`.
+    pub async fn refresh_fts_index(&self) -> KbResult<bool> {
+        let _guard = self.write_lock.lock().await;
+        let Some(table) = self.open_existing_table(FTS_TABLE_NAME).await? else {
+            return Ok(false);
+        };
+        let created = ensure_fts_indices(&table).await?;
+        if !created {
+            let _ = table
+                .optimize(OptimizeAction::Index(OptimizeOptions::merge(1024)))
+                .await
+                .map_err(|e| {
+                    KbError::Storage(format!(
+                        "lancedb FTS index optimize `{FTS_TABLE_NAME}` failed: {e}"
+                    ))
+                })?;
+        }
+        table.checkout_latest().await.map_err(|e| {
+            KbError::Storage(format!("lancedb checkout_latest `{FTS_TABLE_NAME}`: {e}"))
+        })?;
+        self.unindexed_fts_rows.store(0, Ordering::Release);
+        Ok(true)
+    }
+
     async fn open_existing_table(&self, name: &str) -> KbResult<Option<Table>> {
         if let Some(cached) = self.tables.read().await.get(name).cloned() {
             return Ok(Some(cached));
@@ -185,7 +216,8 @@ impl LanceSearchIndex {
                 KbError::Storage(format!("lancedb create `{FTS_TABLE_NAME}` failed: {e}"))
             })?;
 
-        ensure_fts_indices(&table).await?;
+        // Do NOT create empty FTS indices on a 0-row table; `upsert_fts_chunks_impl` creates
+        // them immediately after the first non-empty merge and incrementally refreshes them.
         table.checkout_latest().await.map_err(|e| {
             KbError::Storage(format!("lancedb checkout_latest `{FTS_TABLE_NAME}`: {e}"))
         })?;
@@ -327,7 +359,26 @@ impl LanceSearchIndex {
             KbError::Storage(format!("lancedb merge_insert `{FTS_TABLE_NAME}`: {e}"))
         })?;
 
-        ensure_fts_indices(&table).await?;
+        let created = ensure_fts_indices(&table).await?;
+        if created {
+            self.unindexed_fts_rows.store(0, Ordering::Release);
+        } else {
+            let pending = self
+                .unindexed_fts_rows
+                .fetch_add(deduped.len(), Ordering::AcqRel)
+                + deduped.len();
+            if pending >= FTS_AUTO_INDEX_THRESHOLD {
+                let _ = table
+                    .optimize(OptimizeAction::Index(Default::default()))
+                    .await
+                    .map_err(|e| {
+                        KbError::Storage(format!(
+                            "lancedb incremental FTS index optimize `{FTS_TABLE_NAME}` failed: {e}"
+                        ))
+                    })?;
+                self.unindexed_fts_rows.store(0, Ordering::Release);
+            }
+        }
         table.checkout_latest().await.map_err(|e| {
             KbError::Storage(format!("lancedb checkout_latest `{FTS_TABLE_NAME}`: {e}"))
         })?;
@@ -552,13 +603,6 @@ impl LanceSearchIndex {
         let Some(table) = self.open_existing_table(FTS_TABLE_NAME).await? else {
             return Ok(Vec::new());
         };
-        let row_count = table
-            .count_rows(None)
-            .await
-            .map_err(|e| KbError::Storage(format!("lancedb count_rows FTS: {e}")))?;
-        if row_count == 0 {
-            return Ok(Vec::new());
-        }
 
         let cfq = CombinedFieldsQuery::try_new(
             trimmed.to_string(),
@@ -644,13 +688,6 @@ impl LanceSearchIndex {
         let Some(table) = self.open_existing_table(&table_name).await? else {
             return Ok(Vec::new());
         };
-        let row_count = table
-            .count_rows(None)
-            .await
-            .map_err(|e| KbError::Storage(format!("lancedb count_rows `{table_name}`: {e}")))?;
-        if row_count == 0 {
-            return Ok(Vec::new());
-        }
 
         let fetch_limit = if filter.needs_post_filter_oversampling() {
             limit.saturating_mul(4).max(64)
@@ -892,13 +929,6 @@ impl LanceSearchIndex {
         let Some(table) = self.open_existing_table(&table_name).await? else {
             return Ok(Vec::new());
         };
-        let row_count = table
-            .count_rows(None)
-            .await
-            .map_err(|e| KbError::Storage(format!("lancedb count_rows `{table_name}`: {e}")))?;
-        if row_count == 0 {
-            return Ok(Vec::new());
-        }
 
         let batches: Vec<RecordBatch> = table
             .query()
@@ -1013,7 +1043,7 @@ impl LanceSearchIndex {
             };
 
             if name == FTS_TABLE_NAME {
-                ensure_fts_indices(&table).await?;
+                let _ = ensure_fts_indices(&table).await?;
             } else if name.starts_with(VEC_TABLE_PREFIX) {
                 let _ = self
                     .maybe_create_ivf_rq_index(&table, "vec_dense", false)
@@ -1038,11 +1068,14 @@ impl LanceSearchIndex {
             }
 
             let _ = table
-                .optimize(OptimizeAction::Index(Default::default()))
+                .optimize(OptimizeAction::Index(OptimizeOptions::merge(1024)))
                 .await
                 .map_err(|e| {
                     KbError::Storage(format!("lancedb index optimize `{name}` failed: {e}"))
                 })?;
+            if name == FTS_TABLE_NAME {
+                self.unindexed_fts_rows.store(0, Ordering::Release);
+            }
 
             let prune_res = table
                 .optimize(OptimizeAction::Prune {
@@ -1218,7 +1251,7 @@ pub fn claims_vec_table_name(embedding_space_id: &str) -> KbResult<String> {
 // (Zero Arrow/LanceDB types cross the module boundary — Guardrail #3)
 // ---------------------------------------------------------------------------
 
-async fn ensure_fts_indices(table: &Table) -> KbResult<()> {
+async fn ensure_fts_indices(table: &Table) -> KbResult<bool> {
     let existing = table
         .list_indices()
         .await
@@ -1228,6 +1261,7 @@ async fn ensure_fts_indices(table: &Table) -> KbResult<()> {
         .flat_map(|cfg| cfg.columns.into_iter())
         .collect();
 
+    let mut created_any = false;
     for col in FTS_COLUMNS {
         if !indexed_cols.contains(col) {
             table
@@ -1238,9 +1272,10 @@ async fn ensure_fts_indices(table: &Table) -> KbResult<()> {
                 .map_err(|e| {
                     KbError::Storage(format!("lancedb create FTS index on `{col}` failed: {e}"))
                 })?;
+            created_any = true;
         }
     }
-    Ok(())
+    Ok(created_any)
 }
 
 async fn verify_vector_column_dim(table: &Table, col: &str, expected_dim: usize) -> KbResult<()> {

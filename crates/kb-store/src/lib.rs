@@ -28,8 +28,8 @@ pub use graph_csr::{
     NodeMeta, PushPprStats, discover_ann_synonymy_edges, has_conflicting_digit_sequences,
 };
 pub use lance_index::{
-    CLAIMS_TABLE_PREFIX, FTS_TABLE_NAME, IVF_RQ_MIN_ROWS, LanceSearchIndex, VEC_TABLE_PREFIX,
-    claims_vec_table_name,
+    CLAIMS_TABLE_PREFIX, FTS_AUTO_INDEX_THRESHOLD, FTS_TABLE_NAME, IVF_RQ_MIN_ROWS,
+    LanceSearchIndex, VEC_TABLE_PREFIX, claims_vec_table_name,
 };
 pub use search_trait::{
     BoxFuture, ClaimNeighbor, CompactionStats, FtsHit, IndexChunkDoc, IndexClaimRecord,

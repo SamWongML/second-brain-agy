@@ -15,6 +15,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use chrono::Utc;
 use kb_core::taxonomy::{normalize_taxonomy_slug, version_range_bounds};
@@ -351,6 +352,8 @@ impl CatalogSqliteStore {
             });
         let read_pool = Pool::builder()
             .max_size(pool_size)
+            .min_idle(Some(1))
+            .idle_timeout(Some(Duration::from_secs(60)))
             .build(manager)
             .map_err(|e| KbError::Storage(format!("failed to build r2d2 read pool: {e}")))?;
 
@@ -407,6 +410,8 @@ impl CatalogSqliteStore {
             });
         let read_pool = Pool::builder()
             .max_size(pool_size)
+            .min_idle(Some(1))
+            .idle_timeout(Some(Duration::from_secs(60)))
             .build(manager)
             .map_err(|e| KbError::Storage(format!("failed to build in-memory read pool: {e}")))?;
 

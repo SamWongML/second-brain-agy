@@ -467,6 +467,11 @@ fn r2d2_concurrent_reader_pool_succeeds_under_active_writer_transactions() {
     let catalog_path = tmp.path().join(".kb/catalog.db");
     let catalog = Arc::new(CatalogSqliteStore::open(&catalog_path, 6).unwrap());
     assert_eq!(catalog.read_pool_size(), 6);
+    assert_eq!(
+        catalog.read_pool_state().0,
+        1,
+        "r2d2 pool should open only min_idle=1 read conn at boot to keep parked RSS low"
+    );
 
     // Seed baseline documents.
     for i in 0..10 {
@@ -2009,4 +2014,157 @@ fn catalog_sqlite_batch_readers_incoming_links_and_user_version_2() {
     // Incoming link lookup finds both docs linking to `doc-long`.
     let incoming = catalog.list_incoming_links(&["doc-long".into()]).unwrap();
     assert_eq!(incoming.len(), 2);
+}
+
+#[tokio::test]
+async fn empty_after_full_delete_and_bulk_fts_auto_index_refresh() {
+    let tmp = TempDir::new().unwrap();
+    let lance = LanceSearchIndex::open_default(&tmp.path().join("search.lance"))
+        .await
+        .unwrap();
+    let space = "qwen3_06b_mrl512";
+
+    // 1. Insert 1 doc into FTS, Vec, and Claims, then delete ALL rows -> tables exist with 0 rows.
+    let doc = make_catalog_doc(
+        "doc-ephemeral",
+        "wiki/ephemeral.md",
+        "Ephemeral Doc",
+        DocStatus::Active,
+        PrivacyLevel::Standard,
+        AuthorityTier::DecisionRecord,
+        None,
+        None,
+        vec![],
+    );
+    let chunk = make_staged_chunk(
+        &doc,
+        "doc-ephemeral#c0",
+        0,
+        "EphemeralOnlyToken body text.",
+        "Ephemeral Doc",
+        "EphemeralOnlyToken",
+        space,
+    )
+    .staged_doc
+    .unwrap();
+    let claim = IndexClaimRecord {
+        claim_id: "cl-eph".into(),
+        doc_id: doc.doc_id.clone(),
+        rel_path: doc.rel_path.clone(),
+        subject: "Ephemeral".into(),
+        predicate: "uses".into(),
+        object: "Lance".into(),
+        evidence_span: None,
+        privacy: PrivacyLevel::Standard,
+        status: DocStatus::Active,
+        valid_from_epoch: None,
+        valid_until_epoch: None,
+        vector: make_basis_vec(8, 0),
+    };
+
+    lance
+        .upsert_fts_chunks(std::slice::from_ref(&chunk))
+        .await
+        .unwrap();
+    lance
+        .upsert_vec_chunks(
+            space,
+            &[IndexVectorRecord::from_chunk_doc(
+                &chunk,
+                space,
+                make_basis_vec(8, 0),
+            )],
+        )
+        .await
+        .unwrap();
+    lance.upsert_claims(space, &[claim]).await.unwrap();
+
+    lance.delete_fts_by_doc_id(&doc.doc_id).await.unwrap();
+    lance
+        .delete_vec_by_doc_id(space, &doc.doc_id)
+        .await
+        .unwrap();
+    lance
+        .delete_claims_by_doc_id(space, &doc.doc_id)
+        .await
+        .unwrap();
+
+    // Queries against 0-live-row existing tables must return empty without per-query count_rows().
+    assert!(
+        lance
+            .search_fts("EphemeralOnlyToken", &V2SearchFilter::default(), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        lance
+            .search_vec(
+                space,
+                &make_basis_vec(8, 0),
+                &V2SearchFilter::default(),
+                10,
+                false
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        lance
+            .search_claim_neighbors(space, &make_basis_vec(8, 0), 5, 0.5)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 2. Bulk multi-batch FTS upserts crossing FTS_AUTO_INDEX_THRESHOLD (4096) + explicit refresh_fts_index().
+    let total = kb_store::FTS_AUTO_INDEX_THRESHOLD + 256;
+    let mut batch = Vec::with_capacity(1024);
+    for i in 0..total {
+        let d = make_catalog_doc(
+            &format!("bulk-{i}"),
+            &format!("wiki/bulk-{i}.md"),
+            &format!("Bulk Doc {i}"),
+            DocStatus::Active,
+            PrivacyLevel::Standard,
+            AuthorityTier::ArchitectureSpec,
+            None,
+            None,
+            vec![],
+        );
+        let body = if i == total - 1 {
+            "NeedleTailBulkToken verified after incremental auto-index."
+        } else {
+            "Standard bulk architecture note for BM25F inverted index coverage."
+        };
+        let staged = make_staged_chunk(
+            &d,
+            &format!("bulk-{i}#c0"),
+            0,
+            body,
+            &d.title,
+            if i == total - 1 {
+                "NeedleTailBulkToken"
+            } else {
+                ""
+            },
+            space,
+        )
+        .staged_doc
+        .unwrap();
+        batch.push(staged);
+        if batch.len() >= 1024 || i + 1 == total {
+            lance.upsert_fts_chunks(&batch).await.unwrap();
+            batch.clear();
+        }
+    }
+
+    assert!(lance.refresh_fts_index().await.unwrap());
+    let hits = lance
+        .search_fts("NeedleTailBulkToken", &V2SearchFilter::default(), 5)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].doc_id, format!("bulk-{}", total - 1));
 }
