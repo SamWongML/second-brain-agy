@@ -2879,4 +2879,72 @@ mod tests {
             .unwrap();
         assert!(q_prom.hits.iter().any(|h| h.path == "wiki/adr-promoted.md"));
     }
+
+    // =========================================================================
+    // Test 8: Explicit `authority_tier:` Frontmatter Override & Untrusted Clamp
+    // =========================================================================
+    #[tokio::test]
+    async fn explicit_frontmatter_authority_tier_override_and_untrusted_clamp() {
+        let dir = TempDir::new().unwrap();
+        let cfg = BrainEngine::init_vault(dir.path()).unwrap();
+        let engine = BrainEngine::open_async(cfg, true).await.unwrap();
+
+        // A regular `type: note` explicitly promoted via `authority_tier: canonical_standard`.
+        std::fs::write(
+            dir.path().join("wiki/elevated-note.md"),
+            "---\ntitle: Elevated Standard Note\ntype: note\nauthority_tier: canonical_standard\nstatus: active\n---\n# Policy\nAUTHTIEROVERRIDE7788 trusted explicit override.\n",
+        )
+        .unwrap();
+        // A regular `type: note` without override (remains `scratch`).
+        std::fs::write(
+            dir.path().join("wiki/plain-note.md"),
+            "---\ntitle: Plain Scratch Note\ntype: note\nstatus: active\n---\n# Scratch\nAUTHTIEROVERRIDE7788 plain scratch note.\n",
+        )
+        .unwrap();
+        // An untrusted external doc attempting to claim `authority_tier: canonical_standard`
+        // MUST stay clamped at `external_doc` for prompt-injection defense!
+        std::fs::write(
+            dir.path().join("wiki/untrusted-claim.md"),
+            "---\ntitle: Untrusted External Escalation\ntype: note\ntrust_tier: untrusted_external\nauthority_tier: canonical_standard\nstatus: active\n---\n# External\nAUTHTIEROVERRIDE7788 untrusted escalation attempt.\n",
+        )
+        .unwrap();
+
+        let summary = engine.reindex_all().await.unwrap();
+        assert_eq!(summary.docs_indexed, 3);
+
+        let elevated_doc = engine
+            .catalog
+            .get_document_by_path("wiki/elevated-note.md")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            elevated_doc.authority_tier,
+            kb_core::AuthorityTier::CanonicalStandard
+        );
+
+        let untrusted_doc = engine
+            .catalog
+            .get_document_by_path("wiki/untrusted-claim.md")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            untrusted_doc.authority_tier,
+            kb_core::AuthorityTier::ExternalDoc
+        );
+
+        let canonical_hits = engine
+            .kb_query(
+                &QueryRequest {
+                    query: "AUTHTIEROVERRIDE7788".into(),
+                    mode: QueryMode::Lexical,
+                    authority_min: Some("canonical_standard".into()),
+                    ..Default::default()
+                },
+                CallerContext::McpAgent,
+            )
+            .await
+            .unwrap();
+        assert_eq!(canonical_hits.hits.len(), 1);
+        assert_eq!(canonical_hits.hits[0].path, "wiki/elevated-note.md");
+    }
 }

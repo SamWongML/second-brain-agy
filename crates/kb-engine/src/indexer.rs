@@ -1114,7 +1114,8 @@ fn parse_extra_flat_yaml_fields(raw: &str) -> BTreeMap<String, FlatYamlValue> {
             let key = k_raw.trim().to_ascii_lowercase();
             if !matches!(
                 key.as_str(),
-                "superseded_by"
+                "authority_tier"
+                    | "superseded_by"
                     | "cites"
                     | "postmortem_of"
                     | "implements_policy"
@@ -1286,5 +1287,19 @@ mod tests {
         let idx = RawLineByteIndex::new(raw);
         let (s, e) = idx.byte_span(4, 5);
         assert_eq!(&raw[s..e], "# Heading\nLine five.");
+    }
+
+    #[test]
+    fn extra_frontmatter_parses_authority_tier_override() {
+        let raw = "---\ntitle: Custom Standard Note\ntype: note\nauthority_tier: canonical_standard\nsuperseded_by: wiki/adr-2.md\n---\n# Body\nHello.\n";
+        let fields = parse_extra_flat_yaml_fields(raw);
+        assert_eq!(
+            fields.get("authority_tier"),
+            Some(&FlatYamlValue::String("canonical_standard".to_string()))
+        );
+        assert_eq!(
+            fields.get("superseded_by"),
+            Some(&FlatYamlValue::String("wiki/adr-2.md".to_string()))
+        );
     }
 }
