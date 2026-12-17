@@ -76,3 +76,8 @@ kb-mcp = { path = "crates/kb-mcp" }
 all = { level = "warn", priority = -1 }
 pedantic = { level = "allow", priority = -1 }
 unwrap_used = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

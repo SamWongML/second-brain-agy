@@ -823,9 +823,12 @@ pub async fn run_scale_latency_bench(
     }
     let ingest_elapsed_ms = t_ingest.elapsed().as_secs_f64() * 1000.0;
 
-    // Build IVF_RQ index + refresh snapshot handle.
+    // Build IVF_RQ index, compact + index FTS/Vec via safe >=10m optimize, and refresh snapshot handle.
     let t_index = Instant::now();
     let ivf_rq_indexed = lance.ensure_ivf_rq_index(&space_id).await?;
+    let _ = search_index
+        .optimize_safe(MIN_LANCE_COMPACTION_RETENTION_SECS)
+        .await?;
     search_index.checkout_latest().await?;
 
     // Build realistic CSR graph over synthetic documents (~3 edges per doc).
