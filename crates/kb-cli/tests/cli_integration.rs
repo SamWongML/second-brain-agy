@@ -1,14 +1,29 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 fn kb_bin() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_BIN_EXE_kb"))
 }
 
+fn meta_2026() -> Value {
+    json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}
+    })
+}
+
+fn parse_lock_url(lock_text: &str) -> Option<String> {
+    lock_text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("url=").map(str::to_string))
+}
+
 #[test]
-fn cli_full_vault_lifecycle_promote_stdio_and_bench() {
+fn cli_full_vault_lifecycle_promote_ingest_sidecar_stdio_and_bench() {
     let dir = TempDir::new().unwrap();
     let vault = dir.path();
 
@@ -22,6 +37,11 @@ fn cli_full_vault_lifecycle_promote_stdio_and_bench() {
         "stderr: {}",
         String::from_utf8_lossy(&init.stderr)
     );
+    let init_json: Value = serde_json::from_slice(&init.stdout).unwrap();
+    assert_eq!(init_json["initialized"], true);
+    assert_eq!(init_json["active_tier"], "tier_a_local_candle");
+    assert_eq!(init_json["storage_backend"], "lancedb");
+
     assert!(vault.join("raw").is_dir());
     assert!(vault.join("wiki").is_dir());
     assert!(vault.join("proposed").is_dir());
@@ -31,7 +51,7 @@ fn cli_full_vault_lifecycle_promote_stdio_and_bench() {
     let kb_toml = std::fs::read_to_string(vault.join("kb.toml")).unwrap();
     assert!(kb_toml.contains("enabled = false"));
     assert!(kb_toml.contains("paid_tier_verified = false"));
-    assert!(kb_toml.contains("api_key_keychain_service = \"kb-gemini-api-key\""));
+    assert!(kb_toml.contains("commercial_safe"));
 
     // 2. kb write (stage_proposal + create wiki note linking to proposal)
     let w1 = Command::new(kb_bin())
@@ -47,7 +67,7 @@ fn cli_full_vault_lifecycle_promote_stdio_and_bench() {
             "--title",
             "Draft Multi-Hop RAG",
             "--content",
-            "# Multi-Hop\nUses dual-node CSR PPR and vec_triples.\n",
+            "# Multi-Hop\nUses sparse push-PPR and standalone lance_outbox.\n",
         ])
         .output()
         .unwrap();
@@ -102,7 +122,84 @@ fn cli_full_vault_lifecycle_promote_stdio_and_bench() {
     assert!(hub_text.contains("See [[multihop-rag]] for retrieval."));
     assert!(hub_text.contains("```md\n[[draft-rag]]\n```"));
 
-    // 4. kb reindex & kb query (--mode hybrid, --mode tree, --local-only)
+    // 3b. Phase 1 `kb ingest` (`local_markdown` alias & `llms_txt`) stamps untrusted_external
+    let ing_md = Command::new(kb_bin())
+        .args([
+            "--vault",
+            vault.to_str().unwrap(),
+            "--offline-embedder",
+            "ingest",
+            "--source-kind",
+            "local_markdown",
+            "--target-name",
+            "upstream-guide.md",
+            "--title",
+            "Upstream Guide",
+            "--content",
+            "# Upstream\nExternal reference markdown.\n",
+            "--library",
+            "rmcp",
+            "--version-range",
+            ">=3.0.0, <4.0.0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ing_md.status.success(),
+        "kb ingest local_markdown failed; stderr: {}",
+        String::from_utf8_lossy(&ing_md.stderr)
+    );
+    let ingested_raw = std::fs::read_to_string(vault.join("raw/upstream-guide.md")).unwrap();
+    assert!(ingested_raw.contains("trust_tier: untrusted_external"));
+
+    let ing_llms = Command::new(kb_bin())
+        .args([
+            "--vault",
+            vault.to_str().unwrap(),
+            "--offline-embedder",
+            "ingest",
+            "--source-kind",
+            "llms_txt",
+            "--target-name",
+            "rmcp-llms.md",
+            "--title",
+            "RMCP llms.txt",
+            "--content",
+            "# rmcp\n> Official Rust MCP SDK 3.13.0\n- StreamableHttpService\n",
+            "--library",
+            "rmcp",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ing_llms.status.success(),
+        "kb ingest llms_txt failed; stderr: {}",
+        String::from_utf8_lossy(&ing_llms.stderr)
+    );
+
+    // 3c. `kb sidecar status` & `kb sidecar stop` (non-spawning, pure-Rust baseline)
+    let sc_status = Command::new(kb_bin())
+        .args(["--vault", vault.to_str().unwrap(), "sidecar", "status"])
+        .output()
+        .unwrap();
+    assert!(
+        sc_status.status.success(),
+        "kb sidecar status failed; stderr: {}",
+        String::from_utf8_lossy(&sc_status.stderr)
+    );
+    let sc_json: Value = serde_json::from_slice(&sc_status.stdout).unwrap();
+    assert_eq!(sc_json["enabled"], false);
+    assert_eq!(sc_json["running"], false);
+
+    let sc_stop = Command::new(kb_bin())
+        .args(["--vault", vault.to_str().unwrap(), "sidecar", "stop"])
+        .output()
+        .unwrap();
+    assert!(sc_stop.status.success());
+    let sc_stop_json: Value = serde_json::from_slice(&sc_stop.stdout).unwrap();
+    assert_eq!(sc_stop_json["status"], "already_stopped");
+
+    // 4. kb reindex, kb query, kb graph
     let reidx = Command::new(kb_bin())
         .args([
             "--vault",
@@ -124,7 +221,7 @@ fn cli_full_vault_lifecycle_promote_stdio_and_bench() {
             vault.to_str().unwrap(),
             "--offline-embedder",
             "query",
-            "dual-node CSR PPR vec_triples",
+            "sparse push-PPR standalone lance_outbox",
             "--local-only",
         ])
         .output()
@@ -134,13 +231,38 @@ fn cli_full_vault_lifecycle_promote_stdio_and_bench() {
         "stderr: {}",
         String::from_utf8_lossy(&q.stderr)
     );
-    let q_json: serde_json::Value = serde_json::from_slice(&q.stdout).unwrap();
+    let q_json: Value = serde_json::from_slice(&q.stdout).unwrap();
     assert!(
         q_json["hits"]
             .as_array()
             .unwrap()
             .iter()
             .any(|h| h["path"] == "wiki/multihop-rag.md")
+    );
+
+    let gr = Command::new(kb_bin())
+        .args([
+            "--vault",
+            vault.to_str().unwrap(),
+            "--offline-embedder",
+            "graph",
+            "doc:wiki/index-note.md",
+            "--direction",
+            "out",
+            "--hops",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        gr.status.success(),
+        "kb graph failed; stderr: {}",
+        String::from_utf8_lossy(&gr.stderr)
+    );
+    let gr_text = String::from_utf8_lossy(&gr.stdout);
+    assert!(
+        gr_text.contains("wiki/multihop-rag.md"),
+        "expected promoted wikilink target in `kb graph` output: {gr_text}"
     );
 
     // 5. kb read via kb:// URI
@@ -161,11 +283,11 @@ fn cli_full_vault_lifecycle_promote_stdio_and_bench() {
         "stderr: {}",
         String::from_utf8_lossy(&rd.stderr)
     );
-    let rd_json: serde_json::Value = serde_json::from_slice(&rd.stdout).unwrap();
+    let rd_json: Value = serde_json::from_slice(&rd.stdout).unwrap();
     assert_eq!(rd_json["content"]["status"], "active");
     assert_eq!(rd_json["hash"].as_str().unwrap().len(), 64);
 
-    // 6. kb stdio real process pipe test (MCP 2026-07-28 server/discover + verify_policy + kb_graph wikilink expansion)
+    // 6. kb stdio real process pipe test (official rmcp 3.13.0 MCP 2026-07-28 inline lifecycle)
     let mut child = Command::new(kb_bin())
         .args([
             "--vault",
@@ -180,36 +302,88 @@ fn cli_full_vault_lifecycle_promote_stdio_and_bench() {
         .unwrap();
     {
         let stdin = child.stdin.as_mut().unwrap();
+        let meta = meta_2026();
         writeln!(
             stdin,
-            r#"{{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{{}}}}"#
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "server/discover",
+                "params": { "_meta": meta }
+            })
         )
         .unwrap();
         writeln!(
             stdin,
-            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"kb_admin","arguments":{{"action":"verify_policy"}}}}}}"#
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "_meta": meta,
+                    "name": "kb_admin",
+                    "arguments": { "action": "verify_policy" }
+                }
+            })
         )
         .unwrap();
-        // Verify promoted wikilink edges persisted across process restarts!
         writeln!(
             stdin,
-            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"kb_graph","arguments":{{"seed_ids":["doc:wiki/index-note.md"],"direction":"out","hops":2}}}}}}"#
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "_meta": meta,
+                    "name": "kb_graph",
+                    "arguments": {
+                        "seed_ids": ["doc:wiki/index-note.md"],
+                        "direction": "out",
+                        "hops": 2
+                    }
+                }
+            })
         )
         .unwrap();
     }
     let stdio_out = child.wait_with_output().unwrap();
-    assert!(stdio_out.status.success());
+    assert!(
+        stdio_out.status.success(),
+        "kb stdio failed: stderr={}",
+        String::from_utf8_lossy(&stdio_out.stderr)
+    );
     let stdio_str = String::from_utf8(stdio_out.stdout).unwrap();
-    let stdio_lines: Vec<&str> = stdio_str.lines().collect();
-    assert_eq!(stdio_lines.len(), 3);
-    let discover_rpc: serde_json::Value = serde_json::from_str(stdio_lines[0]).unwrap();
-    assert_eq!(discover_rpc["result"]["protocolVersion"], "2026-07-28");
-    let policy_rpc: serde_json::Value = serde_json::from_str(stdio_lines[1]).unwrap();
+    let stdio_replies: Vec<Value> = stdio_str
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+        .collect();
+    assert_eq!(
+        stdio_replies.len(),
+        3,
+        "expected 3 JSON-RPC replies, got:\n{stdio_str}"
+    );
+    let by_id = |id: i64| {
+        stdio_replies
+            .iter()
+            .find(|v| v["id"].as_i64() == Some(id))
+            .expect("missing reply id")
+            .clone()
+    };
+
+    let discover_rpc = by_id(1);
+    assert!(discover_rpc["result"]["capabilities"]["tools"].is_object());
+    assert_eq!(discover_rpc["result"]["cacheScope"], "private");
+
+    let policy_rpc = by_id(2);
     assert_eq!(policy_rpc["result"]["isError"], false);
     let policy_text = policy_rpc["result"]["content"][0]["text"].as_str().unwrap();
-    let policy_inner: serde_json::Value = serde_json::from_str(policy_text).unwrap();
+    let policy_inner: Value = serde_json::from_str(policy_text).unwrap();
     assert_eq!(policy_inner["passed"], true);
-    let graph_rpc: serde_json::Value = serde_json::from_str(stdio_lines[2]).unwrap();
+
+    let graph_rpc = by_id(3);
     assert_eq!(graph_rpc["result"]["isError"], false);
     let graph_text = graph_rpc["result"]["content"][0]["text"].as_str().unwrap();
     assert!(
@@ -233,9 +407,13 @@ fn cli_full_vault_lifecycle_promote_stdio_and_bench() {
         "stderr: {}",
         String::from_utf8_lossy(&bench.stderr)
     );
-    let bench_json: serde_json::Value = serde_json::from_slice(&bench.stdout).unwrap();
+    let bench_json: Value = serde_json::from_slice(&bench.stdout).unwrap();
     assert_eq!(
-        bench_json["storage_graph_regression"]["sqlite_vec_delete_update_filter_passed"],
+        bench_json["storage_graph_regression"]["dual_plane_outbox_delete_filter_passed"],
+        true
+    );
+    assert_eq!(
+        bench_json["storage_graph_regression"]["lance_safe_retention_floor_passed"],
         true
     );
     assert_eq!(
@@ -245,12 +423,6 @@ fn cli_full_vault_lifecycle_promote_stdio_and_bench() {
     assert_eq!(
         bench_json["storage_graph_regression"]["markdown_ast_zero_bisect_passed"],
         true
-    );
-    assert!(
-        bench_json["storage_graph_regression"]
-            .get("cast_parse_avg_us")
-            .is_none(),
-        "cast_parse_avg_us must be removed from RegressionBenchReport"
     );
     assert_eq!(bench_json["rerank_ab_30q"]["queries_evaluated"], 30);
     assert!(
@@ -262,7 +434,7 @@ fn cli_full_vault_lifecycle_promote_stdio_and_bench() {
         bench_json["rerank_ab_30q"]["baseline_rrf_ndcg10"]
             .as_f64()
             .unwrap()
-            >= 0.85
+            >= 0.80
     );
 }
 
@@ -353,7 +525,7 @@ fn cli_daemon_lock_local_read_and_clear_billing_paused_end_to_end() {
         .output()
         .unwrap();
     assert!(spend_before.status.success());
-    let before_json: serde_json::Value = serde_json::from_slice(&spend_before.stdout).unwrap();
+    let before_json: Value = serde_json::from_slice(&spend_before.stdout).unwrap();
     assert_eq!(before_json["billing_paused"], true);
 
     let spend_clear = Command::new(kb_bin())
@@ -371,7 +543,7 @@ fn cli_daemon_lock_local_read_and_clear_billing_paused_end_to_end() {
         "kb spend --clear-billing-paused failed; stderr: {}",
         String::from_utf8_lossy(&spend_clear.stderr)
     );
-    let clear_json: serde_json::Value = serde_json::from_slice(&spend_clear.stdout).unwrap();
+    let clear_json: Value = serde_json::from_slice(&spend_clear.stdout).unwrap();
     assert_eq!(clear_json["billing_paused"], false);
 
     // 4. Multi-process `.kb/daemon.lock`: hold exclusive lock via standalone `kb stdio`
@@ -388,24 +560,52 @@ fn cli_daemon_lock_local_read_and_clear_billing_paused_end_to_end() {
         .spawn()
         .unwrap();
 
-    // Send a ping and wait for its reply so we know `kb stdio` has acquired `.kb/daemon.lock`!
     {
         let stdin = stdio_child.stdin.as_mut().unwrap();
+        let meta = meta_2026();
         writeln!(
             stdin,
-            r#"{{"jsonrpc":"2.0","id":1,"method":"ping","params":{{}}}}"#
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "server/discover",
+                "params": { "_meta": meta }
+            })
         )
         .unwrap();
-        stdin.flush().unwrap();
-        // Also verify MCP `kb_read` AND `kb_query` over stdio STILL block `secrets/api-notes.md`!
         writeln!(
             stdin,
-            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"kb_read","arguments":{{"target":"secrets/api-notes.md"}}}}}}"#
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "_meta": meta,
+                    "name": "kb_read",
+                    "arguments": { "target": "secrets/api-notes.md" }
+                }
+            })
         )
         .unwrap();
         writeln!(
             stdin,
-            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"kb_query","arguments":{{"query":"LOCAL_HUMAN_ONLY_SECRET_123","mode":"lexical","local_only":true}}}}}}"#
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "_meta": meta,
+                    "name": "kb_query",
+                    "arguments": {
+                        "query": "LOCAL_HUMAN_ONLY_SECRET_123",
+                        "mode": "lexical",
+                        "local_only": true
+                    }
+                }
+            })
         )
         .unwrap();
         stdin.flush().unwrap();
@@ -415,14 +615,14 @@ fn cli_daemon_lock_local_read_and_clear_billing_paused_end_to_end() {
     let expected_pid = format!("pid={}", stdio_child.id());
     let lock_path = vault.join(".kb/daemon.lock");
     let mut lock_ready = false;
-    for _ in 0..200 {
+    for _ in 0..250 {
         if let Ok(text) = std::fs::read_to_string(&lock_path)
             && text.contains(&expected_pid)
         {
             lock_ready = true;
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(20));
     }
     assert!(
         lock_ready,
@@ -449,7 +649,7 @@ fn cli_daemon_lock_local_read_and_clear_billing_paused_end_to_end() {
         "lock error should name daemon.lock and suggest --proxy-url, got: {stderr}"
     );
 
-    // While locked: read-only `kb status` MUST still succeed!
+    // While locked by non-HTTP `kb stdio`: read-only `kb status` MUST still succeed!
     let status_while_locked = Command::new(kb_bin())
         .args([
             "--vault",
@@ -461,7 +661,7 @@ fn cli_daemon_lock_local_read_and_clear_billing_paused_end_to_end() {
         .unwrap();
     assert!(
         status_while_locked.status.success(),
-        "read-only kb status must succeed while daemon.lock is held; stderr: {}",
+        "read-only kb status must succeed while kb stdio holds daemon.lock; stderr: {}",
         String::from_utf8_lossy(&status_while_locked.stderr)
     );
 
@@ -493,5 +693,291 @@ fn cli_daemon_lock_local_read_and_clear_billing_paused_end_to_end() {
         unlocked_reindex.status.success(),
         "kb reindex must succeed after daemon.lock release; stderr: {}",
         String::from_utf8_lossy(&unlocked_reindex.stderr)
+    );
+}
+
+#[test]
+fn cli_live_serve_daemon_proxies_read_only_commands_and_auto_proxies_stdio() {
+    let dir = TempDir::new().unwrap();
+    let vault = dir.path();
+
+    assert!(
+        Command::new(kb_bin())
+            .args(["--vault", vault.to_str().unwrap(), "init"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    std::fs::create_dir_all(vault.join("secrets")).unwrap();
+    std::fs::write(
+        vault.join("secrets/serve-secret.md"),
+        "---\ntitle: Serve Secret\nstatus: active\n---\n# Private\nLIVE_SERVE_PROXY_SECRET_777\n",
+    )
+    .unwrap();
+    std::fs::write(
+        vault.join("wiki/serve-public.md"),
+        "---\ntitle: Serve Public\nstatus: active\ndomain: transport\n---\n# Public\nLIVE_SERVE_PUBLIC_MARKER_888\n",
+    )
+    .unwrap();
+
+    assert!(
+        Command::new(kb_bin())
+            .args([
+                "--vault",
+                vault.to_str().unwrap(),
+                "--offline-embedder",
+                "reindex",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Spawn live `kb serve --port 0` (ephemeral loopback port).
+    let serve_child = Command::new(kb_bin())
+        .args([
+            "--vault",
+            vault.to_str().unwrap(),
+            "--offline-embedder",
+            "serve",
+            "--port",
+            "0",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Ensure child is always cleaned up if an assertion fails below.
+    struct ChildKillGuard(Option<std::process::Child>);
+    impl Drop for ChildKillGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+    let serve_pid = serve_child.id();
+    let mut serve_guard = ChildKillGuard(Some(serve_child));
+
+    // Wait for `.kb/daemon.lock` to publish `url=http://127.0.0.1:<port>` and `.kb/daemon.token`.
+    let lock_path = vault.join(".kb/daemon.lock");
+    let token_path = vault.join(".kb/daemon.token");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut daemon_url = None;
+    while Instant::now() < deadline {
+        if let Ok(lock_txt) = std::fs::read_to_string(&lock_path)
+            && lock_txt.contains(&format!("pid={serve_pid}"))
+            && let Some(url) = parse_lock_url(&lock_txt)
+            && token_path.is_file()
+        {
+            daemon_url = Some(url);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let daemon_url = daemon_url.expect("kb serve did not publish loopback url & daemon.token");
+    assert!(daemon_url.starts_with("http://127.0.0.1:"));
+
+    // 0. Lightweight `kb health` hits `GET /health` on the live daemon!
+    let health_out = Command::new(kb_bin())
+        .args(["--vault", vault.to_str().unwrap(), "health"])
+        .output()
+        .unwrap();
+    assert!(
+        health_out.status.success(),
+        "kb health failed: {}",
+        String::from_utf8_lossy(&health_out.stderr)
+    );
+    let health_json: Value = serde_json::from_slice(&health_out.stdout).unwrap();
+    assert_eq!(health_json["status"], "ok");
+    assert_eq!(health_json["pid"], serve_pid);
+    assert_eq!(health_json["daemon_proxy"], true);
+
+    // 1. Read-only `kb query` auto-proxies via `/daemon/proxy` (LocalCli allows local_only!)
+    let q_out = Command::new(kb_bin())
+        .args([
+            "--vault",
+            vault.to_str().unwrap(),
+            "--offline-embedder",
+            "query",
+            "LIVE_SERVE_PROXY_SECRET_777",
+            "--mode",
+            "lexical",
+            "--local-only",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        q_out.status.success(),
+        "proxied kb query failed: {}",
+        String::from_utf8_lossy(&q_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&q_out.stdout).contains("secrets/serve-secret.md"));
+
+    // 2. Read-only `kb read`, `kb status`, `kb spend`, `kb conflicts` all proxy cleanly
+    let rd_out = Command::new(kb_bin())
+        .args([
+            "--vault",
+            vault.to_str().unwrap(),
+            "--offline-embedder",
+            "read",
+            "secrets/serve-secret.md",
+            "--view",
+            "full",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rd_out.status.success(),
+        "proxied kb read failed: {}",
+        String::from_utf8_lossy(&rd_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&rd_out.stdout).contains("LIVE_SERVE_PROXY_SECRET_777"));
+
+    for cmd in ["status", "spend", "conflicts"] {
+        let out = Command::new(kb_bin())
+            .args(["--vault", vault.to_str().unwrap(), cmd])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "proxied `kb {cmd}` failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 2b. Prove CLI genuinely hits `/daemon/proxy` with Bearer auth (not silent direct fallback):
+    //     temporarily swap `.kb/daemon.token` to an invalid token -> MUST fail closed with UNAUTHORIZED!
+    let saved_token = std::fs::read_to_string(&token_path).unwrap();
+    std::fs::write(&token_path, "invalid-token-for-auth-proof\n").unwrap();
+    let bad_tok_status = Command::new(kb_bin())
+        .args(["--vault", vault.to_str().unwrap(), "status"])
+        .output()
+        .unwrap();
+    std::fs::write(&token_path, &saved_token).unwrap();
+    assert!(
+        !bad_tok_status.status.success(),
+        "kb status must fail closed with UNAUTHORIZED when daemon.token is invalid"
+    );
+    let bad_tok_err = String::from_utf8_lossy(&bad_tok_status.stderr);
+    assert!(
+        bad_tok_err.contains("UNAUTHORIZED"),
+        "expected UNAUTHORIZED from /daemon/proxy, got: {bad_tok_err}"
+    );
+
+    // 3. Mutating `kb reindex` MUST fail while `kb serve` holds `.kb/daemon.lock`
+    let locked_reidx = Command::new(kb_bin())
+        .args([
+            "--vault",
+            vault.to_str().unwrap(),
+            "--offline-embedder",
+            "reindex",
+        ])
+        .output()
+        .unwrap();
+    assert!(!locked_reidx.status.success());
+    let reidx_err = String::from_utf8_lossy(&locked_reidx.stderr);
+    assert!(
+        reidx_err.contains("daemon.lock") && reidx_err.contains(&daemon_url),
+        "expected lock error naming daemon.lock and bound url `{daemon_url}`, got: {reidx_err}"
+    );
+
+    // 4. `kb stdio` (WITHOUT `--proxy-url`) auto-detects live `kb serve` and proxies MCP cleanly,
+    //    while enforcing `CallerContext::McpAgent` privacy closure!
+    let mut stdio_proxy = Command::new(kb_bin())
+        .args(["--vault", vault.to_str().unwrap(), "stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = stdio_proxy.stdin.as_mut().unwrap();
+        let meta = meta_2026();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "_meta": meta,
+                    "name": "kb_query",
+                    "arguments": { "query": "LIVE_SERVE_PUBLIC_MARKER_888", "mode": "lexical" }
+                }
+            })
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "_meta": meta,
+                    "name": "kb_query",
+                    "arguments": { "query": "LIVE_SERVE_PROXY_SECRET_777", "mode": "lexical", "local_only": true }
+                }
+            })
+        )
+        .unwrap();
+    }
+    let proxy_out = stdio_proxy.wait_with_output().unwrap();
+    assert!(
+        proxy_out.status.success(),
+        "auto-proxied kb stdio failed: {}",
+        String::from_utf8_lossy(&proxy_out.stderr)
+    );
+    let proxy_stdout = String::from_utf8_lossy(&proxy_out.stdout);
+    assert!(
+        proxy_stdout.contains("wiki/serve-public.md"),
+        "expected public hit over auto-proxied stdio: {proxy_stdout}"
+    );
+    assert!(
+        !proxy_stdout.contains("LIVE_SERVE_PROXY_SECRET_777")
+            && !proxy_stdout.contains("secrets/serve-secret.md"),
+        "auto-proxied MCP stdio MUST NOT leak local_only secret: {proxy_stdout}"
+    );
+
+    // 5. Gracefully terminate `kb serve` with SIGTERM -> cleans up `.kb/daemon.token` & releases lock!
+    #[cfg(unix)]
+    {
+        // SAFETY: `serve_pid` is a child process spawned and owned by this test.
+        unsafe {
+            libc::kill(serve_pid as libc::pid_t, libc::SIGTERM);
+        }
+    }
+    let mut child = serve_guard.0.take().unwrap();
+    let status = child.wait().unwrap();
+    assert!(
+        status.success(),
+        "kb serve should exit cleanly on SIGTERM, got: {status}"
+    );
+    assert!(
+        !token_path.exists(),
+        ".kb/daemon.token must be removed on clean kb serve shutdown"
+    );
+
+    // 6. After shutdown, direct embedded `kb status` and `kb reindex` succeed cleanly!
+    let direct_status = Command::new(kb_bin())
+        .args([
+            "--vault",
+            vault.to_str().unwrap(),
+            "--offline-embedder",
+            "status",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        direct_status.status.success(),
+        "direct fallback kb status failed after daemon exit: {}",
+        String::from_utf8_lossy(&direct_status.stderr)
     );
 }

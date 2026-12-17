@@ -1,29 +1,36 @@
 mod bench;
+mod daemon_proxy;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use kb_core::{CallerContext, KbConfig, QueryMode, ReadView};
 use kb_engine::{
-    AdminRequest, BrainEngine, IngestRequest, QueryRequest, ReadRequest, WriteRequest,
+    AdminRequest, BrainEngine, GraphRequest, IngestRequest, QueryRequest, ReadRequest, WriteRequest,
 };
-use kb_mcp::{HttpMcpServer, McpDispatcher, serve_stdio, serve_stdio_proxy};
+use kb_mcp::{
+    DaemonProxyRequest, HttpServerConfig, serve_stdio, serve_stdio_pipes, serve_stdio_proxy,
+    spawn_http_server,
+};
+use kb_models::SidecarClient;
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
+
+use crate::daemon_proxy::{DaemonLock, DaemonProbe, DaemonProxyClient, ProxyAttempt};
 
 #[derive(Parser)]
 #[command(
     name = "kb",
     version,
-    about = "Next-Generation Second Brain & Multi-Hop RAG Rust Daemon (Late-2026 SOTA)"
+    about = "Second Brain & Multi-Hop RAG Rust Daemon (Phase 1: LanceDB + Candle/Metal + rmcp 3.x)"
 )]
 struct Cli {
     /// Vault root directory (defaults to current directory or $KB_VAULT)
     #[arg(long, env = "KB_VAULT", default_value = ".")]
     vault: PathBuf,
 
-    /// Use deterministic pure-Rust offline embedder instead of live Ollama MLX
+    /// Use deterministic pure-Rust hash embedder instead of live Tier A Candle/Metal or Tier B/C models
     #[arg(long, env = "KB_OFFLINE_EMBEDDER", default_value_t = false)]
     offline_embedder: bool,
 
@@ -32,26 +39,53 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum SidecarCommands {
+    /// Inspect sidecar configuration and whether `.kb/sidecar.sock` is currently running (never spawns)
+    Status,
+
+    /// Run JSON-RPC `health` against the sidecar (lazy-spawns if enabled unless `--no-spawn` is set)
+    Health {
+        /// Refuse to lazy-spawn the sidecar if it is not already running
+        #[arg(long, default_value_t = false)]
+        no_spawn: bool,
+    },
+
+    /// Ask a running sidecar to evict models, unlink `.kb/sidecar.sock`, and exit cleanly
+    Stop,
+
+    /// Evict loaded MLX models and cached Docling converters in a running sidecar without stopping it
+    Evict,
+}
+
+#[derive(Subcommand)]
 enum Commands {
-    /// Initialize vault layout (raw/, wiki/, proposed/, kb.toml, _graph_overrides.yaml)
+    /// Initialize vault layout (raw/, wiki/, proposed/, kb.toml, _graph_overrides.yaml, .kb/local_only.ignore)
     Init,
 
-    /// Run single-writer daemon + FSEvents watcher + 127.0.0.1 Dual-Era MCP Streamable HTTP server
+    /// Run single-writer daemon + FSEvents watcher + 127.0.0.1 rmcp 3.x Streamable HTTP server (/mcp, /health, /daemon/proxy)
     Serve {
+        /// Optional loopback host override (127.0.0.1 | localhost | ::1)
+        #[arg(long)]
+        host: Option<String>,
+        /// Optional port override (0 selects an ephemeral loopback port)
         #[arg(long)]
         port: Option<u16>,
     },
 
-    /// Run MCP over stdio (standalone or thin HTTP proxy via --proxy-url)
+    /// Run official rmcp 3.x MCP over stdio (auto-proxies to active `kb serve` or explicit `--proxy-url`)
     Stdio {
+        /// Explicit loopback HTTP URL of a running `kb serve` daemon (e.g. http://127.0.0.1:3741)
         #[arg(long)]
         proxy_url: Option<String>,
+        /// Use `rmcp::transport::io::stdio_pipes()` instead of default `stdio()`
+        #[arg(long, default_value_t = false)]
+        pipes: bool,
     },
 
-    /// Full reindex from canonical Markdown, AST chunking, BLAKE3 Merkle CDC, and _graph_overrides.yaml
+    /// Full incremental reindex from canonical Markdown, AST chunking, BLAKE3 Merkle CDC, LanceDB outbox, and _graph_overrides.yaml
     Reindex,
 
-    /// Compact in-memory CSR DeltaOverlay and SQLite WAL (TRUNCATE)
+    /// Compact CSR DeltaOverlay, SQLite WAL (TRUNCATE), LanceDB fragments (>=10m retention), and ANN synonymy
     Compact,
 
     /// Human-only promotion from proposed/ to wiki/ (status: active + AST-safe wikilink rewrite)
@@ -60,7 +94,7 @@ enum Commands {
         target_wiki_path: String,
     },
 
-    /// Execute a multi-hop hybrid + CSR PPR query
+    /// Execute a multi-hop hybrid + sparse push-PPR query (auto-proxies when `kb serve` holds daemon.lock)
     Query {
         query: String,
         #[arg(long, default_value = "auto")]
@@ -72,6 +106,8 @@ enum Commands {
         #[arg(long, default_value_t = 2500)]
         token_budget: usize,
         #[arg(long)]
+        trust_filter: Option<String>,
+        #[arg(long)]
         as_of: Option<String>,
         #[arg(long)]
         domain: Option<String>,
@@ -81,13 +117,19 @@ enum Commands {
         library: Option<String>,
         #[arg(long)]
         version_range: Option<String>,
+        #[arg(long = "doc-type")]
+        doc_types: Vec<String>,
+        #[arg(long)]
+        authority_min: Option<String>,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
         #[arg(long, default_value_t = false)]
         local_only: bool,
         #[arg(long, default_value_t = false)]
         include_proposed: bool,
     },
 
-    /// Read a vault path or kb:// URI and print content + blake3 hash
+    /// Read a vault path or kb:// URI and print content + blake3 hash (auto-proxies when `kb serve` holds daemon.lock)
     Read {
         target: String,
         #[arg(long, default_value = "snippet")]
@@ -100,7 +142,27 @@ enum Commands {
         line_end: Option<usize>,
     },
 
-    /// Write/patch a Markdown note with Obsidian-safe 3-state protocol + CAS
+    /// Expand 1-2 structural graph hops from seed node keys or vault paths
+    #[command(visible_alias = "traverse")]
+    Graph {
+        /// Up to 5 seed node keys (e.g. doc:wiki/note.md) or vault-relative paths
+        #[arg(required = true)]
+        seed_ids: Vec<String>,
+        /// Traversal direction: out | in | both
+        #[arg(long, default_value = "both")]
+        direction: String,
+        /// Optional edge kind filters (repeatable: wikilink, markdown_link, supersedes, depends_on, cites, ...)
+        #[arg(long = "edge-type")]
+        edge_types: Vec<String>,
+        /// Hop depth (1 or 2)
+        #[arg(long, default_value_t = 1)]
+        hops: usize,
+        /// Optional ISO-8601 date (YYYY-MM-DD) for bi-temporal edge masking
+        #[arg(long)]
+        as_of: Option<String>,
+    },
+
+    /// Write/patch a Markdown note with Obsidian-safe 3-state protocol + BLAKE3 CAS
     Write {
         #[arg(long)]
         action: String,
@@ -114,8 +176,18 @@ enum Commands {
         if_match_hash: Option<String>,
         #[arg(long)]
         title: Option<String>,
+        #[arg(long = "type")]
+        doc_type: Option<String>,
         #[arg(long)]
         status: Option<String>,
+        #[arg(long)]
+        privacy: Option<String>,
+        #[arg(long = "tag")]
+        tags: Option<Vec<String>>,
+        #[arg(long)]
+        valid_from: Option<String>,
+        #[arg(long)]
+        valid_until: Option<String>,
         #[arg(long)]
         domain: Option<String>,
         #[arg(long)]
@@ -124,10 +196,13 @@ enum Commands {
         library: Option<String>,
         #[arg(long)]
         version_range: Option<String>,
+        #[arg(long)]
+        source_url: Option<String>,
     },
 
-    /// Ingest a local file, web clip, or PDF text into raw/
+    /// Ingest local Markdown/files, PDF/Office docs (Docling), web clips/URLs (Crawl4AI), or llms.txt into raw/
     Ingest {
+        /// Source kind: local_file | local_markdown | pdf_text | pdf_doc | office_doc | web_clip | web_url | llms_txt
         #[arg(long)]
         source_kind: String,
         #[arg(long)]
@@ -142,6 +217,8 @@ enum Commands {
         title: Option<String>,
         #[arg(long)]
         privacy: Option<String>,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
         #[arg(long)]
         domain: Option<String>,
         #[arg(long)]
@@ -152,26 +229,35 @@ enum Commands {
         version_range: Option<String>,
     },
 
-    /// Show daemon health, index stats, and graph counts
+    /// Manage the optional lazy-spawned `uv` Python sidecar (MLX, Docling, Crawl4AI)
+    Sidecar {
+        #[command(subcommand)]
+        action: SidecarCommands,
+    },
+
+    /// Show daemon health, index stats, and graph counts (auto-proxies when `kb serve` holds daemon.lock)
     Status,
 
-    /// Show .kb/spend.sqlite monthly usage and circuit breaker status
+    /// Probe lightweight daemon `/health` endpoint when `kb serve` is active, or direct engine health otherwise
+    Health,
+
+    /// Show .kb/spend.sqlite monthly usage and circuit breaker status (read-only auto-proxies when `kb serve` holds daemon.lock)
     Spend {
         /// Clear a tripped HTTP 402 billing_paused circuit breaker after topping up Prepay funds
         #[arg(long, default_value_t = false)]
         clear_billing_paused: bool,
     },
 
-    /// List deterministic temporal conflicts (superseded/deprecated/expired notes)
+    /// List deterministic temporal conflicts (auto-proxies when `kb serve` holds daemon.lock)
     Conflicts {
         #[arg(long)]
         as_of: Option<String>,
     },
 
-    /// Run fail-closed policy, billing, FP16, and commercial-license verification
+    /// Run fail-closed policy, commercial-license, storage safety, and privacy fence verification
     VerifyPolicy,
 
-    /// Run Phase-0 empirical verification & benchmark harness (host check, SQLite/CSR regression, 30-query A/B)
+    /// Run Phase 1 empirical verification & benchmark harness (host check, LanceDB/SQLite/CSR regression, 30-query eval, 100K latency gate)
     Bench {
         #[arg(long, default_value_t = false)]
         check_host: bool,
@@ -179,67 +265,78 @@ enum Commands {
         regression: bool,
         #[arg(long, default_value_t = false)]
         rerank_ab: bool,
+        /// Also attempt live configured neural reranker (Tier A/B/C) during `--rerank-ab`
+        #[arg(long, default_value_t = false)]
+        live_rerank: bool,
+        /// Run synthetic 100K-chunk Phase 1 LanceDB IVF_RQ + BM25F + push-PPR latency benchmark (exit gate: p95 <= 150ms)
+        #[arg(long, default_value_t = false)]
+        scale_100k: bool,
+        /// Chunk count override for `--scale-100k` (default: 100000)
+        #[arg(long, default_value_t = 100_000)]
+        chunks: usize,
+        /// Timed query count for `--scale-100k` (default: 30)
+        #[arg(long, default_value_t = 30)]
+        queries: usize,
+        /// Vector dimensionality for `--scale-100k` (default: 512)
+        #[arg(long, default_value_t = 512)]
+        dim: usize,
     },
 }
 
-struct DaemonLock {
-    _file: std::fs::File,
+fn parse_query_mode(mode: &str) -> Result<QueryMode> {
+    match mode {
+        "auto" => Ok(QueryMode::Auto),
+        "lexical" | "fast" => Ok(QueryMode::Lexical),
+        "hybrid" => Ok(QueryMode::Hybrid),
+        "tree" => Ok(QueryMode::Tree),
+        other => anyhow::bail!(
+            "unsupported --mode `{other}`: expected auto | lexical | fast | hybrid | tree"
+        ),
+    }
 }
 
-impl DaemonLock {
-    fn acquire(cfg: &KbConfig, command: &str) -> Result<Self> {
-        let kb_dir = cfg.kb_dir();
-        std::fs::create_dir_all(&kb_dir)?;
-        let lock_path = kb_dir.join("daemon.lock");
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)?;
+fn parse_read_view(view: &str) -> Result<ReadView> {
+    match view {
+        "snippet" | "section" | "lines" => Ok(ReadView::Snippet),
+        "toc" | "outline" => Ok(ReadView::Toc),
+        "full" => Ok(ReadView::Full),
+        "frontmatter" => Ok(ReadView::Frontmatter),
+        "claims" => Ok(ReadView::Claims),
+        other => anyhow::bail!(
+            "unsupported --view `{other}`: expected snippet | section | lines | toc | outline | full | frontmatter | claims"
+        ),
+    }
+}
 
-        #[cfg(unix)]
-        {
-            use std::io::{Seek, SeekFrom, Write};
-            use std::os::unix::io::AsRawFd;
+fn normalize_ingest_source_kind(raw: &str) -> Result<String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "local_file" | "local_markdown" => Ok("local_file".to_string()),
+        "web_clip" | "pdf_text" | "pdf_doc" | "office_doc" | "web_url" | "llms_txt" => Ok(norm),
+        other => anyhow::bail!(
+            "unsupported --source-kind `{other}`: expected local_file | local_markdown | pdf_text | pdf_doc | office_doc | web_clip | web_url | llms_txt"
+        ),
+    }
+}
 
-            // SAFETY: `file` is a valid open file descriptor for the duration of this call.
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if rc != 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::WouldBlock
-                    || err.raw_os_error() == Some(libc::EWOULDBLOCK)
-                {
-                    let holder_raw = std::fs::read_to_string(&lock_path).unwrap_or_default();
-                    let holder_summary = holder_raw
-                        .lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let holder_info = if holder_summary.is_empty() {
-                        "unknown holder".to_string()
-                    } else {
-                        holder_summary
-                    };
-                    anyhow::bail!(
-                        "vault lock `{}` is already held ({holder_info}); only one writer/daemon process may access this vault at a time. If `kb serve` is running, connect via `kb stdio --proxy-url http://{}:{}`",
-                        lock_path.display(),
-                        cfg.server.host,
-                        cfg.server.port,
-                    );
-                }
-                return Err(err.into());
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let ctrl_c = tokio::signal::ctrl_c();
+        if let Some(ref mut term) = sigterm {
+            tokio::select! {
+                _ = ctrl_c => {}
+                _ = term.recv() => {}
             }
-
-            file.set_len(0)?;
-            file.seek(SeekFrom::Start(0))?;
-            writeln!(file, "pid={}", std::process::id())?;
-            writeln!(file, "command={command}")?;
-            file.flush()?;
+        } else {
+            let _ = ctrl_c.await;
         }
-
-        Ok(Self { _file: file })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 
@@ -260,41 +357,75 @@ async fn main() -> Result<()> {
                 serde_json::to_string_pretty(&serde_json::json!({
                     "initialized": true,
                     "vault_root": cfg.vault_root,
-                    "embedder_model": cfg.embedder.model,
+                    "active_tier": cfg.inference.active_tier,
+                    "embedder_model": cfg.inference.tier_a.embed_model,
+                    "reranker_model": cfg.inference.tier_a.rerank_model,
+                    "embedding_space_id": cfg.inference.effective_embedding_space_id(),
+                    "storage_backend": cfg.storage.backend,
+                    "sidecar_enabled": cfg.sidecar.enabled,
                     "server": format!("http://{}:{}/mcp", cfg.server.host, cfg.server.port)
                 }))?
             );
         }
 
-        Commands::Serve { port } => {
+        Commands::Serve { host, port } => {
             let mut cfg = KbConfig::load_or_default(&cli.vault)?;
+            if let Some(h) = host {
+                cfg.server.host = h;
+            }
             if let Some(p) = port {
                 cfg.server.port = p;
             }
-            let _lock = DaemonLock::acquire(&cfg, "serve")?;
-            let engine = BrainEngine::open(cfg, cli.offline_embedder)?;
+            let mut lock = DaemonLock::acquire(&cfg, "serve")?;
+            let engine = BrainEngine::open_async(cfg.clone(), cli.offline_embedder).await?;
             let _watcher = engine.spawn_background_services()?;
-            let dispatcher = Arc::new(McpDispatcher::new(engine));
-            let http = HttpMcpServer::new(dispatcher);
-            http.listen_and_serve().await?;
+
+            let ct = CancellationToken::new();
+            let http_cfg = HttpServerConfig::from_kb_config(&cfg).with_cancellation_token(ct);
+            let running = spawn_http_server(engine.clone(), http_cfg).await?;
+            lock.set_http_endpoint(running.addr)?;
+
+            tracing::info!(
+                mcp_url = %running.mcp_url(),
+                base_url = %running.base_url(),
+                "kb serve daemon ready"
+            );
+
+            wait_for_shutdown_signal().await;
+            tracing::info!("shutdown signal received; stopping kb serve daemon cleanly");
+            engine.shutdown();
+            running.shutdown().await?;
         }
 
-        Commands::Stdio { proxy_url } => {
+        Commands::Stdio { proxy_url, pipes } => {
             if let Some(url) = proxy_url {
                 serve_stdio_proxy(&url).await?;
             } else {
                 let cfg = KbConfig::load_or_default(&cli.vault)?;
-                let _lock = DaemonLock::acquire(&cfg, "stdio")?;
-                let engine = BrainEngine::open(cfg, cli.offline_embedder)?;
-                let dispatcher = Arc::new(McpDispatcher::new(engine));
-                serve_stdio(dispatcher).await?;
+                if let DaemonProbe::ActiveHttpDaemon { base_url, .. } =
+                    daemon_proxy::probe_active_daemon(&cfg).await?
+                {
+                    tracing::info!(
+                        base_url = %base_url,
+                        "detected active kb serve daemon; forwarding stdio via HTTP proxy"
+                    );
+                    serve_stdio_proxy(&base_url).await?;
+                } else {
+                    let _lock = DaemonLock::acquire(&cfg, "stdio")?;
+                    let engine = BrainEngine::open_async(cfg, cli.offline_embedder).await?;
+                    if pipes {
+                        serve_stdio_pipes(engine).await?;
+                    } else {
+                        serve_stdio(engine).await?;
+                    }
+                }
             }
         }
 
         Commands::Reindex => {
             let cfg = KbConfig::load_or_default(&cli.vault)?;
             let _lock = DaemonLock::acquire(&cfg, "reindex")?;
-            let engine = BrainEngine::open(cfg, cli.offline_embedder)?;
+            let engine = BrainEngine::open_async(cfg, cli.offline_embedder).await?;
             let summary = engine.reindex_all().await?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
@@ -302,15 +433,9 @@ async fn main() -> Result<()> {
         Commands::Compact => {
             let cfg = KbConfig::load_or_default(&cli.vault)?;
             let _lock = DaemonLock::acquire(&cfg, "compact")?;
-            let engine = BrainEngine::open(cfg, cli.offline_embedder)?;
-            let delta = engine.compact_sync()?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "compacted": true,
-                    "delta_edges_compacted": delta
-                }))?
-            );
+            let engine = BrainEngine::open_async(cfg, cli.offline_embedder).await?;
+            let report = engine.compact().await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
 
         Commands::Promote {
@@ -319,7 +444,7 @@ async fn main() -> Result<()> {
         } => {
             let cfg = KbConfig::load_or_default(&cli.vault)?;
             let _lock = DaemonLock::acquire(&cfg, "promote")?;
-            let engine = BrainEngine::open(cfg, cli.offline_embedder)?;
+            let engine = BrainEngine::open_async(cfg, cli.offline_embedder).await?;
             let (outcome, rewritten) = engine
                 .promote_proposal(&proposed_path, &target_wiki_path)
                 .await?;
@@ -339,46 +464,51 @@ async fn main() -> Result<()> {
             max_hops,
             limit,
             token_budget,
+            trust_filter,
             as_of,
             domain,
             scope,
             library,
             version_range,
+            doc_types,
+            authority_min,
+            tags,
             local_only,
             include_proposed,
         } => {
             let cfg = KbConfig::load_or_default(&cli.vault)?;
-            let engine = BrainEngine::open(cfg, cli.offline_embedder)?;
-            let parsed_mode = match mode.as_str() {
-                "auto" => QueryMode::Auto,
-                "lexical" | "fast" => QueryMode::Lexical,
-                "hybrid" => QueryMode::Hybrid,
-                "tree" => QueryMode::Tree,
-                other => anyhow::bail!(
-                    "unsupported --mode `{other}`: expected auto | lexical | fast | hybrid | tree"
-                ),
+            let parsed_mode = parse_query_mode(&mode)?;
+            let req = QueryRequest {
+                query,
+                mode: parsed_mode,
+                max_hops,
+                limit,
+                token_budget,
+                trust_filter,
+                as_of,
+                domain,
+                scope,
+                library,
+                version_range,
+                doc_types,
+                authority_min,
+                tags,
+                local_only,
+                include_proposed,
+                ..Default::default()
             };
-            let resp = engine
-                .kb_query(
-                    &QueryRequest {
-                        query,
-                        mode: parsed_mode,
-                        max_hops,
-                        limit,
-                        token_budget,
-                        as_of,
-                        domain,
-                        scope,
-                        library,
-                        version_range,
-                        local_only,
-                        include_proposed,
-                        ..Default::default()
-                    },
-                    CallerContext::LocalCli,
-                )
-                .await?;
-            println!("{}", serde_json::to_string_pretty(&resp)?);
+            match daemon_proxy::try_proxy_read_only(&cfg, &DaemonProxyRequest::Query(req.clone()))
+                .await?
+            {
+                ProxyAttempt::Proxied(val) => {
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                }
+                ProxyAttempt::FallbackDirect => {
+                    let engine = BrainEngine::open_async(cfg, cli.offline_embedder).await?;
+                    let resp = engine.kb_query(&req, CallerContext::LocalCli).await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+            }
         }
 
         Commands::Read {
@@ -389,23 +519,49 @@ async fn main() -> Result<()> {
             line_end,
         } => {
             let cfg = KbConfig::load_or_default(&cli.vault)?;
-            let engine = BrainEngine::open(cfg, cli.offline_embedder)?;
-            let parsed_view = match view.as_str() {
-                "snippet" => ReadView::Snippet,
-                "toc" => ReadView::Toc,
-                "full" => ReadView::Full,
-                "frontmatter" => ReadView::Frontmatter,
-                "claims" => ReadView::Claims,
-                other => anyhow::bail!(
-                    "unsupported --view `{other}`: expected snippet | toc | full | frontmatter | claims"
-                ),
-            };
-            let resp = engine.kb_read_local(&ReadRequest {
+            let parsed_view = parse_read_view(&view)?;
+            let req = ReadRequest {
                 target,
                 view: parsed_view,
                 section,
                 line_start,
                 line_end,
+            };
+            match daemon_proxy::try_proxy_read_only(&cfg, &DaemonProxyRequest::Read(req.clone()))
+                .await?
+            {
+                ProxyAttempt::Proxied(val) => {
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                }
+                ProxyAttempt::FallbackDirect => {
+                    let engine = BrainEngine::open_async(cfg, cli.offline_embedder).await?;
+                    let resp = engine.kb_read_local(&req)?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+            }
+        }
+
+        Commands::Graph {
+            seed_ids,
+            direction,
+            edge_types,
+            hops,
+            as_of,
+        } => {
+            if !matches!(direction.as_str(), "out" | "in" | "both") {
+                anyhow::bail!("unsupported --direction `{direction}`: expected out | in | both");
+            }
+            if !(1..=2).contains(&hops) {
+                anyhow::bail!("--hops must be 1 or 2 (got {hops})");
+            }
+            let cfg = KbConfig::load_or_default(&cli.vault)?;
+            let engine = BrainEngine::open_async(cfg, cli.offline_embedder).await?;
+            let resp = engine.kb_graph(&GraphRequest {
+                seed_ids,
+                direction,
+                edge_types,
+                hops,
+                as_of,
             })?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
@@ -417,15 +573,21 @@ async fn main() -> Result<()> {
             section,
             if_match_hash,
             title,
+            doc_type,
             status,
+            privacy,
+            tags,
+            valid_from,
+            valid_until,
             domain,
             scope,
             library,
             version_range,
+            source_url,
         } => {
             let cfg = KbConfig::load_or_default(&cli.vault)?;
             let _lock = DaemonLock::acquire(&cfg, "write")?;
-            let engine = BrainEngine::open(cfg, cli.offline_embedder)?;
+            let engine = BrainEngine::open_async(cfg, cli.offline_embedder).await?;
             let resp = engine
                 .kb_write(
                     &WriteRequest {
@@ -436,21 +598,21 @@ async fn main() -> Result<()> {
                         if_match_hash,
                         unset_fields: vec![],
                         title,
-                        doc_type: None,
+                        doc_type,
                         status,
                         trust_tier: None,
                         pinned: None,
-                        privacy: None,
-                        tags: None,
-                        valid_from: None,
-                        valid_until: None,
+                        privacy,
+                        tags,
+                        valid_from,
+                        valid_until,
                         supersedes: None,
                         depends_on: None,
                         domain,
                         scope,
                         library,
                         version_range,
-                        source_url: None,
+                        source_url,
                     },
                     false, // Human CLI invocation
                 )
@@ -466,25 +628,27 @@ async fn main() -> Result<()> {
             source_url,
             title,
             privacy,
+            tags,
             domain,
             scope,
             library,
             version_range,
         } => {
+            let normalized_kind = normalize_ingest_source_kind(&source_kind)?;
             let cfg = KbConfig::load_or_default(&cli.vault)?;
             let _lock = DaemonLock::acquire(&cfg, "ingest")?;
-            let engine = BrainEngine::open(cfg, cli.offline_embedder)?;
+            let engine = BrainEngine::open_async(cfg, cli.offline_embedder).await?;
             let resp = engine
                 .kb_ingest(
                     &IngestRequest {
-                        source_kind,
+                        source_kind: normalized_kind,
                         target_name,
                         content,
                         source_path,
                         source_url,
                         title,
                         privacy,
-                        tags: vec![],
+                        tags,
                         domain,
                         scope,
                         library,
@@ -496,29 +660,105 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
 
+        Commands::Sidecar { action } => {
+            let cfg = KbConfig::load_or_default(&cli.vault)?;
+            let client = SidecarClient::new(
+                cfg.sidecar.clone(),
+                cfg.policy.clone(),
+                cfg.vault_root.clone(),
+            )?;
+            match action {
+                SidecarCommands::Status => {
+                    let socket_exists = client.socket_path().exists();
+                    let health = client.clone().with_auto_spawn(false).health().await.ok();
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "enabled": cfg.sidecar.enabled,
+                            "socket_path": client.socket_path(),
+                            "socket_exists": socket_exists,
+                            "running": health.is_some(),
+                            "idle_timeout_secs": cfg.sidecar.idle_timeout_secs,
+                            "uv_path": cfg.sidecar.uv_path,
+                            "health": health,
+                        }))?
+                    );
+                }
+                SidecarCommands::Health { no_spawn } => {
+                    let allow_spawn = cfg.sidecar.enabled && !no_spawn;
+                    let health = client.with_auto_spawn(allow_spawn).health().await?;
+                    println!("{}", serde_json::to_string_pretty(&health)?);
+                }
+                SidecarCommands::Stop => {
+                    let resp = client.with_auto_spawn(false).shutdown().await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                SidecarCommands::Evict => {
+                    let resp = client.with_auto_spawn(false).evict_models().await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+            }
+        }
+
         Commands::Status => {
             let cfg = KbConfig::load_or_default(&cli.vault)?;
-            let engine = BrainEngine::open(cfg, cli.offline_embedder)?;
-            let res = engine
-                .kb_admin(&AdminRequest {
-                    action: "status".into(),
-                    job_id: None,
-                    as_of: None,
-                })
-                .await?;
-            println!("{}", serde_json::to_string_pretty(&res)?);
+            match daemon_proxy::try_proxy_read_only(&cfg, &DaemonProxyRequest::Status).await? {
+                ProxyAttempt::Proxied(val) => {
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                }
+                ProxyAttempt::FallbackDirect => {
+                    let engine = BrainEngine::open_async(cfg, cli.offline_embedder).await?;
+                    let res = engine
+                        .kb_admin(&AdminRequest {
+                            action: "status".into(),
+                            job_id: None,
+                            as_of: None,
+                        })
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+            }
+        }
+
+        Commands::Health => {
+            let cfg = KbConfig::load_or_default(&cli.vault)?;
+            if let DaemonProbe::ActiveHttpDaemon {
+                base_url, token, ..
+            } = daemon_proxy::probe_active_daemon(&cfg).await?
+            {
+                let client = DaemonProxyClient::new(&base_url, token)?;
+                let health = client.health().await?;
+                println!("{}", serde_json::to_string_pretty(&health)?);
+            } else {
+                let engine = BrainEngine::open_async(cfg, cli.offline_embedder).await?;
+                let res = engine
+                    .kb_admin(&AdminRequest {
+                        action: "health".into(),
+                        job_id: None,
+                        as_of: None,
+                    })
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            }
         }
 
         Commands::Spend {
             clear_billing_paused,
         } => {
             let cfg = KbConfig::load_or_default(&cli.vault)?;
+            if !clear_billing_paused
+                && let ProxyAttempt::Proxied(val) =
+                    daemon_proxy::try_proxy_read_only(&cfg, &DaemonProxyRequest::Spend).await?
+            {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+                return Ok(());
+            }
             let _lock = if clear_billing_paused {
                 Some(DaemonLock::acquire(&cfg, "spend --clear-billing-paused")?)
             } else {
                 None
             };
-            let engine = BrainEngine::open(cfg, cli.offline_embedder)?;
+            let engine = BrainEngine::open_async(cfg, cli.offline_embedder).await?;
             let action = if clear_billing_paused {
                 "clear_billing_paused"
             } else {
@@ -536,15 +776,29 @@ async fn main() -> Result<()> {
 
         Commands::Conflicts { as_of } => {
             let cfg = KbConfig::load_or_default(&cli.vault)?;
-            let engine = BrainEngine::open(cfg, cli.offline_embedder)?;
-            let res = engine
-                .kb_admin(&AdminRequest {
-                    action: "conflicts".into(),
-                    job_id: None,
-                    as_of,
-                })
-                .await?;
-            println!("{}", serde_json::to_string_pretty(&res)?);
+            match daemon_proxy::try_proxy_read_only(
+                &cfg,
+                &DaemonProxyRequest::Conflicts {
+                    as_of: as_of.clone(),
+                },
+            )
+            .await?
+            {
+                ProxyAttempt::Proxied(val) => {
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                }
+                ProxyAttempt::FallbackDirect => {
+                    let engine = BrainEngine::open_async(cfg, cli.offline_embedder).await?;
+                    let res = engine
+                        .kb_admin(&AdminRequest {
+                            action: "conflicts".into(),
+                            job_id: None,
+                            as_of,
+                        })
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+            }
         }
 
         Commands::VerifyPolicy => {
@@ -560,26 +814,41 @@ async fn main() -> Result<()> {
             check_host,
             regression,
             rerank_ab,
+            live_rerank,
+            scale_100k,
+            chunks,
+            queries,
+            dim,
         } => {
-            let run_all = !check_host && !regression && !rerank_ab;
+            let run_default = !check_host && !regression && !rerank_ab && !scale_100k;
             let cfg = bench::ensure_vault_config(&cli.vault)?;
             let mut out = serde_json::Map::new();
-            if run_all || check_host {
+            if run_default || check_host {
                 out.insert(
                     "host_check".to_string(),
                     serde_json::to_value(bench::run_host_check(&cfg))?,
                 );
             }
-            if run_all || regression {
+            if run_default || regression {
                 out.insert(
                     "storage_graph_regression".to_string(),
-                    serde_json::to_value(bench::run_storage_and_graph_regression()?)?,
+                    serde_json::to_value(bench::run_storage_and_graph_regression().await?)?,
                 );
             }
-            if run_all || rerank_ab {
+            if run_default || rerank_ab {
                 out.insert(
                     "rerank_ab_30q".to_string(),
-                    serde_json::to_value(bench::run_rerank_ab_golden_set(&cfg).await?)?,
+                    serde_json::to_value(
+                        bench::run_rerank_ab_golden_set(&cfg, live_rerank).await?,
+                    )?,
+                );
+            }
+            if scale_100k {
+                out.insert(
+                    "scale_100k".to_string(),
+                    serde_json::to_value(
+                        bench::run_scale_latency_bench(chunks, queries, dim).await?,
+                    )?,
                 );
             }
             println!(
@@ -595,30 +864,36 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
 
     #[test]
-    fn daemon_lock_blocks_second_exclusive_holder_and_releases_on_drop() {
-        let dir = TempDir::new().unwrap();
-        let cfg = BrainEngine::init_vault(dir.path()).unwrap();
-
-        let first = DaemonLock::acquire(&cfg, "serve").expect("first lock should succeed");
-        let second_err = match DaemonLock::acquire(&cfg, "reindex") {
-            Ok(_) => panic!("second lock must fail while first lock is held"),
-            Err(e) => e,
-        };
-        let msg = second_err.to_string();
-        assert!(
-            msg.contains("daemon.lock")
-                && msg.contains(&format!("pid={}", std::process::id()))
-                && msg.contains("--proxy-url"),
-            "unexpected lock contention error message: {msg}"
+    fn ingest_source_kind_normalization_accepts_phase1_formats() {
+        assert_eq!(
+            normalize_ingest_source_kind("local_markdown").unwrap(),
+            "local_file"
         );
+        assert_eq!(
+            normalize_ingest_source_kind("local_file").unwrap(),
+            "local_file"
+        );
+        for kind in [
+            "pdf_doc",
+            "office_doc",
+            "web_url",
+            "llms_txt",
+            "web_clip",
+            "pdf_text",
+        ] {
+            assert_eq!(normalize_ingest_source_kind(kind).unwrap(), kind);
+        }
+        assert!(normalize_ingest_source_kind("repo_snapshot").is_err());
+    }
 
-        drop(first);
-
-        let third = DaemonLock::acquire(&cfg, "reindex")
-            .expect("lock acquisition must succeed after first guard is dropped");
-        drop(third);
+    #[test]
+    fn read_view_parser_supports_phase1_aliases() {
+        assert_eq!(parse_read_view("section").unwrap(), ReadView::Snippet);
+        assert_eq!(parse_read_view("lines").unwrap(), ReadView::Snippet);
+        assert_eq!(parse_read_view("outline").unwrap(), ReadView::Toc);
+        assert_eq!(parse_read_view("full").unwrap(), ReadView::Full);
+        assert!(parse_read_view("bogus").is_err());
     }
 }

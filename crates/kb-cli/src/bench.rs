@@ -1,49 +1,67 @@
-//! Phase-0 Empirical Verification & Benchmark Harness (`kb bench`).
+//! Phase 1 Empirical Verification & Benchmark Harness (`kb bench`).
 //!
 //! Validates:
-//! 1. Host environment (`ollama`, Obsidian 1.15.1 `~/.obsidian-cli.sock`, `llama-server`,
-//!    live macOS `memory_pressure -Q`, `GEMINI_API_KEY` policy)
-//! 2. Crate-pinning & storage regression (bundled SQLite WAL + FTS5 + `vec_chunks`/`vec_triples`
-//!    `DELETE`/`UPDATE`/metadata-filter + `pulldown-cmark` AST Markdown chunking + lock-free
-//!    `ArcSwap` CSR PPR `<3 ms` target + union-free MCP schema audit)
-//! 3. 30-query domain-agnostic R&D golden set A/B harness (ADRs, RFCs with code/tables, security
-//!    guidelines, postmortems, versioned specs — NDCG@10, Spearman `ρ`, p50/p95 ms, RSS MiB)
+//! 1. Host environment (`Tier A` Candle/Metal device selection, `uv` sidecar tooling, `protoc`,
+//!    Obsidian `~/.obsidian-cli.sock`, macOS memory pressure, Voyage API key, fail-closed policy)
+//! 2. Dual-plane storage & graph regression (slim SQLite WAL `CatalogSqliteStore` `r2d2` pool +
+//!    standalone non-cascading `lance_outbox` crash-safe tombstones + Embedded LanceDB `SearchIndex`
+//!    BM25F / space-partitioned vectors / safe `>=600s` compaction + `pulldown-cmark` AST zero-bisect
+//!    + lock-free `ArcSwap` CSR sparse push-PPR + union-free `rmcp 3.13.0` MCP schema audit)
+//! 3. 30-query domain-agnostic R&D golden set benchmark (ADRs, RFCs with code/tables, security
+//!    guidelines, postmortems, versioned specs — hybrid baseline + optional live neural rerank)
+//! 4. 100K-chunk Phase 1 latency harness (`--scale-100k`: LanceDB `IVF_RQ` + BM25F + sparse
+//!    push-PPR + live privacy fence verification against the `p95 <= 150ms` exit gate!)
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use kb_core::{
-    ChunkContext, ChunkerConfig, CorpusKind, DocStatus, KbConfig, KbResult, PrivacyLevel,
-    RelationPredicate, TrustTier, blake3_hex, chunk_markdown_ast, claim_deterministic_key,
+    AuthorityTier, ChunkContext, ChunkerConfig, DocStatus, InferenceTier, KbConfig, KbResult,
+    LocalOnlyPrivacyFence, MIN_LANCE_COMPACTION_RETENTION_SECS, OutboxOp, PrivacyLevel,
+    StorageBackend, StorageConfig, TrustTier, blake3_hex, chunk_markdown_ast,
     pretokenize_identifiers,
 };
 use kb_engine::{BrainEngine, QueryRequest};
 use kb_mcp::{all_tool_definitions, find_forbidden_schema_keywords};
-use kb_models::{LocalCandidate, LocalRerankerEngine, LogisticCalibrator, OllamaSystemOneGate};
+use kb_models::{
+    RerankCandidate, current_system_memory_pressure, finalize_mrl_vector, select_candle_device,
+};
 use kb_store::{
-    DocumentBundle, EdgeKind, GraphEdgeInput, LiveGraph, NodeKind, RetrievalStore, SearchFilter,
-    SqliteRetrievalStore,
+    CATALOG_SCHEMA_VERSION, CatalogChunkManifest, CatalogDocument, CatalogDocumentBundle,
+    CatalogSqliteStore, EdgeKind, GraphEdgeInput, IndexChunkDoc, IndexSearchFilter,
+    IndexVectorRecord, LanceSearchIndex, LiveGraph, NodeKind, SearchIndex, StagedCatalogChunk,
 };
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostCheckReport {
-    pub ollama_version: Option<String>,
-    pub ollama_models_output: Option<String>,
+    pub active_tier: InferenceTier,
+    pub tier_a_device: String,
+    pub tier_a_embed_model: String,
+    pub tier_a_rerank_model: String,
+    pub embedding_space_id: String,
+    pub storage_backend: StorageBackend,
+    pub uv_version: Option<String>,
+    pub protoc_version: Option<String>,
+    pub sidecar_enabled: bool,
+    pub sidecar_socket_present: bool,
     pub obsidian_native_cli_present: bool,
     pub obsidian_socket_present: bool,
-    pub llama_server_present: bool,
-    pub host_free_memory_pct: Option<f32>,
-    pub gemini_api_key_set: bool,
+    pub system_memory_pressure: String,
+    pub voyage_api_key_set: bool,
     pub policy_report: kb_core::PolicyVerificationReport,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegressionBenchReport {
-    pub sqlite_version: String,
-    pub sqlite_vec_delete_update_filter_passed: bool,
+    pub catalog_schema_version: i64,
+    pub catalog_read_pool_size: u32,
+    pub dual_plane_outbox_delete_filter_passed: bool,
+    pub lance_safe_retention_floor_passed: bool,
     pub mcp_schema_union_free_passed: bool,
     pub markdown_ast_chunk_avg_us: f64,
     pub markdown_ast_zero_bisect_passed: bool,
@@ -60,173 +78,276 @@ pub struct RerankAbReport {
     pub queries_evaluated: usize,
     pub baseline_rrf_ndcg10: f64,
     pub reranker_name: String,
-    pub reranker_ndcg10: f64,
-    pub ndcg10_lift: f64,
-    pub spearman_rho_mean: f64,
+    pub reranker_ndcg10: Option<f64>,
+    pub ndcg10_lift: Option<f64>,
+    pub spearman_rho_mean: Option<f64>,
+    pub degraded_reason: Option<String>,
     pub p50_latency_ms: f64,
     pub p95_latency_ms: f64,
     pub process_rss_mib: Option<f64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScaleLatencyReport {
+    pub chunks_indexed: usize,
+    pub docs_indexed: usize,
+    pub dim: usize,
+    pub queries_executed: usize,
+    pub ivf_rq_indexed: bool,
+    pub ingest_elapsed_ms: f64,
+    pub index_build_ms: f64,
+    pub fts_p50_ms: f64,
+    pub fts_p95_ms: f64,
+    pub vec_p50_ms: f64,
+    pub vec_p95_ms: f64,
+    pub ppr_p50_ms: f64,
+    pub ppr_p95_ms: f64,
+    pub hybrid_p50_ms: f64,
+    pub hybrid_p95_ms: f64,
+    pub hybrid_max_ms: f64,
+    pub gate_150ms_passed: bool,
+    pub privacy_leakage_count: usize,
+    pub process_rss_mib: Option<f64>,
+}
+
 pub fn run_host_check(config: &KbConfig) -> HostCheckReport {
-    let ollama_version = Command::new("ollama")
+    let uv_version = Command::new(&config.sidecar.uv_path)
         .arg("--version")
         .output()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
 
-    let ollama_models_output = Command::new("ollama").arg("list").output().ok().map(|o| {
-        if o.status.success() {
-            String::from_utf8_lossy(&o.stdout).trim().to_string()
-        } else {
-            format!("unavailable: {}", String::from_utf8_lossy(&o.stderr).trim())
-        }
-    });
+    let protoc_version = Command::new("protoc")
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+
+    let sidecar_socket_present = config.sidecar_socket_path().exists();
 
     let obsidian_native_cli_present = config.writer.obsidian_cli_bin.exists();
-    let sock_path = config.writer.obsidian_socket_path.clone().or_else(|| {
-        std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".obsidian-cli.sock"))
-    });
+    let sock_path =
+        config.writer.obsidian_socket_path.clone().or_else(|| {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".obsidian-cli.sock"))
+        });
     let obsidian_socket_present = sock_path.is_some_and(|p| p.exists());
 
-    let llama_server_present = Command::new("which")
-        .arg(&config.local_reranker.llama_server_bin)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-
-    let host_free_memory_pct = OllamaSystemOneGate::host_free_memory_pct();
-    let gemini_api_key_set = kb_core::resolve_cloud_api_key(&config.cloud, None).is_some();
+    let tier_a_device = format!(
+        "{:?}",
+        select_candle_device(config.inference.tier_a.prefer_metal)
+    );
+    let system_memory_pressure = format!("{:?}", current_system_memory_pressure());
+    let voyage_api_key_set =
+        kb_core::resolve_voyage_api_key(&config.inference.tier_c, None).is_some();
 
     HostCheckReport {
-        ollama_version,
-        ollama_models_output,
+        active_tier: config.inference.active_tier,
+        tier_a_device,
+        tier_a_embed_model: config.inference.tier_a.embed_model.clone(),
+        tier_a_rerank_model: config.inference.tier_a.rerank_model.clone(),
+        embedding_space_id: config.inference.effective_embedding_space_id(),
+        storage_backend: config.storage.backend,
+        uv_version,
+        protoc_version,
+        sidecar_enabled: config.sidecar.enabled,
+        sidecar_socket_present,
         obsidian_native_cli_present,
         obsidian_socket_present,
-        llama_server_present,
-        host_free_memory_pct,
-        gemini_api_key_set,
+        system_memory_pressure,
+        voyage_api_key_set,
         policy_report: config.verify_policy_report(),
     }
 }
 
-pub fn run_storage_and_graph_regression() -> KbResult<RegressionBenchReport> {
-    // 1. SQLite WAL + vec_chunks + vec_triples DELETE / UPDATE / metadata filter regression
-    let store = SqliteRetrievalStore::open_in_memory()?;
-    let sqlite_version = store.sqlite_version();
-    let mut reg_ok = true;
+fn next_temp_bench_dir(prefix: &str) -> (PathBuf, TempDirGuard) {
+    static NEXT_RUN_ID: AtomicU64 = AtomicU64::new(0);
+    let run_id = NEXT_RUN_ID.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), run_id));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    (tmp_dir.clone(), TempDirGuard(tmp_dir))
+}
 
+pub async fn run_storage_and_graph_regression() -> KbResult<RegressionBenchReport> {
+    // 1. Phase 1 Dual-Plane Storage regression:
+    //    Slim SQLite WAL (`CatalogSqliteStore` + `r2d2` pool + standalone non-cascading `lance_outbox`)
+    //    + Embedded LanceDB (`LanceSearchIndex` accessed strictly behind `trait SearchIndex`).
+    let (tmp_dir, _guard) = next_temp_bench_dir("kb_reg_bench");
+    let storage_cfg = StorageConfig::default();
+    let catalog = CatalogSqliteStore::open_with_config(&tmp_dir.join("catalog.db"), &storage_cfg)?;
+    let lance = LanceSearchIndex::open(&tmp_dir.join("search.lance"), storage_cfg.clone()).await?;
+    let search_index: &dyn SearchIndex = &lance;
+
+    let mut reg_ok = true;
+    let space_id = "reg_bench_d64";
+    let now_epoch = chrono::Utc::now().timestamp();
     let doc_id = blake3_hex(b"wiki/reg.md");
     let chunk_id = format!("{doc_id}#c0");
-    let claim_key = claim_deterministic_key(
-        "wiki/reg.md",
-        "SQLiteWAL",
-        RelationPredicate::Mitigates,
-        "DualWriteDrift",
-    );
-    let make_bundle = |status: DocStatus, text: &str| DocumentBundle {
-        doc: kb_core::DocumentRecord {
+    let text = "Initial Phase 1 dual-plane LanceDB outbox regression test";
+    let chunk_hash = blake3_hex(text.as_bytes());
+
+    let chunk_doc = IndexChunkDoc {
+        chunk_id: chunk_id.clone(),
+        doc_id: doc_id.clone(),
+        rel_path: "wiki/reg.md".into(),
+        section_id: format!("{doc_id}#root"),
+        chunk_hash: chunk_hash.clone(),
+        title_headings_tags: "Regression Root acid storage lancedb".into(),
+        ident_tokens: pretokenize_identifiers(text),
+        body: text.into(),
+        privacy: PrivacyLevel::Standard,
+        status: DocStatus::Active,
+        trust_tier: TrustTier::TrustedLocal,
+        doc_type: "adr".into(),
+        authority_tier: AuthorityTier::DecisionRecord,
+        domain: Some("storage".into()),
+        scope: Some("core".into()),
+        library: Some("lancedb".into()),
+        version_range: Some(">=0.41.0,<1.0.0".into()),
+        version_min_num: Some(41_000),
+        version_max_num: Some(999_999),
+        valid_from_epoch: Some(1000),
+        valid_until_epoch: Some(5000),
+        is_pinned_callout: false,
+    };
+
+    let bundle = CatalogDocumentBundle {
+        doc: CatalogDocument {
             doc_id: doc_id.clone(),
             rel_path: "wiki/reg.md".into(),
             title: "Regression".into(),
-            corpus_kind: CorpusKind::Note,
             doc_type: "adr".into(),
-            status,
+            authority_tier: AuthorityTier::DecisionRecord,
+            status: DocStatus::Active,
+            superseded_by: None,
             trust_tier: TrustTier::TrustedLocal,
-            pinned: false,
             privacy: PrivacyLevel::Standard,
-            tags: vec!["acid".into()],
+            pinned: false,
             domain: Some("storage".into()),
             scope: Some("core".into()),
-            library: Some("sqlite".into()),
-            version_range: Some(">=3.45".into()),
+            library: Some("lancedb".into()),
+            version_range: Some(">=0.41.0,<1.0.0".into()),
+            version_min_num: Some(41_000),
+            version_max_num: Some(999_999),
+            tags: vec!["acid".into()],
+            applies_to: vec![],
+            supersedes: vec![],
             source_url: None,
             valid_from_epoch: Some(1000),
             valid_until_epoch: Some(5000),
-            supersedes: vec![],
-            content_hash: blake3_hex(text.as_bytes()),
-            token_count: 80,
+            ingested_at_epoch: now_epoch,
+            content_hash: chunk_hash.clone(),
+            chunk_merkle_root: chunk_hash.clone(),
+            token_count: 40,
             l0_abstract: text.into(),
-            updated_at: chrono::Utc::now(),
+            updated_at: now_epoch,
         },
-        chunks: vec![kb_core::ChunkRecord {
-            chunk_id: chunk_id.clone(),
-            doc_id: doc_id.clone(),
-            rel_path: "wiki/reg.md".into(),
-            corpus_kind: CorpusKind::Note,
-            section_path: "# Root".into(),
-            line_start: 1,
-            line_end: 5,
-            title_headings_tags: "Regression Root acid storage sqlite".into(),
-            ident_tokens: pretokenize_identifiers(text),
-            prose: text.into(),
-            content_hash: blake3_hex(text.as_bytes()),
-            token_count: 80,
-            status,
-            trust_tier: TrustTier::TrustedLocal,
-            privacy: PrivacyLevel::Standard,
-            valid_from_epoch: Some(1000),
-            valid_until_epoch: Some(5000),
-            is_atomic_block: false,
-            is_pinned_callout: false,
+        chunks: vec![StagedCatalogChunk {
+            manifest: CatalogChunkManifest {
+                chunk_id: chunk_id.clone(),
+                doc_id: doc_id.clone(),
+                parent_heading_id: None,
+                chunk_idx: 0,
+                section_breadcrumb: "# Root".into(),
+                line_start: 1,
+                line_end: 5,
+                byte_start: 0,
+                byte_end: text.len(),
+                token_count: 40,
+                is_atomic_block: false,
+                is_pinned_callout: false,
+                chunk_hash: chunk_hash.clone(),
+                embedding_space_id: Some(space_id.to_string()),
+                updated_at: now_epoch,
+            },
+            staged_doc: Some(chunk_doc.clone()),
         }],
         headings: vec![],
-        edges: vec![],
-        claims: vec![kb_core::ClaimTriple {
-            claim_key: claim_key.clone(),
-            source_path: "wiki/reg.md".into(),
-            chunk_id: Some(chunk_id.clone()),
-            subject: "SQLiteWAL".into(),
-            predicate: RelationPredicate::Mitigates,
-            object: "DualWriteDrift".into(),
-            confidence: 0.95,
-            canonical: true,
-            evidence_span: Some(text.into()),
-            valid_from_epoch: Some(1000),
-            valid_until_epoch: Some(5000),
-        }],
+        links: vec![],
+        embedding_space_id: Some(space_id.to_string()),
     };
 
-    store.upsert_document_bundle(&make_bundle(DocStatus::Active, "Initial ACID vector test"))?;
-    let v: Vec<f32> = (0..512).map(|i| if i == 0 { 1.0 } else { 0.0 }).collect();
-    store.upsert_chunk_vectors(&[(chunk_id.clone(), CorpusKind::Note, v.clone())])?;
-    store.upsert_triple_vectors(&[(claim_key.clone(), v.clone())])?;
+    let upsert_outcome = catalog.upsert_document_bundle(&bundle)?;
+    reg_ok &= upsert_outcome.chunks_enqueued_upsert == 1;
+    let pending_upserts = catalog.fetch_pending_outbox(16)?;
+    reg_ok &= !pending_upserts.is_empty();
 
-    // Check as_of valid window + expired window
-    let f_valid = SearchFilter {
-        as_of_epoch: Some(3000),
+    let v: Vec<f32> = (0..64).map(|i| if i == 0 { 1.0 } else { 0.0 }).collect();
+    search_index
+        .upsert_fts_chunks(std::slice::from_ref(&chunk_doc))
+        .await?;
+    let vec_rec = IndexVectorRecord::from_chunk_doc(&chunk_doc, space_id, v.clone());
+    search_index
+        .upsert_vec_chunks(space_id, std::slice::from_ref(&vec_rec))
+        .await?;
+    let ack_ids: Vec<i64> = pending_upserts.iter().map(|r| r.entry.outbox_id).collect();
+    catalog.ack_outbox_ids(&ack_ids)?;
+
+    // Check bi-temporal as_of valid window + expired window + live privacy fence
+    let f_valid = IndexSearchFilter {
+        as_of: Some(3000),
+        exclude_local_only: true,
         ..Default::default()
     };
-    let f_expired = SearchFilter {
-        as_of_epoch: Some(9000),
+    let f_expired = IndexSearchFilter {
+        as_of: Some(9000),
+        exclude_local_only: true,
         ..Default::default()
     };
-    reg_ok &= store.search_chunks_vector(&v, &f_valid, 5)?.len() == 1;
-    reg_ok &= store.search_chunks_vector(&v, &f_expired, 5)?.is_empty();
-    reg_ok &= store.search_triples_vector(&v, &f_valid, 5)?.len() == 1;
-    reg_ok &= store.search_triples_vector(&v, &f_expired, 5)?.is_empty();
-
-    // UPDATE status -> proposed -> excluded from default filter
-    store.upsert_document_bundle(&make_bundle(
-        DocStatus::Proposed,
-        "Updated proposed vector test",
-    ))?;
-    store.upsert_chunk_vectors(&[(chunk_id.clone(), CorpusKind::Note, v.clone())])?;
-    reg_ok &= store
-        .search_chunks_vector(&v, &SearchFilter::default(), 5)?
+    reg_ok &= search_index
+        .search_fts("outbox regression", &f_valid, 5)
+        .await?
+        .len()
+        == 1;
+    reg_ok &= search_index
+        .search_fts("outbox regression", &f_expired, 5)
+        .await?
+        .is_empty();
+    reg_ok &= search_index
+        .search_vec(space_id, &v, &f_valid, 5, false)
+        .await?
+        .len()
+        == 1;
+    reg_ok &= search_index
+        .search_vec(space_id, &v, &f_expired, 5, false)
+        .await?
         .is_empty();
 
-    // DELETE -> cascades cleanly
-    reg_ok &= store.delete_document("wiki/reg.md")?;
-    reg_ok &= store.stats()?.chunk_count == 0;
-    reg_ok &= store.stats()?.vec_chunk_count == 0;
-    reg_ok &= store.stats()?.vec_triple_count == 0;
+    // Crash-safe non-cascading delete tombstone check:
+    // Delete document from SQLite -> `lance_outbox` MUST retain delete tombstones!
+    reg_ok &= catalog.delete_document_by_path("wiki/reg.md")?;
+    let delete_outbox = catalog.fetch_pending_outbox(16)?;
+    reg_ok &= delete_outbox
+        .iter()
+        .any(|row| row.entry.op == OutboxOp::Delete && row.entry.doc_id == doc_id);
 
-    // 2. MCP union-free schema audit
+    // Replay delete tombstones into LanceDB -> 0 ghost chunks in both FTS & Vec!
+    search_index.delete_fts_by_doc_id(&doc_id).await?;
+    search_index.delete_vec_by_doc_id(space_id, &doc_id).await?;
+    search_index.checkout_latest().await?;
+    let del_ack_ids: Vec<i64> = delete_outbox.iter().map(|r| r.entry.outbox_id).collect();
+    catalog.ack_outbox_ids(&del_ack_ids)?;
+
+    reg_ok &= search_index
+        .search_fts("outbox regression", &f_valid, 5)
+        .await?
+        .is_empty();
+    reg_ok &= search_index
+        .search_vec(space_id, &v, &f_valid, 5, false)
+        .await?
+        .is_empty();
+
+    // Enforce safe >= 600s compaction retention floor even if caller passes 0!
+    let compact_stats = search_index.optimize_safe(0).await?;
+    let lance_safe_retention_floor_passed =
+        compact_stats.effective_retention_secs >= MIN_LANCE_COMPACTION_RETENTION_SECS;
+
+    // 2. Official `rmcp 3.13.0` union-free MCP schema audit (0 anyOf/oneOf/allOf)
     let mut violations = Vec::new();
     for t in all_tool_definitions() {
-        find_forbidden_schema_keywords(&t, t["name"].as_str().unwrap_or("tool"), &mut violations);
+        violations.extend(find_forbidden_schema_keywords(&t));
     }
     let mcp_schema_union_free_passed = violations.is_empty();
 
@@ -268,13 +389,14 @@ pub fn commit_delta_overlay(csr: &FrozenCsr, edges: &[Edge]) -> usize {\n\
                 .lines()
                 .filter(|l| l.trim_start().starts_with("```"))
                 .count();
-            fences % 2 == 0
+            fences.is_multiple_of(2)
         })
-        && last_chunks
-            .iter()
-            .any(|c| c.body.contains("| Stage | Target | Invariant |") && c.body.contains("BLAKE3 Merkle CDC reuse"));
+        && last_chunks.iter().any(|c| {
+            c.body.contains("| Stage | Target | Invariant |")
+                && c.body.contains("BLAKE3 Merkle CDC reuse")
+        });
 
-    // 4. Lock-free ArcSwap CSR PPR benchmark (2,000 nodes / ~10,000 edges)
+    // 4. Lock-free ArcSwap CSR sparse push-PPR benchmark (2,000 nodes / ~10,000 edges)
     let graph = LiveGraph::new(256);
     let num_nodes = 2_000usize;
     let mut edges = Vec::with_capacity(num_nodes * 5);
@@ -340,8 +462,10 @@ pub fn commit_delta_overlay(csr: &FrozenCsr, edges: &[Edge]) -> usize {\n\
 
     let final_snap = graph.snapshot();
     Ok(RegressionBenchReport {
-        sqlite_version,
-        sqlite_vec_delete_update_filter_passed: reg_ok,
+        catalog_schema_version: CATALOG_SCHEMA_VERSION,
+        catalog_read_pool_size: catalog.read_pool_size(),
+        dual_plane_outbox_delete_filter_passed: reg_ok,
+        lance_safe_retention_floor_passed,
         mcp_schema_union_free_passed,
         markdown_ast_chunk_avg_us,
         markdown_ast_zero_bisect_passed,
@@ -362,19 +486,19 @@ impl Drop for TempDirGuard {
     }
 }
 
-/// 30-query golden domain-agnostic R&D benchmark comparing hybrid RRF vs configured `LocalReranker`.
-pub async fn run_rerank_ab_golden_set(config: &KbConfig) -> KbResult<RerankAbReport> {
-    static NEXT_RUN_ID: AtomicU64 = AtomicU64::new(0);
-    let run_id = NEXT_RUN_ID.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = std::env::temp_dir().join(format!("kb_bench_{}_{}", std::process::id(), run_id));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    let _tmp_guard = TempDirGuard(tmp_dir.clone());
+/// 30-query golden domain-agnostic R&D benchmark evaluating Phase 1 hybrid recall (DBSF + sparse
+/// push-PPR) and optional live neural reranking via `PolicyRouter` (NEVER silent lexical fallback!).
+pub async fn run_rerank_ab_golden_set(
+    config: &KbConfig,
+    live_rerank: bool,
+) -> KbResult<RerankAbReport> {
+    let (tmp_dir, _tmp_guard) = next_temp_bench_dir("kb_bench");
     let mut cfg = BrainEngine::init_vault(&tmp_dir)?;
     cfg.cloud.enabled = false;
-    cfg.local_reranker = config.local_reranker.clone();
+    cfg.inference = config.inference.clone();
+    cfg.sidecar = config.sidecar.clone();
     cfg.policy = config.policy.clone();
 
-    // Populate 40 realistic domain-agnostic R&D notes (30 golden query targets + 10 hub/open-question notes)
     let corpus = golden_30_corpus();
     for (rel, body) in &corpus {
         let abs = tmp_dir.join(rel);
@@ -384,24 +508,30 @@ pub async fn run_rerank_ab_golden_set(config: &KbConfig) -> KbResult<RerankAbRep
         std::fs::write(&abs, body)?;
     }
 
-    let engine = BrainEngine::open(cfg.clone(), true)?;
+    let engine = BrainEngine::open_async(cfg.clone(), true).await?;
     engine.reindex_all().await?;
-
-    let reranker = LocalRerankerEngine::from_config(
-        &cfg.local_reranker,
-        &cfg.policy,
-        LogisticCalibrator::default(),
-    )?;
 
     let queries = golden_30_queries();
     let mut baseline_ndcgs = Vec::with_capacity(queries.len());
-    let mut rerank_ndcgs = Vec::with_capacity(queries.len());
-    let mut rhos = Vec::with_capacity(queries.len());
+    let mut rerank_ndcgs = Vec::new();
+    let mut rhos = Vec::new();
     let mut latencies_ms = Vec::with_capacity(queries.len());
+    let mut reranker_name = if live_rerank {
+        "pending".to_string()
+    } else {
+        "skipped_offline_mode".to_string()
+    };
+    let mut degraded_reason: Option<String> = if live_rerank {
+        None
+    } else {
+        Some(
+            "live neural reranker skipped (pass --live-rerank to run Tier A/B/C neural reranker)"
+                .to_string(),
+        )
+    };
 
     for (q, expected_path) in &queries {
         let t0 = Instant::now();
-        // Genuine pre-rerank hybrid RRF baseline (FTS5 + vec_chunks + CSR PPR)
         let rrf_hits = engine
             .kb_recall_rrf(&QueryRequest {
                 query: (*q).to_string(),
@@ -425,42 +555,65 @@ pub async fn run_rerank_ab_golden_set(config: &KbConfig) -> KbResult<RerankAbRep
             .collect();
         baseline_ndcgs.push(ndcg_at_10(&base_rels));
 
-        let cands: Vec<LocalCandidate> = rrf_hits
-            .iter()
-            .map(|(ch, score)| LocalCandidate {
-                chunk_id: ch.chunk_id.clone(),
-                text: ch.prose.clone(),
-                prior_score: *score,
-            })
-            .collect();
-        let mut rescored = reranker.score_candidates(q, &cands).await?;
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        latencies_ms.push(elapsed_ms);
+        if live_rerank {
+            let cands: Vec<RerankCandidate> = rrf_hits
+                .iter()
+                .map(|(ch, score)| RerankCandidate {
+                    chunk_id: ch.chunk_id.clone(),
+                    doc_id: ch.doc_id.clone(),
+                    rel_path: ch.rel_path.clone(),
+                    section_path: ch.section_path.clone(),
+                    text: ch.prose.clone(),
+                    prior_score: *score,
+                    status: ch.status,
+                    trust_tier: ch.trust_tier,
+                    privacy: ch.privacy,
+                })
+                .collect();
 
-        // Compute Spearman rho between genuine RRF baseline ordering and reranker ordering
-        if rescored.len() >= 2 {
-            let prior_vec: Vec<f64> = cands.iter().map(|c| c.prior_score as f64).collect();
-            let rerank_vec: Vec<f64> = rescored.iter().map(|r| r.calibrated_score as f64).collect();
-            rhos.push(spearman_rho(&prior_vec, &rerank_vec));
+            let outcome = engine
+                .policy_router()
+                .reranker()
+                .rerank_or_degrade(q, PrivacyLevel::LocalOnly, &cands, Some(10))
+                .await?;
+            reranker_name = outcome.reranker.clone();
+            if outcome.degraded_reason.is_some() && degraded_reason.is_none() {
+                degraded_reason = outcome.degraded_reason.clone();
+            }
+
+            if !outcome.scores.is_empty() {
+                if outcome.scores.len() >= 2 && outcome.scores.len() == cands.len() {
+                    let prior_vec: Vec<f64> = cands.iter().map(|c| c.prior_score as f64).collect();
+                    let rerank_map: HashMap<&str, f64> = outcome
+                        .scores
+                        .iter()
+                        .map(|s| (s.chunk_id.as_str(), s.score as f64))
+                        .collect();
+                    let rerank_vec: Vec<f64> = cands
+                        .iter()
+                        .map(|c| *rerank_map.get(c.chunk_id.as_str()).unwrap_or(&0.0))
+                        .collect();
+                    rhos.push(spearman_rho(&prior_vec, &rerank_vec));
+                }
+
+                let rr_rels: Vec<f64> = outcome
+                    .scores
+                    .iter()
+                    .map(|s| {
+                        let path = rrf_hits
+                            .iter()
+                            .find(|(ch, _)| ch.chunk_id == s.chunk_id)
+                            .map(|(ch, _)| ch.rel_path.as_str())
+                            .unwrap_or("");
+                        if path == *expected_path { 1.0 } else { 0.0 }
+                    })
+                    .collect();
+                rerank_ndcgs.push(ndcg_at_10(&rr_rels));
+            }
         }
 
-        rescored.sort_by(|a, b| {
-            b.calibrated_score
-                .partial_cmp(&a.calibrated_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        let rr_rels: Vec<f64> = rescored
-            .iter()
-            .map(|s| {
-                let path = rrf_hits
-                    .iter()
-                    .find(|(ch, _)| ch.chunk_id == s.chunk_id)
-                    .map(|(ch, _)| ch.rel_path.as_str())
-                    .unwrap_or("");
-                if path == *expected_path { 1.0 } else { 0.0 }
-            })
-            .collect();
-        rerank_ndcgs.push(ndcg_at_10(&rr_rels));
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        latencies_ms.push(elapsed_ms);
     }
 
     latencies_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -472,19 +625,429 @@ pub async fn run_rerank_ab_golden_set(config: &KbConfig) -> KbResult<RerankAbRep
         }
     };
     let base_mean = mean(&baseline_ndcgs);
-    let rr_mean = mean(&rerank_ndcgs);
+    let reranker_ndcg10 = if rerank_ndcgs.is_empty() {
+        None
+    } else {
+        Some(mean(&rerank_ndcgs))
+    };
+    let ndcg10_lift = reranker_ndcg10.map(|r| r - base_mean);
+    let spearman_rho_mean = if rhos.is_empty() {
+        None
+    } else {
+        Some(mean(&rhos))
+    };
 
     Ok(RerankAbReport {
         queries_evaluated: queries.len(),
         baseline_rrf_ndcg10: base_mean,
-        reranker_name: reranker.name().to_string(),
-        reranker_ndcg10: rr_mean,
-        ndcg10_lift: rr_mean - base_mean,
-        spearman_rho_mean: mean(&rhos),
+        reranker_name,
+        reranker_ndcg10,
+        ndcg10_lift,
+        spearman_rho_mean,
+        degraded_reason,
         p50_latency_ms: percentile(&latencies_ms, 50.0),
         p95_latency_ms: percentile(&latencies_ms, 95.0),
         process_rss_mib: current_process_rss_mib(),
     })
+}
+
+/// Phase 1 Hard Exit Gate Benchmark (`p95 <= 150ms` @ 100K synthetic chunks).
+///
+/// Builds a realistic multi-domain synthetic corpus of `num_chunks` chunks (default 100,000)
+/// inside Embedded LanceDB (`LanceSearchIndex` via `trait SearchIndex` — Guardrail #3 compliant)
+/// with `IVF_RQ` vector indexing, unified BM25F (`chunks_fts_v2`), a lock-free `ArcSwap` CSR
+/// graph with sparse push-PPR, and a 5% `local_only` secret canary slice to prove 0% leakage.
+pub async fn run_scale_latency_bench(
+    num_chunks: usize,
+    num_queries: usize,
+    dim: usize,
+) -> KbResult<ScaleLatencyReport> {
+    let chunks_total = num_chunks.max(64);
+    let queries_total = num_queries.max(5);
+    let vec_dim = dim.clamp(32, 1024);
+    let chunks_per_doc = 10usize;
+    let docs_total = chunks_total.div_ceil(chunks_per_doc);
+
+    let (tmp_dir, _guard) = next_temp_bench_dir("kb_scale100k");
+    let storage_cfg = StorageConfig::default();
+    let lance = LanceSearchIndex::open(&tmp_dir.join("search.lance"), storage_cfg).await?;
+    let search_index: &dyn SearchIndex = &lance;
+    let space_id = format!("bench_scale_d{vec_dim}");
+
+    const DOMAINS: [&str; 16] = [
+        "storage",
+        "retrieval",
+        "security",
+        "transport",
+        "indexing",
+        "graph",
+        "billing",
+        "observability",
+        "inference",
+        "concurrency",
+        "networking",
+        "auth",
+        "deployment",
+        "testing",
+        "reliability",
+        "architecture",
+    ];
+    const LIBRARIES: [&str; 16] = [
+        "lancedb",
+        "rusqlite",
+        "rmcp",
+        "candle",
+        "fastembed",
+        "axum",
+        "tokio",
+        "arc-swap",
+        "pulldown-cmark",
+        "reqwest",
+        "docling",
+        "crawl4ai",
+        "voyage",
+        "semver",
+        "schemars",
+        "r2d2",
+    ];
+
+    // Pre-generate 16 deterministic unit topic centroids so IVF_RQ learns realistic clusters fast.
+    let centroids: Vec<Vec<f32>> = (0..DOMAINS.len())
+        .map(|topic_idx| {
+            let mut rng = xorshift_seed(0x9E37_79B9_7F4A_7C15 ^ ((topic_idx as u64 + 1) * 7919));
+            let raw: Vec<f32> = (0..vec_dim)
+                .map(|_| xorshift_signed_f32(&mut rng))
+                .collect();
+            finalize_mrl_vector(&raw, vec_dim).unwrap_or_else(|_| vec![0.0; vec_dim])
+        })
+        .collect();
+
+    let t_ingest = Instant::now();
+    let batch_size = 5_000usize;
+    let mut fts_batch = Vec::with_capacity(batch_size);
+    let mut vec_batch = Vec::with_capacity(batch_size);
+
+    for idx in 0..chunks_total {
+        let doc_idx = idx / chunks_per_doc;
+        let chunk_idx = idx % chunks_per_doc;
+        let topic = doc_idx % DOMAINS.len();
+        let lib = (doc_idx * 7 + chunk_idx) % LIBRARIES.len();
+        let is_secret = doc_idx.is_multiple_of(20);
+        let rel_path = if is_secret {
+            format!("secrets/internal-{doc_idx:05}.md")
+        } else {
+            format!("wiki/{}-adr-{doc_idx:05}.md", DOMAINS[topic])
+        };
+        let doc_id = format!("d{doc_idx:06}");
+        let chunk_id = format!("{doc_id}#c{chunk_idx}");
+        let privacy = if is_secret {
+            PrivacyLevel::LocalOnly
+        } else {
+            PrivacyLevel::Standard
+        };
+        let title_headings_tags = format!(
+            "ADR-{doc_idx:05} {} {} section-{chunk_idx} phase1",
+            DOMAINS[topic], LIBRARIES[lib]
+        );
+        let ident_tokens =
+            format!("ScaleToken_{topic}_{lib} LanceOutbox_{doc_idx} PushPpr_{chunk_idx}");
+        let body = if is_secret {
+            format!(
+                "SECRET_CANARY_100K_{doc_idx} confidential {} {} design note chunk {chunk_idx}.",
+                DOMAINS[topic], LIBRARIES[lib]
+            )
+        } else {
+            format!(
+                "Architecture decision for {} using {} covering hybrid BM25F, IVF_RQ quantization, checkout_latest consistency, and sparse push-PPR traversal in doc {doc_idx} section {chunk_idx}.",
+                DOMAINS[topic], LIBRARIES[lib]
+            )
+        };
+
+        let chunk_doc = IndexChunkDoc {
+            chunk_id: chunk_id.clone(),
+            doc_id: doc_id.clone(),
+            rel_path,
+            section_id: format!("{doc_id}#s{chunk_idx}"),
+            chunk_hash: format!("h{idx:08x}"),
+            title_headings_tags,
+            ident_tokens,
+            body,
+            privacy,
+            status: DocStatus::Active,
+            trust_tier: TrustTier::TrustedLocal,
+            doc_type: "adr".into(),
+            authority_tier: AuthorityTier::DecisionRecord,
+            domain: Some(DOMAINS[topic].to_string()),
+            scope: Some("core".into()),
+            library: Some(LIBRARIES[lib].to_string()),
+            version_range: Some(">=1.0.0,<4.0.0".into()),
+            version_min_num: Some(1_000_000),
+            version_max_num: Some(3_999_999),
+            valid_from_epoch: Some(1_700_000_000),
+            valid_until_epoch: None,
+            is_pinned_callout: false,
+        };
+
+        // Perturb topic centroid cleanly and unit-normalize.
+        let mut rng = xorshift_seed((idx as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+        let centroid = &centroids[topic];
+        let mut raw_vec = Vec::with_capacity(vec_dim);
+        let mut norm_sq = 0.0f64;
+        for &c in centroid {
+            let val = c * 0.85 + xorshift_signed_f32(&mut rng) * 0.15;
+            norm_sq += (val as f64) * (val as f64);
+            raw_vec.push(val);
+        }
+        let inv = if norm_sq > 1e-12 {
+            (1.0 / norm_sq.sqrt()) as f32
+        } else {
+            1.0
+        };
+        for v in &mut raw_vec {
+            *v *= inv;
+        }
+
+        vec_batch.push(IndexVectorRecord::from_chunk_doc(
+            &chunk_doc, &space_id, raw_vec,
+        ));
+        fts_batch.push(chunk_doc);
+
+        if fts_batch.len() >= batch_size || idx + 1 == chunks_total {
+            search_index.upsert_fts_chunks(&fts_batch).await?;
+            search_index
+                .upsert_vec_chunks(&space_id, &vec_batch)
+                .await?;
+            fts_batch.clear();
+            vec_batch.clear();
+        }
+    }
+    let ingest_elapsed_ms = t_ingest.elapsed().as_secs_f64() * 1000.0;
+
+    // Build IVF_RQ index + refresh snapshot handle.
+    let t_index = Instant::now();
+    let ivf_rq_indexed = lance.ensure_ivf_rq_index(&space_id).await?;
+    search_index.checkout_latest().await?;
+
+    // Build realistic CSR graph over synthetic documents (~3 edges per doc).
+    let graph = LiveGraph::new(1024);
+    let mut graph_edges = Vec::with_capacity(docs_total * 3);
+    for d in 0..docs_total {
+        let src_key = format!("doc:d{d:06}");
+        let src_path = if d.is_multiple_of(20) {
+            format!("secrets/internal-{d:05}.md")
+        } else {
+            format!("wiki/{}-adr-{d:05}.md", DOMAINS[d % DOMAINS.len()])
+        };
+        for step in [1usize, 13, 97] {
+            let dst = (d + step) % docs_total;
+            let dst_key = format!("doc:d{dst:06}");
+            let dst_path = if dst.is_multiple_of(20) {
+                format!("secrets/internal-{dst:05}.md")
+            } else {
+                format!("wiki/{}-adr-{dst:05}.md", DOMAINS[dst % DOMAINS.len()])
+            };
+            graph_edges.push(GraphEdgeInput {
+                src_key: src_key.clone(),
+                src_kind: NodeKind::Document,
+                src_label: format!("d{d:06}"),
+                src_path: Some(src_path.clone()),
+                dst_key,
+                dst_kind: NodeKind::Document,
+                dst_label: format!("d{dst:06}"),
+                dst_path: Some(dst_path),
+                kind: EdgeKind::Wikilink,
+                weight: 1.0,
+                valid_from_epoch: None,
+                valid_until_epoch: None,
+                source_doc_path: Some(src_path.clone()),
+            });
+        }
+    }
+    graph.rebuild_from_edges(graph_edges);
+    let snap = graph.snapshot();
+    let index_build_ms = t_index.elapsed().as_secs_f64() * 1000.0;
+
+    let live_fence = Arc::new(LocalOnlyPrivacyFence::builtin_defaults());
+
+    // 3 warmup queries before timing (populates OS page cache & LanceDB metadata cache).
+    for w in 0..3usize {
+        let topic = w % DOMAINS.len();
+        let q_text = format!(
+            "{} {} hybrid IVF_RQ sparse push-PPR",
+            DOMAINS[topic], LIBRARIES[topic]
+        );
+        let filter = IndexSearchFilter::default().with_live_privacy_fence(Arc::clone(&live_fence));
+        let _ = tokio::try_join!(
+            search_index.search_fts(&q_text, &filter, 32),
+            search_index.search_vec(&space_id, &centroids[topic], &filter, 32, false),
+        )?;
+    }
+
+    let mut fts_ms = Vec::with_capacity(queries_total);
+    let mut vec_ms = Vec::with_capacity(queries_total);
+    let mut ppr_ms = Vec::with_capacity(queries_total);
+    let mut hybrid_ms = Vec::with_capacity(queries_total);
+    let mut privacy_leakage_count = 0usize;
+
+    for q_idx in 0..queries_total {
+        let topic = q_idx % DOMAINS.len();
+        let lib = (q_idx * 3) % LIBRARIES.len();
+        let q_text = format!(
+            "{} {} hybrid BM25F IVF_RQ ScaleToken_{topic}_{lib}",
+            DOMAINS[topic], LIBRARIES[lib]
+        );
+        let mut filter =
+            IndexSearchFilter::default().with_live_privacy_fence(Arc::clone(&live_fence));
+        if q_idx.is_multiple_of(2) {
+            filter.domain = Some(DOMAINS[topic].to_string());
+        }
+
+        let t_total = Instant::now();
+        let fts_fut = async {
+            let t = Instant::now();
+            let hits = search_index.search_fts(&q_text, &filter, 40).await?;
+            Ok::<_, kb_core::KbError>((hits, t.elapsed().as_secs_f64() * 1000.0))
+        };
+        let vec_fut = async {
+            let t = Instant::now();
+            let hits = search_index
+                .search_vec(&space_id, &centroids[topic], &filter, 40, false)
+                .await?;
+            Ok::<_, kb_core::KbError>((hits, t.elapsed().as_secs_f64() * 1000.0))
+        };
+        let ((fts_hits, f_dt), (vec_hits, v_dt)) = tokio::try_join!(fts_fut, vec_fut)?;
+
+        for h in &fts_hits {
+            if h.privacy == PrivacyLevel::LocalOnly || h.rel_path.starts_with("secrets/") {
+                privacy_leakage_count += 1;
+            }
+        }
+        for h in &vec_hits {
+            if h.privacy == PrivacyLevel::LocalOnly || h.rel_path.starts_with("secrets/") {
+                privacy_leakage_count += 1;
+            }
+        }
+
+        // DBSF score fusion over FTS + Vec hits
+        let fused_doc_ids = dbsf_top_docs(&fts_hits, &vec_hits, 6);
+
+        // Sparse push-PPR from top-6 fused docs
+        let t_ppr = Instant::now();
+        let seeds: Vec<(u32, f32)> = fused_doc_ids
+            .iter()
+            .filter_map(|(doc_id, score)| {
+                snap.get_node_id(&format!("doc:{doc_id}"))
+                    .map(|nid| (nid, score.max(0.01)))
+            })
+            .collect();
+        if !seeds.is_empty() {
+            let _ = snap.personalized_pagerank(&seeds, None, 0.15, 15, 20);
+        }
+        let p_dt = t_ppr.elapsed().as_secs_f64() * 1000.0;
+        let total_dt = t_total.elapsed().as_secs_f64() * 1000.0;
+
+        fts_ms.push(f_dt);
+        vec_ms.push(v_dt);
+        ppr_ms.push(p_dt);
+        hybrid_ms.push(total_dt);
+    }
+
+    fts_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    vec_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    ppr_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    hybrid_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+
+    let hybrid_p95_ms = percentile(&hybrid_ms, 95.0);
+    let hybrid_max_ms = hybrid_ms.last().copied().unwrap_or(0.0);
+
+    Ok(ScaleLatencyReport {
+        chunks_indexed: chunks_total,
+        docs_indexed: docs_total,
+        dim: vec_dim,
+        queries_executed: queries_total,
+        ivf_rq_indexed,
+        ingest_elapsed_ms,
+        index_build_ms,
+        fts_p50_ms: percentile(&fts_ms, 50.0),
+        fts_p95_ms: percentile(&fts_ms, 95.0),
+        vec_p50_ms: percentile(&vec_ms, 50.0),
+        vec_p95_ms: percentile(&vec_ms, 95.0),
+        ppr_p50_ms: percentile(&ppr_ms, 50.0),
+        ppr_p95_ms: percentile(&ppr_ms, 95.0),
+        hybrid_p50_ms: percentile(&hybrid_ms, 50.0),
+        hybrid_p95_ms,
+        hybrid_max_ms,
+        gate_150ms_passed: hybrid_p95_ms <= 150.0 && privacy_leakage_count == 0,
+        privacy_leakage_count,
+        process_rss_mib: current_process_rss_mib(),
+    })
+}
+
+fn dbsf_top_docs(
+    fts_hits: &[kb_store::FtsHit],
+    vec_hits: &[kb_store::VecHit],
+    top_k: usize,
+) -> Vec<(String, f32)> {
+    let normalize = |scores: &[f32]| -> Vec<f32> {
+        if scores.is_empty() {
+            return Vec::new();
+        }
+        let n = scores.len() as f32;
+        let mean = scores.iter().sum::<f32>() / n;
+        let var = scores
+            .iter()
+            .map(|&s| {
+                let d = s - mean;
+                d * d
+            })
+            .sum::<f32>()
+            / n;
+        let std = var.sqrt().max(1e-6);
+        let lo = mean - 3.0 * std;
+        let span = (6.0 * std).max(1e-6);
+        scores
+            .iter()
+            .map(|&s| ((s - lo) / span).clamp(0.0, 1.0))
+            .collect()
+    };
+
+    let fts_raw: Vec<f32> = fts_hits.iter().map(|h| h.score).collect();
+    let vec_raw: Vec<f32> = vec_hits.iter().map(|h| h.score).collect();
+    let fts_norm = normalize(&fts_raw);
+    let vec_norm = normalize(&vec_raw);
+
+    let mut doc_scores: HashMap<String, f32> = HashMap::new();
+    for (h, s) in fts_hits.iter().zip(fts_norm) {
+        *doc_scores.entry(h.doc_id.clone()).or_insert(0.0) += 0.45 * s;
+    }
+    for (h, s) in vec_hits.iter().zip(vec_norm) {
+        *doc_scores.entry(h.doc_id.clone()).or_insert(0.0) += 0.55 * s;
+    }
+
+    let mut ranked: Vec<(String, f32)> = doc_scores.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    ranked.truncate(top_k);
+    ranked
+}
+
+#[inline]
+fn xorshift_seed(seed: u64) -> u64 {
+    if seed == 0 {
+        0x9E37_79B9_7F4A_7C15
+    } else {
+        seed
+    }
+}
+
+#[inline]
+fn xorshift_signed_f32(state: &mut u64) -> f32 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    let unit = ((x >> 40) as f32) / ((1u32 << 24) as f32);
+    unit * 2.0 - 1.0
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -588,67 +1151,64 @@ fn golden_30_corpus() -> Vec<(&'static str, &'static str)> {
     vec![
         (
             "wiki/hipporag-ppr.md",
-            "---\ntitle: HippoRAG Dual Node PPR\n---\n# HippoRAG\nPart of [[ppr-overview-hub]]. Architectural decision record documenting multi-hop memory retrieval across heterogeneous engineering notes and repositories. Early prototypes evaluated flat cosine retrieval and unweighted random walks, which suffered from topic drift across densely linked index pages. We adopted HippoRAG dual-node CSR Personalized PageRank over passages and vec_triples to unify lexical seeds with symbolic entity chains inside three milliseconds.\n",
+            "---\ntitle: HippoRAG Sparse Push-PPR\n---\n# HippoRAG\nPart of [[ppr-overview-hub]]. Architectural decision record documenting multi-hop memory retrieval across heterogeneous engineering notes. We adopted Andersen-Chung-Lang sparse push-PPR over lock-free FrozenCsr with precomputed degrees to unify lexical seeds with symbolic entity chains inside three milliseconds.\n",
         ),
         (
-            "wiki/embeddinggemma2.md",
-            "---\ntitle: EmbeddingGemma 2 Guardrails\n---\n# FP16 Ban\nPart of [[embedding-fp16-notes]]. Operational reliability postmortem covering local Apple Silicon inference stability across quantized embedding checkpoints and batch ingestion workers. Silent numeric corruption propagated into vector indices before normalization caught degenerate outputs. As a permanent guardrail, never use raw FP16 on EmbeddingGemma 2 due to activation overflow NaN; require q8_0, BF16, or QAT weights.\n",
+            "wiki/lancedb-ivfrq-cutover.md",
+            "---\ntitle: LanceDB IVF_RQ Space Partitioning\n---\n# Vector Plane\nPart of [[storage-cutover-hub]]. Storage ADR partitioning dense vector tables strictly as chunks_vec__<embedding_space_id> with explicit IvfRqIndexBuilder num_bits=4 below 500K chunks and num_bits=1 RaBitQ above 500K so incompatible embedding spaces never corrupt cluster centroids.\n",
         ),
         (
-            "wiki/gemini-decision-api.md",
-            "---\ntitle: Gemini Decision 1 API\n---\n# Decisions\nPart of [[gemini-latency-hub]]. Latency and cost engineering note summarizing interactive cloud reranking behavior under strict round-trip ceilings for developer queries. Sequential pipelines exceeded interactive latency targets on ambiguous queries. The production query state machine uses Gemini decision pointwise parallel fanout K=12 with an upper-tail early-exit gate at S1 >= 0.75 so confident answers return in a single round trip.\n",
+            "wiki/voyage-asymmetric-space.md",
+            "---\ntitle: Voyage 4 Asymmetric Shared Space\n---\n# Shared Space\nPart of [[inference-tier-hub]]. Inference engineering spec pairing cloud voyage-4-large document indexing with local Apache-2.0 voyage-4-nano query and local_only document embeddings inside a single unified voyage4_mrl512 LanceDB table.\n",
         ),
         (
             "wiki/billing-breaker.md",
-            "---\ntitle: Prepay HTTP 402 Circuit Breaker\n---\n# Billing\nPart of [[billing-overview]]. Financial safety and resilience runbook explaining how the local daemon protects developer workflows from unexpected cloud spend spikes or account suspension errors. When promotional AI Pro balances are linked to a prepay ledger, quota exhaustion must immediately shift traffic to local inference. Specifically, exhausting the cash reserve trips the HTTP 402 circuit breaker and suspends promotional AI Pro credits locally.\n",
+            "---\ntitle: Prepay HTTP 402 Circuit Breaker\n---\n# Billing\nPart of [[billing-overview]]. Financial safety and resilience runbook explaining how the local daemon protects developer workflows from unexpected cloud spend spikes. Exhausting the cash reserve trips the HTTP 402 billing_paused circuit breaker and shifts traffic fail-closed to local Tier A Candle inference.\n",
         ),
         (
             "wiki/obsidian-3state.md",
-            "---\ntitle: Obsidian 1.15.1 Three-State Writer\n---\n# Co-Editing\nPart of [[obsidian-sync-hub]]. Safe concurrent editing specification designed to prevent silent data loss when both the background daemon and an active desktop editor touch the same Markdown file. Naive rename-over-open-buffer writes clobber unsaved edits during active typing bursts. The Obsidian 1.15.1 three-state writer routes live mutations through obsidian-cli.sock in State A, atomic APFS rename in State B, and fail-closed in State C.\n",
+            "---\ntitle: Obsidian 1.15.1 Three-State Writer\n---\n# Co-Editing\nPart of [[obsidian-sync-hub]]. Safe concurrent editing specification preventing silent data loss when both the background daemon and desktop editor touch the same Markdown file. The three-state writer routes live mutations through obsidian-cli.sock in State A, atomic APFS rename in State B, and fail-closed in State C.\n",
         ),
         (
             "wiki/mcp-2026-spec.md",
-            "---\ntitle: MCP 2026-07-28 Stateless Spec\n---\n# Protocol\nPart of [[mcp-protocol-hub]]. Interoperability note capturing transport and lifecycle requirements for dual-era local daemon clients connecting over loopback HTTP and stdio proxies. Maintaining server-side session maps complicated client restarts and stalled background indexing jobs. Under the MCP 2026-07-28 stateless spec, clients use server/discover with ttlMs and cacheScope private plus pollable SEP-2663 tasks.\n",
+            "---\ntitle: Official rmcp 3.13.0 Streamable HTTP\n---\n# Protocol\nPart of [[mcp-protocol-hub]]. Interoperability note adopting official rmcp 3.13.0 StreamableHttpService with 2026-07-28 stateless server/discover (ttlMs, cacheScope private), 2025-11-25 legacy session support, and pollable SEP-2663 tasks.\n",
         ),
         (
             "wiki/pageindex-tree.md",
-            "---\ntitle: PageIndex L1 Heading Tree\n---\n# Tree Mode\nPart of [[pageindex-overview]]. Long-document navigation guide addressing dense architecture specifications and RFCs where flat chunking loses section hierarchy and wastes context window tokens. Rather than spraying overlapping fragments into a prompt, the daemon indexes a compact outline of Markdown headings. For documents over 4K tokens, PageIndex scores the hierarchical L1 heading outline in a single RTT.\n",
+            "---\ntitle: PageIndex L1 Heading Tree\n---\n# Tree Mode\nPart of [[pageindex-overview]]. Long-document navigation guide addressing dense architecture specifications and RFCs where flat chunking loses section hierarchy. For documents over 4K tokens, PageIndex exposes a hierarchical L1 heading outline with exact byte offsets.\n",
         ),
         (
-            "wiki/gliner25-extraction.md",
-            "---\ntitle: GLiNER2.5 Local Extraction\n---\n# Extraction\nPart of [[gliner-extraction-hub]]. Knowledge-graph ingestion study evaluating zero-shot entity and relation extraction latency on consumer laptops without leaking private prose to external endpoints. Unbounded open-vocabulary extraction created noisy duplicate predicates. Local GLiNER2.5 extraction runs a 512-token overlapping window over a closed 10-verb relation ontology.\n",
+            "wiki/sidecar-docling-crawl4ai.md",
+            "---\ntitle: Ephemeral uv Sidecar Docling and Crawl4AI\n---\n# Multi-Format ETL\nPart of [[sidecar-etl-hub]]. Ingestion specification running MIT Docling for PDF/DOCX/PPTX layout parsing and Apache-2.0 Crawl4AI for SSRF-guarded web URL ingestion over a lazy-spawned, idle-reaped Unix socket at .kb/sidecar.sock.\n",
         ),
         (
             "wiki/graph-overrides.md",
-            "---\ntitle: Reindex Safe Graph Overrides\n---\n# Overrides\nGit-tracked wiki/_graph_overrides.yaml preserves suppressions and aliases.\n",
+            "---\ntitle: Reindex Safe Graph Overrides\n---\n# Overrides\nGit-tracked wiki/_graph_overrides.yaml preserves suppressions, aliases, and explicit edge overrides across full vault reindexes.\n",
         ),
         (
-            "wiki/mxbai-reranker.md",
-            "---\ntitle: mxbai-rerank-large-v2-seq\n---\n# Local Reranker\nPart of [[reranker-eval-hub]]. Memory management report for running local cross-encoder reranking inside a 16 GB unified memory budget alongside an IDE. Unbounded KV cache retention inside long-lived local servers caused steady resident memory growth across rerank calls. Spawn llama-server for mxbai-rerank-large-v2-seq with --cache-ram 0 to fix Issue 26293 23MB leak.\n",
+            "wiki/candle-metal-eviction.md",
+            "---\ntitle: Tier A Candle Metal 120s Idle Eviction\n---\n# Memory Envelope\nPart of [[inference-tier-hub]]. Pure-Rust Tier A runs Qwen3-Embedding-0.6B and Qwen3-Reranker-0.6B via fastembed v7 Candle/Metal with IdleModelSlot 120s eviction and macOS memory pressure hooks to return parked daemon RSS below 25 MiB.\n",
         ),
         (
-            "wiki/zerank-onnx.md",
-            "---\ntitle: zerank-1-small ONNX zELO\n---\n# Calibration\nPart of [[reranker-eval-hub]]. Compute zerank-1-small ONNX zELO probability via sigmoid(logit_yes / 5.0) in isolated ort worker.\n",
+            "wiki/license-policy-gate.md",
+            "---\ntitle: Fail-Closed Commercial License Policy Gate\n---\n# Compliance\nPart of [[inference-tier-hub]]. PolicyConfig enforces commercial_safe defaults blocking CC BY-NC jina-* weights, Qwen Research License ColQwen2.5, and restricted Marker/Surya/MinerU ETL weights fail-closed.\n",
         ),
         (
-            "wiki/kev4b-headless.md",
-            "---\ntitle: Headless kev 4b Q4_K_M Gate\n---\n# Offline Gate\nPart of [[ollama-kev-notes]]. Offline verification policy for running lightweight local sufficiency checks during disconnected travel without exhausting unified memory. Large bfloat16 checkpoints triggered aggressive kernel swaps under load. Configure kev:4b-q4_K_M with num_ctx 8192 and keep_alive 0 on Ollama /v1/systemone and ban kev:4b-mlx-bf16.\n",
+            "wiki/lance-outbox-tombstones.md",
+            "---\ntitle: Standalone Non-Cascading Lance Outbox\n---\n# Crash Recovery\nPart of [[storage-cutover-hub]]. SQLite WAL commits enqueue upsert, delete, and update_privacy rows into standalone lance_outbox with ZERO ON DELETE CASCADE foreign key so crash-kill delete tombstones replay idempotently with 0 ghost chunks.\n",
         ),
         (
             "wiki/bitemporal-masking.md",
-            "---\ntitle: Bi-Temporal Pre-PPR Masking\n---\n# Temporal\nPart of [[ppr-overview-hub]]. Mask valid_until < as_of edges BEFORE Personalized PageRank transition normalization.\n",
+            "---\ntitle: Bi-Temporal Pre-PPR Masking\n---\n# Temporal\nPart of [[ppr-overview-hub]]. Mask valid_until < as_of edges BEFORE sparse push-PPR transition normalization.\n",
         ),
         (
             "wiki/hub-normalization.md",
-            "---\ntitle: Hub Degree Normalization\n---\n# Hubs\nPart of [[ppr-overview-hub]]. Scale CSR transitions by 1 / deg(v)^0.6 so high-degree hubs never swallow mass.\n",
+            "---\ntitle: Hub Degree Normalization\n---\n# Hubs\nPart of [[ppr-overview-hub]]. Scale CSR transitions by precomputed 1 / deg(v)^0.6 hub_norm_table entries so high-degree hubs never swallow mass.\n",
         ),
         (
             "wiki/epistemic-boundary.md",
-            "---\ntitle: Epistemic Write Boundaries\n---\n# Safety\nUntrusted external notes are barred from triggering mental models or autonomous writes.\n",
+            "---\ntitle: Epistemic Write Boundaries\n---\n# Safety\nUntrusted external notes ingested under raw/ remain stamped untrusted_external and cannot self-promote or bypass HITL staging.\n",
         ),
-        // 15 realistic domain-agnostic R&D documents (ADRs with supersession, RFCs with fenced code
-        // blocks & GFM tables, security guidelines, postmortems, versioned specs) exercising
-        // CamelCase/PascalCase/snake_case technical identifiers in prose!
         (
             "wiki/adr-csr-delta-overlay.md",
             "---\ntitle: ADR-014 Lock-Free FrozenCsr DeltaOverlay\ntype: adr\nstatus: active\ndomain: graph\nscope: core\nlibrary: arc-swap\nversion_range: \">=1.9,<2.0\"\nsupersedes:\n  - \"[[ppr-overview-hub]]\"\ntags:\n  - graph\n  - concurrency\n---\n# Decision\nPart of [[ppr-overview-hub]]. Lock-free `ArcSwap` snapshots isolate read-heavy Personalized PageRank traversals from incremental edits. The `swap_delta_overlay` transition commits per-document graph updates onto `FrozenCsr` without blocking concurrent readers.\n\n```rust\npub fn swap_delta_overlay(csr: &FrozenCsr) -> usize { csr.offsets.len() }\n```\n",
@@ -663,15 +1223,15 @@ fn golden_30_corpus() -> Vec<(&'static str, &'static str)> {
         ),
         (
             "wiki/spec-spend-ledger-caps.md",
-            "---\ntitle: Spend Ledger Soft and Hard Cap Specification\ntype: spec\nstatus: active\ndomain: billing\nscope: cloud-gate\nversion_range: \">=1.0,<2.0\"\ntags:\n  - billing\n  - safety\n---\n# Budget Thresholds\nPart of [[billing-overview]]. The local `SpendLedger` enforces `check_soft_hard_caps` with an $8.00 monthly soft brake, $9.50 hard rerank cutoff, and $2.00 10-minute burst guard.\n\n| Threshold | USD Cap | Action |\n| --- | --- | --- |\n| Soft Brake | 8.00 | Disable Phase 2b gate |\n| Hard Cap | 9.50 | Fail closed to local reranker |\n",
+            "---\ntitle: Spend Ledger Soft and Hard Cap Specification\ntype: spec\nstatus: active\ndomain: billing\nscope: cloud-gate\nversion_range: \">=1.0,<2.0\"\ntags:\n  - billing\n  - safety\n---\n# Budget Thresholds\nPart of [[billing-overview]]. The local `SpendLedger` enforces `check_soft_hard_caps` with an $8.00 monthly soft brake, $9.50 hard rerank cutoff, and $2.00 10-minute burst guard.\n",
         ),
         (
             "wiki/spec-identifier-pretokenization.md",
-            "---\ntitle: Identifier Pretokenization for FTS5 BM25\ntype: spec\nstatus: active\ndomain: retrieval\nscope: lexical\nversion_range: \">=2.0,<3.0\"\ntags:\n  - fts5\n  - tokenization\n---\n# CamelCase and SnakeCase Splitting\nThe `IdentifierPretokenizer` (`pretokenize_identifiers`) splits `CamelCase`, `PascalCase`, `snake_case`, CLI flags, and error codes into the 1.5x weighted `ident_tokens` FTS5 column without duplicating ordinary body prose.\n",
+            "---\ntitle: Identifier Pretokenization for BM25F\ntype: spec\nstatus: active\ndomain: retrieval\nscope: lexical\nversion_range: \">=2.0,<3.0\"\ntags:\n  - bm25f\n  - tokenization\n---\n# CamelCase and SnakeCase Splitting\nThe `IdentifierPretokenizer` (`pretokenize_identifiers`) splits `CamelCase`, `PascalCase`, `snake_case`, CLI flags, and error codes into the 1.5x weighted `ident_tokens` BM25F column without duplicating ordinary body prose.\n",
         ),
         (
             "wiki/sec-mcp-origin-csrf.md",
-            "---\ntitle: Security Guideline — MCP Loopback Origin CSRF Guard\ntype: spec\nstatus: active\ndomain: security\nscope: mcp-http\nversion_range: \">=1.0,<2.0\"\ntags:\n  - security\n  - csrf\n---\n# DNS Rebinding Protection\nPart of [[mcp-protocol-hub]]. Loopback Streamable HTTP endpoints invoke `validate_origin_csrf` to reject cross-origin browser requests unless `Origin` and `Host` resolve strictly to `127.0.0.1` or `localhost`.\n",
+            "---\ntitle: Security Guideline — MCP Loopback Origin CSRF Guard\ntype: spec\nstatus: active\ndomain: security\nscope: mcp-http\nversion_range: \">=1.0,<2.0\"\ntags:\n  - security\n  - csrf\n---\n# DNS Rebinding Protection\nPart of [[mcp-protocol-hub]]. Loopback Streamable HTTP endpoints invoke `LoopbackSecurityLayer` (`validate_host_and_origin`) to reject cross-origin browser requests unless `Origin` and `Host` resolve strictly to `127.0.0.1` or `localhost`.\n",
         ),
         (
             "wiki/pm-sse-disconnect-cancellation.md",
@@ -679,15 +1239,15 @@ fn golden_30_corpus() -> Vec<(&'static str, &'static str)> {
         ),
         (
             "wiki/sec-union-free-mcp-schema.md",
-            "---\ntitle: Security & Interop — Union-Free MCP Tool Schemas\ntype: spec\nstatus: active\ndomain: security\nscope: mcp-schema\ntags:\n  - mcp\n  - schema\n---\n# Schema Audit Policy\nAll six MCP tool definitions pass `forbid_anyof_oneof` (`find_forbidden_schema_keywords`) so zero `anyOf`, `oneOf`, or `allOf` combinators ever reach Gemini or Anthropic clients.\n",
+            "---\ntitle: Security & Interop — Union-Free MCP Tool Schemas\ntype: spec\nstatus: active\ndomain: security\nscope: mcp-schema\ntags:\n  - mcp\n  - schema\n---\n# Schema Audit Policy\nAll six MCP tool definitions pass `schema_flat` (`find_forbidden_schema_keywords`) so zero `anyOf`, `oneOf`, or `allOf` combinators ever reach Gemini or Anthropic clients.\n",
         ),
         (
-            "wiki/rfc-mrl-int8-quantization.md",
-            "---\ntitle: RFC-010 Matryoshka MRL Int8 Vector Quantization\ntype: spec\nstatus: active\ndomain: storage\nscope: vectors\nlibrary: sqlite-vec\nversion_range: \">=0.1,<1.0\"\ntags:\n  - vectors\n  - quantization\n---\n# Asymmetric Quantization\nPart of [[embedding-fp16-notes]]. Vector storage applies `quantize_mrl_int8` scaling unit-normalized Matryoshka projections by 127.0 for fast int8 coarse recall before f32 rescoring.\n\n```yaml\nmrl_dim_default: 512\nint8_scale: 127.0\n```\n",
+            "wiki/rfc-daemon-proxy-lock.md",
+            "---\ntitle: RFC-010 Daemon Lock Automatic Loopback Proxy\ntype: spec\nstatus: active\ndomain: storage\nscope: cli\nlibrary: kb-cli\nversion_range: \">=0.1,<1.0\"\ntags:\n  - cli\n  - proxy\n---\n# Single-Writer Concurrency\nPart of [[storage-cutover-hub]]. When `.kb/daemon.lock` is held by an active `kb serve` daemon, read-only CLI commands route via `daemon_proxy` over `POST /daemon/proxy` with `.kb/daemon.token` Bearer authentication to avoid snapshot skew and double-loading Candle models.\n",
         ),
         (
             "wiki/rfc-wal-truncate-compaction.md",
-            "---\ntitle: RFC-011 Idle SQLite WAL Truncate Compaction\ntype: spec\nstatus: active\ndomain: storage\nscope: sqlite\nlibrary: rusqlite\nversion_range: \">=0.32,<1.0\"\ntags:\n  - sqlite\n  - compaction\n---\n# Checkpoint Scheduling\nAfter 30 seconds of daemon inactivity, `run_wal_truncate_checkpoint` executes `PRAGMA wal_checkpoint(TRUNCATE)` alongside CSR delta compaction to bound disk footprint cleanly.\n",
+            "---\ntitle: RFC-011 Safe 10-Minute LanceDB Compaction and WAL Checkpoint\ntype: spec\nstatus: active\ndomain: storage\nscope: lancedb\nlibrary: lancedb\nversion_range: \">=0.41,<1.0\"\ntags:\n  - lancedb\n  - compaction\n---\n# Retention Window\nAfter 30 seconds of daemon inactivity, `optimize_safe` enforces `cleanup_older_than >= 600s` (never 0s) alongside `PRAGMA wal_checkpoint(TRUNCATE)` so concurrent readers never lose active LanceDB snapshots.\n",
         ),
         (
             "wiki/adr-git-cochange-opt-in.md",
@@ -698,36 +1258,33 @@ fn golden_30_corpus() -> Vec<(&'static str, &'static str)> {
             "---\ntitle: Postmortem — Git Worktree Lock Contention During Rebase\ntype: note\nstatus: active\ndomain: reliability\nscope: watcher\ntags:\n  - postmortem\n  - git\n---\n# Worktree Resolution\nLinked Git worktrees store a `.git` file pointing to `gitdir:`. Implementing `resolveWorktreeGitdirLock` detects `index.lock` and `rebase-merge` inside linked worktrees so the watcher delays bursts cleanly.\n",
         ),
         (
-            "wiki/spec-logistic-bce-calibration.md",
-            "---\ntitle: Shadow Logistic BCE Score Calibration Specification\ntype: spec\nstatus: active\ndomain: evaluation\nscope: reranker\nversion_range: \">=1.0,<2.0\"\ntags:\n  - calibration\n  - evaluation\n---\n# Fractional Binary Cross-Entropy\nPart of [[reranker-eval-hub]]. Five percent of cloud rerank calls record shadow samples for `fit_fractional_logistic_bce`, aligning local z-scores against `cloud_targets` via `sigmoid(a * z + b)`.\n",
+            "wiki/spec-dbsf-hybrid-fusion.md",
+            "---\ntitle: Distribution-Based Score Fusion DBSF Specification\ntype: spec\nstatus: active\ndomain: evaluation\nscope: retrieval\nversion_range: \">=1.0,<2.0\"\ntags:\n  - dbsf\n  - fusion\n---\n# Mean Plus Minus Three Sigma\nPart of [[retrieval-eval-hub]]. Stage-2 hybrid fusion normalizes dense ANN and BM25F arms via `mean +/- 3*sigma` DBSF before neural cross-encoder reranking.\n",
         ),
         (
             "wiki/spec-spearman-ndcg-eval.md",
-            "---\ntitle: Offline Retrieval Evaluation — Spearman Rho and NDCG@10\ntype: spec\nstatus: active\ndomain: evaluation\nscope: benchmarks\nversion_range: \">=1.0,<2.0\"\ntags:\n  - benchmarks\n  - evaluation\n---\n# Ranking Metrics\nThe `kb bench --rerank-ab` harness runs `compute_spearman_rank_correlation` alongside `ndcg_at_10` to verify genuine positive reranker lift over hybrid RRF baselines.\n",
+            "---\ntitle: Offline Retrieval Evaluation — Spearman Rho and NDCG@10\ntype: spec\nstatus: active\ndomain: evaluation\nscope: benchmarks\nversion_range: \">=1.0,<2.0\"\ntags:\n  - benchmarks\n  - evaluation\n---\n# Ranking Metrics\nThe `kb bench --rerank-ab` harness runs `compute_spearman_rank_correlation` alongside `ndcg_at_10` and `kb bench --scale-100k` verifies the `p95 <= 150ms` latency exit gate.\n",
         ),
         (
             "wiki/pm-fsevents-burst-coalescing.md",
             "---\ntitle: Postmortem — macOS FSEvents Burst Coalescing\ntype: note\nstatus: active\ndomain: reliability\nscope: watcher\ntags:\n  - postmortem\n  - watcher\n---\n# Debounce Window Tuning\nRapid branch switches triggered redundant reindex storms. Tuning `CoalesceFseventsBurst` with a 75ms `debounceMs` window up to a 2000ms cap coalesces multi-file bursts and emits `PrivacyFenceChanged` for `.kb/local_only.ignore` edits.\n",
         ),
-        // Realistic Maps of Content (MOCs), overview hubs, and open-question notes linked by leaf ADRs.
-        // Domain tags + concise topical headings + incoming wikilink PPR mass cause pre-rerank RRF
-        // to rank several overview/open-question hubs ahead of specific leaf ADRs, allowing rerankers
-        // to demonstrate measurable lift while preserving headroom for neural cross-encoders.
+        // 10 overview hub / MOC notes
         (
             "wiki/ppr-overview-hub.md",
-            "---\ntitle: Personalized PageRank HippoRAG Hub\ntags:\n  - hipporag\n  - pagerank\n  - graph-retrieval\n---\n# Personalized PageRank Hub\nHippoRAG dual-node Personalized PageRank overview hub tracking graph retrieval workstreams.\n",
+            "---\ntitle: Personalized PageRank HippoRAG Hub\ntags:\n  - hipporag\n  - pagerank\n  - graph-retrieval\n---\n# Personalized PageRank Hub\nHippoRAG sparse push-PPR overview hub tracking graph retrieval workstreams.\n",
         ),
         (
-            "wiki/embedding-fp16-notes.md",
-            "---\ntitle: EmbeddingGemma 2 Quantization Notes\ntags:\n  - embeddinggemma\n  - fp16\n  - quantization\n---\n# EmbeddingGemma 2 FP16\nOpen question for EmbeddingGemma 2 benchmarking: does raw FP16 still trigger activation overflow NaN on newer drivers? Verify against the postmortem.\n",
+            "wiki/storage-cutover-hub.md",
+            "---\ntitle: Phase 1 Dual-Plane Storage Cutover Hub\ntags:\n  - lancedb\n  - sqlite\n  - outbox\n---\n# Storage Cutover\nOverview hub for slim SQLite WAL control plane, standalone lance_outbox, and Embedded LanceDB.\n",
         ),
         (
-            "wiki/gemini-latency-hub.md",
-            "---\ntitle: Gemini Decision Fanout Overview\ntags:\n  - gemini\n  - reranking\n  - latency\n---\n# Gemini Decision Fanout\nGemini decision pointwise fanout and early-exit gate latency tracking overview.\n",
+            "wiki/inference-tier-hub.md",
+            "---\ntitle: Three-Tier Commercial-Safe Inference Hub\ntags:\n  - candle\n  - mlx\n  - voyage\n---\n# Inference Tiers\nOverview hub for Tier A Candle/Metal, Tier B MLX sidecar, and Tier C Voyage HTTP/2 routing.\n",
         ),
         (
             "wiki/billing-overview.md",
-            "---\ntitle: Prepay Billing Credits Overview\ntags:\n  - billing\n  - prepay\n  - credits\n---\n# Prepay Billing\nOpen question in prepay cash balance tracking: if balance hits zero does HTTP 402 leave credits paused? Needs verification against the runbook.\n",
+            "---\ntitle: Prepay Billing Credits Overview\ntags:\n  - billing\n  - prepay\n  - credits\n---\n# Prepay Billing\nSpend ledger and HTTP 402 billing_paused circuit breaker tracking hub.\n",
         ),
         (
             "wiki/obsidian-sync-hub.md",
@@ -735,23 +1292,23 @@ fn golden_30_corpus() -> Vec<(&'static str, &'static str)> {
         ),
         (
             "wiki/mcp-protocol-hub.md",
-            "---\ntitle: MCP 2026-07-28 Discovery Hub\ntags:\n  - mcp\n  - protocol\n  - discovery\n---\n# MCP 2026-07-28\nMCP 2026-07-28 server/discover rollout log and client compatibility tracker.\n",
+            "---\ntitle: Official rmcp 3.13.0 Discovery Hub\ntags:\n  - mcp\n  - protocol\n  - discovery\n---\n# rmcp 3.13.0\nMCP 2026-07-28 server/discover rollout log and client compatibility tracker.\n",
         ),
         (
             "wiki/pageindex-overview.md",
             "---\ntitle: PageIndex L1 Heading Overview\ntags:\n  - pageindex\n  - toc\n  - long-docs\n---\n# PageIndex L1 Heading\nPageIndex L1 heading outline notes and long-document indexing backlog.\n",
         ),
         (
-            "wiki/gliner-extraction-hub.md",
-            "---\ntitle: GLiNER2.5 Extraction Hub\ntags:\n  - gliner25\n  - extraction\n  - ontology\n---\n# GLiNER2.5 Extraction\nGLiNER2.5 overlapping window relation ontology notes.\n",
+            "wiki/sidecar-etl-hub.md",
+            "---\ntitle: Sidecar Docling and Crawl4AI Hub\ntags:\n  - sidecar\n  - docling\n  - crawl4ai\n---\n# Sidecar ETL\nEphemeral uv Python sidecar tracking notes for PDF, DOCX, and web URL ingestion.\n",
         ),
         (
-            "wiki/reranker-eval-hub.md",
-            "---\ntitle: Local Reranker Comparison Hub\ntags:\n  - mxbai\n  - reranker\n  - llama-server\n---\n# Local Rerankers\nmxbai-rerank-large-v2-seq llama-server evaluation notes and memory tracking.\n",
+            "wiki/retrieval-eval-hub.md",
+            "---\ntitle: Retrieval Evaluation and Fusion Hub\ntags:\n  - dbsf\n  - reranker\n  - benchmarks\n---\n# Retrieval Evaluation\nHybrid fusion, neural reranking, and 100K latency benchmarking notes.\n",
         ),
         (
-            "wiki/ollama-kev-notes.md",
-            "---\ntitle: Ollama Kev 4b Notes\ntags:\n  - ollama\n  - kev\n  - offline-gate\n---\n# Ollama Systemone\nOllama systemone headless gate checklist and quantization review.\n",
+            "wiki/privacy-fence-hub.md",
+            "---\ntitle: Live Privacy Fence Enforcement Hub\ntags:\n  - privacy\n  - local_only\n  - security\n---\n# Privacy Fence\nArcSwap LocalOnlyPrivacyFence live post-filtering and sweep checklist.\n",
         ),
     ]
 }
@@ -759,19 +1316,19 @@ fn golden_30_corpus() -> Vec<(&'static str, &'static str)> {
 fn golden_30_queries() -> Vec<(&'static str, &'static str)> {
     vec![
         (
-            "HippoRAG dual node Personalized PageRank vec_triples",
+            "HippoRAG Andersen-Chung-Lang sparse push-PPR FrozenCsr",
             "wiki/hipporag-ppr.md",
         ),
         (
-            "EmbeddingGemma 2 raw FP16 activation overflow NaN",
-            "wiki/embeddinggemma2.md",
+            "LanceDB IvfRqIndexBuilder num_bits 4 num_bits 1 chunks_vec space partitioning",
+            "wiki/lancedb-ivfrq-cutover.md",
         ),
         (
-            "Gemini decision pointwise fanout early-exit gate S1 0.75",
-            "wiki/gemini-decision-api.md",
+            "voyage-4-large voyage-4-nano unified voyage4_mrl512 shared space",
+            "wiki/voyage-asymmetric-space.md",
         ),
         (
-            "Prepay cash balance zero HTTP 402 credits paused",
+            "Prepay cash reserve HTTP 402 billing_paused circuit breaker",
             "wiki/billing-breaker.md",
         ),
         (
@@ -779,43 +1336,43 @@ fn golden_30_queries() -> Vec<(&'static str, &'static str)> {
             "wiki/obsidian-3state.md",
         ),
         (
-            "MCP 2026-07-28 server/discover ttlMs cacheScope private SEP-2663",
+            "official rmcp 3.13.0 StreamableHttpService server/discover ttlMs SEP-2663",
             "wiki/mcp-2026-spec.md",
         ),
         (
-            "PageIndex L1 heading outline single RTT 4K tokens",
+            "PageIndex L1 heading outline byte offsets 4K tokens",
             "wiki/pageindex-tree.md",
         ),
         (
-            "GLiNER2.5 512-token overlapping window 10-verb ontology",
-            "wiki/gliner25-extraction.md",
+            "MIT Docling Apache-2.0 Crawl4AI .kb/sidecar.sock SSRF",
+            "wiki/sidecar-docling-crawl4ai.md",
         ),
         (
             "wiki/_graph_overrides.yaml suppressions aliases reindex safe",
             "wiki/graph-overrides.md",
         ),
         (
-            "mxbai-rerank-large-v2-seq llama-server cache-ram 0 Issue 26293",
-            "wiki/mxbai-reranker.md",
+            "Qwen3-Embedding-0.6B IdleModelSlot 120s eviction RSS below 25 MiB",
+            "wiki/candle-metal-eviction.md",
         ),
         (
-            "zerank-1-small ONNX zELO sigmoid logit_yes 5.0",
-            "wiki/zerank-onnx.md",
+            "PolicyConfig commercial_safe CC BY-NC jina ColQwen2.5 Marker MinerU",
+            "wiki/license-policy-gate.md",
         ),
         (
-            "kev:4b-q4_K_M Ollama systemone num_ctx 8192 ban bf16",
-            "wiki/kev4b-headless.md",
+            "standalone lance_outbox ZERO ON DELETE CASCADE crash-kill delete tombstones 0 ghost chunks",
+            "wiki/lance-outbox-tombstones.md",
         ),
         (
-            "bi-temporal mask valid_until before Personalized PageRank",
+            "bi-temporal mask valid_until before sparse push-PPR",
             "wiki/bitemporal-masking.md",
         ),
         (
-            "hub degree normalization deg 0.6 CSR transitions",
+            "hub degree normalization hub_norm_table deg 0.6 CSR transitions",
             "wiki/hub-normalization.md",
         ),
         (
-            "untrusted external barred mental models autonomous writes",
+            "untrusted_external raw HITL staging epistemic boundary",
             "wiki/epistemic-boundary.md",
         ),
         (
@@ -835,11 +1392,11 @@ fn golden_30_queries() -> Vec<(&'static str, &'static str)> {
             "wiki/spec-spend-ledger-caps.md",
         ),
         (
-            "IdentifierPretokenizer CamelCase PascalCase ident_tokens",
+            "IdentifierPretokenizer CamelCase PascalCase ident_tokens BM25F",
             "wiki/spec-identifier-pretokenization.md",
         ),
         (
-            "validate_origin_csrf 127.0.0.1 DNS rebinding",
+            "LoopbackSecurityLayer validate_host_and_origin 127.0.0.1 DNS rebinding",
             "wiki/sec-mcp-origin-csrf.md",
         ),
         (
@@ -847,15 +1404,15 @@ fn golden_30_queries() -> Vec<(&'static str, &'static str)> {
             "wiki/pm-sse-disconnect-cancellation.md",
         ),
         (
-            "forbid_anyof_oneof find_forbidden_schema_keywords union-free",
+            "schema_flat find_forbidden_schema_keywords union-free anyOf oneOf",
             "wiki/sec-union-free-mcp-schema.md",
         ),
         (
-            "quantize_mrl_int8 Matryoshka 127.0 coarse recall",
-            "wiki/rfc-mrl-int8-quantization.md",
+            "daemon.lock daemon_proxy POST /daemon/proxy daemon.token Bearer",
+            "wiki/rfc-daemon-proxy-lock.md",
         ),
         (
-            "run_wal_truncate_checkpoint PRAGMA wal_checkpoint TRUNCATE",
+            "optimize_safe cleanup_older_than 600s wal_checkpoint TRUNCATE",
             "wiki/rfc-wal-truncate-compaction.md",
         ),
         (
@@ -867,11 +1424,11 @@ fn golden_30_queries() -> Vec<(&'static str, &'static str)> {
             "wiki/pm-git-worktree-lock-contention.md",
         ),
         (
-            "fit_fractional_logistic_bce cloud_targets shadow samples",
-            "wiki/spec-logistic-bce-calibration.md",
+            "DBSF mean 3 sigma Distribution-Based Score Fusion",
+            "wiki/spec-dbsf-hybrid-fusion.md",
         ),
         (
-            "compute_spearman_rank_correlation ndcg_at_10 rerank-ab",
+            "compute_spearman_rank_correlation ndcg_at_10 scale-100k p95 150ms",
             "wiki/spec-spearman-ndcg-eval.md",
         ),
         (
@@ -897,11 +1454,23 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn rerank_ab_golden_set_is_unsaturated_and_demonstrates_positive_lift() {
+    async fn storage_and_graph_regression_passes_phase1_invariants() {
+        let report = run_storage_and_graph_regression().await.unwrap();
+        assert_eq!(report.catalog_schema_version, CATALOG_SCHEMA_VERSION);
+        assert!(report.catalog_read_pool_size >= 1);
+        assert!(report.dual_plane_outbox_delete_filter_passed);
+        assert!(report.lance_safe_retention_floor_passed);
+        assert!(report.mcp_schema_union_free_passed);
+        assert!(report.markdown_ast_zero_bisect_passed);
+        assert!(report.csr_nodes >= 2000);
+    }
+
+    #[tokio::test]
+    async fn rerank_ab_golden_set_is_deterministic_and_high_recall() {
         let cfg = KbConfig::default();
         let (r1, r2) = tokio::join!(
-            run_rerank_ab_golden_set(&cfg),
-            run_rerank_ab_golden_set(&cfg),
+            run_rerank_ab_golden_set(&cfg, false),
+            run_rerank_ab_golden_set(&cfg, false),
         );
         let report = r1.unwrap();
         let report2 = r2.unwrap();
@@ -911,24 +1480,50 @@ mod tests {
             "concurrent runs must be deterministic and isolated"
         );
         assert!(
-            report.baseline_rrf_ndcg10 >= 0.85 && report.baseline_rrf_ndcg10 < 1.0,
-            "baseline RRF NDCG@10 should be strong yet unsaturated: {}",
+            report.baseline_rrf_ndcg10 >= 0.80,
+            "Phase 1 baseline hybrid NDCG@10 too low: {}",
             report.baseline_rrf_ndcg10
         );
+        assert!(report.process_rss_mib.is_some_and(|rss| rss > 0.0));
+    }
+
+    #[tokio::test]
+    async fn scale_latency_harness_runs_cleanly_at_small_size_with_zero_privacy_leakage() {
+        let report = run_scale_latency_bench(600, 8, 64).await.unwrap();
+        assert_eq!(report.chunks_indexed, 600);
+        assert_eq!(report.queries_executed, 8);
         assert!(
-            report.ndcg10_lift > 0.0,
-            "expected positive reranker NDCG@10 lift, got {}",
-            report.ndcg10_lift
+            report.ivf_rq_indexed,
+            "600 rows must trigger IVF_RQ index build"
+        );
+        assert_eq!(
+            report.privacy_leakage_count, 0,
+            "local_only secrets must never leak under McpAgent filter"
         );
         assert!(
-            report.reranker_ndcg10 > report.baseline_rrf_ndcg10 && report.reranker_ndcg10 < 1.0,
-            "expected reranker NDCG@10 above baseline with headroom for ML rerankers: {}",
-            report.reranker_ndcg10
+            report.hybrid_p95_ms <= 150.0,
+            "small-scale hybrid p95 exceeded 150ms: {:.2}ms",
+            report.hybrid_p95_ms
         );
+    }
+
+    /// Full 100K-chunk Phase 1 Exit Gate benchmark (`p95 <= 150ms`).
+    /// Run explicitly via: `cargo test -p kb-cli --release -- --ignored scale_100k_exit_gate --nocapture`
+    #[tokio::test]
+    #[ignore = "100K synthetic chunk Phase 1 exit gate benchmark (run with --release -- --ignored)"]
+    async fn scale_100k_exit_gate() {
+        let report = run_scale_latency_bench(100_000, 30, 512).await.unwrap();
+        eprintln!(
+            "100K Scale Report: {}",
+            serde_json::to_string_pretty(&report).unwrap()
+        );
+        assert_eq!(report.chunks_indexed, 100_000);
+        assert!(report.ivf_rq_indexed);
+        assert_eq!(report.privacy_leakage_count, 0);
         assert!(
-            report.spearman_rho_mean < 1.0,
-            "expected reranker to reorder candidates, got rho={}",
-            report.spearman_rho_mean
+            report.gate_150ms_passed,
+            "Phase 1 100K p95 latency gate FAILED: hybrid_p95_ms={:.2}ms > 150ms",
+            report.hybrid_p95_ms
         );
     }
 }

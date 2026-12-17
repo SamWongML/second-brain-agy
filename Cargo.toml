@@ -32,7 +32,6 @@ futures-util = "0.3.32"
 globset = "0.4.18"
 hex = "0.4.3"
 http = "1.4.0"
-httparse = "1.10.1"
 ignore = "0.4.25"
 # lancedb 0.41.0 is the latest release with rust-version 1.94.0 (0.42.x requires rustc 1.95.0); ONLY kb-store may depend on it.
 lancedb = { version = "0.41.0", default-features = false }
@@ -66,7 +65,6 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "jso
 unicode-normalization = "0.1.25"
 url = "2.5.8"
 uuid = { version = "1.22.0", features = ["v4", "serde"] }
-walkdir = "2.5.0"
 
 kb-core = { path = "crates/kb-core" }
 kb-store = { path = "crates/kb-store" }
