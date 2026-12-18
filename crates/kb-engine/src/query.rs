@@ -3143,6 +3143,203 @@ fn strip_synthetic_breadcrumb_prefix(text: &str) -> &str {
     trimmed
 }
 
+/// Split a Markdown body into scorable spans for compact query-centered snippet extraction.
+///
+/// - Code fence lines and Markdown table rows remain atomic line spans (never split on `.`).
+/// - Long single-line prose paragraphs are split into individual sentences (respecting inline
+///   backticks, decimal/semver numbers, and common abbreviations) so a matching sentence 2+
+///   inside a >48-token paragraph is NEVER chopped off by leading truncation!
+fn split_body_into_snippet_spans(clean_body: &str, body_budget: usize) -> Vec<String> {
+    let mut spans: Vec<String> = Vec::new();
+    let mut in_fence = false;
+
+    for raw_line in clean_body.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.starts_with('|') || trimmed.starts_with('#') {
+            spans.push(trimmed.to_string());
+            continue;
+        }
+
+        // Split prose lines that exceed half of `body_budget` (or 24 tokens) into sentences so
+        // symmetric expansion can pair matching sentences cleanly inside `body_budget`.
+        if estimate_tokens(trimmed) > body_budget.min(24) {
+            let sentences = split_prose_into_sentences(trimmed);
+            if sentences.len() > 1 {
+                spans.extend(sentences);
+                continue;
+            }
+        }
+        spans.push(trimmed.to_string());
+    }
+
+    spans
+}
+
+/// Split a single-line prose paragraph into sentences while avoiding false splits inside inline
+/// backtick code spans (`` `foo.bar` ``), semver/decimal numbers (`3.13.0`, `0.72`), or common
+/// abbreviations (`e.g.`, `i.e.`, `vs.`, `etc.`, `Dr.`, `Fig.`).
+fn split_prose_into_sentences(line: &str) -> Vec<String> {
+    let bytes = line.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    let mut in_backticks = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'`' {
+            in_backticks = !in_backticks;
+            i += 1;
+            continue;
+        }
+        if !in_backticks && matches!(b, b'.' | b'!' | b'?') {
+            // Skip optional closing quotes/parens right after sentence punctuation.
+            let mut end_punct = i + 1;
+            while end_punct < bytes.len()
+                && matches!(bytes[end_punct], b'"' | b'\'' | b')' | b']')
+            {
+                end_punct += 1;
+            }
+
+            // Must be followed by whitespace and a plausible sentence starter (not inside decimals/paths).
+            if end_punct < bytes.len() && bytes[end_punct].is_ascii_whitespace() {
+                let mut next_non_ws = end_punct;
+                while next_non_ws < bytes.len() && bytes[next_non_ws].is_ascii_whitespace() {
+                    next_non_ws += 1;
+                }
+                if next_non_ws < bytes.len() {
+                    let prefix_word = line[start..=i]
+                        .rsplit_once(|c: char| c.is_whitespace() || c == '(' || c == '[')
+                        .map_or(&line[start..=i], |(_, w)| w)
+                        .to_ascii_lowercase();
+                    let is_abbrev = matches!(
+                        prefix_word.as_str(),
+                        "e.g." | "i.e." | "vs." | "etc." | "dr." | "mr." | "ms." | "fig." | "no."
+                            | "sec." | "cf." | "al."
+                    );
+                    let next_ch = line[next_non_ws..].chars().next().unwrap_or('a');
+                    let looks_like_sentence_start = next_ch.is_uppercase()
+                        || next_ch.is_ascii_digit()
+                        || matches!(next_ch, '`' | '[' | '"' | '\'' | '(' | '*');
+                    // Avoid splitting `1. Foo` numbered list marker at the very start of a line.
+                    let is_list_num = b == b'.'
+                        && line[start..i].trim().chars().all(|c| c.is_ascii_digit())
+                        && !line[start..i].trim().is_empty();
+
+                    if !is_abbrev && !is_list_num && looks_like_sentence_start {
+                        let seg = line[start..end_punct].trim();
+                        if !seg.is_empty() {
+                            out.push(seg.to_string());
+                        }
+                        start = next_non_ws;
+                        i = next_non_ws;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let tail = line[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+/// Score a single span for query identifier + informative term overlap.
+fn score_snippet_span(span: &str, q_sig: &QuerySignal) -> f32 {
+    let lower = span.to_ascii_lowercase();
+    let mut sc = 0.0f32;
+    for id in &q_sig.identifiers {
+        if lower.contains(id.as_str()) {
+            sc += 3.5;
+        }
+    }
+    for term in &q_sig.terms {
+        if lower.contains(term.as_str()) {
+            sc += 1.0;
+        }
+    }
+    if span.starts_with('#') && sc > 0.0 {
+        sc *= 0.85;
+    }
+    sc
+}
+
+/// If an individual selected span still exceeds `body_budget` (e.g., an extra-long run-on
+/// sentence or code line), slide a word window centered around the highest-scoring query match
+/// instead of blindly truncating from byte 0.
+fn center_long_span_around_query(span: &str, q_sig: &QuerySignal, body_budget: usize) -> String {
+    if estimate_tokens(span) <= body_budget {
+        return span.to_string();
+    }
+    let words: Vec<&str> = span.split_whitespace().collect();
+    if words.is_empty() {
+        return fit_content_to_budget(span, body_budget);
+    }
+
+    let mut anchor_idx: Option<usize> = None;
+    let mut best_word_score = 0.0f32;
+    for (idx, w) in words.iter().enumerate() {
+        let lower = w.to_ascii_lowercase();
+        let mut ws = 0.0f32;
+        for id in &q_sig.identifiers {
+            if lower.contains(id.as_str()) {
+                ws += 3.5;
+            }
+        }
+        for term in &q_sig.terms {
+            if lower.contains(term.as_str()) {
+                ws += 1.0;
+            }
+        }
+        if ws > best_word_score {
+            best_word_score = ws;
+            anchor_idx = Some(idx);
+        }
+    }
+
+    let Some(center) = anchor_idx else {
+        return fit_content_to_budget(span, body_budget);
+    };
+
+    let mut lo = center;
+    let mut hi = center;
+    // Grow symmetrically around the anchor word (bias slightly forward so values after keys stay intact!).
+    while lo > 0 || hi + 1 < words.len() {
+        let mut grew = false;
+        if hi + 1 < words.len() {
+            let cand = words[lo..=hi + 1].join(" ");
+            if estimate_tokens(&cand) <= body_budget {
+                hi += 1;
+                grew = true;
+            }
+        }
+        if lo > 0 {
+            let cand = words[lo - 1..=hi].join(" ");
+            if estimate_tokens(&cand) <= body_budget {
+                lo -= 1;
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+
+    let joined = words[lo..=hi].join(" ");
+    fit_content_to_budget(&joined, body_budget)
+}
+
 /// Extract a query-centered compact snippet (preserving status warning banners and technical
 /// identifiers/code evidence) bounded strictly to `max_tokens`.
 pub(crate) fn extract_compact_snippet(
@@ -3166,38 +3363,22 @@ pub(crate) fn extract_compact_snippet(
     }
 
     let q_sig = QuerySignal::parse(query);
-    let lines: Vec<&str> = clean_body
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
+    let spans = split_body_into_snippet_spans(clean_body, body_budget);
 
-    if lines.is_empty() {
-        return format!("{banner_prefix}{}", fit_content_to_budget(clean_body, body_budget));
+    if spans.is_empty() {
+        return format!(
+            "{banner_prefix}{}",
+            fit_content_to_budget(clean_body, body_budget)
+        );
     }
 
-    // Score each line by query identifier + informative term overlap to center around gold evidence!
+    // Score each sentence/code/table span by query identifier + informative term overlap!
     let mut best_idx = 0usize;
-    let mut best_line_score = -1.0f32;
-    for (idx, line) in lines.iter().enumerate() {
-        let lower = line.to_ascii_lowercase();
-        let mut sc = 0.0f32;
-        for id in &q_sig.identifiers {
-            if lower.contains(id.as_str()) {
-                sc += 3.5;
-            }
-        }
-        for term in &q_sig.terms {
-            if lower.contains(term.as_str()) {
-                sc += 1.0;
-            }
-        }
-        // Slight preference against bare heading lines when body lines match equally well.
-        if line.starts_with('#') && sc > 0.0 {
-            sc *= 0.85;
-        }
-        if sc > best_line_score {
-            best_line_score = sc;
+    let mut best_span_score = -1.0f32;
+    for (idx, span) in spans.iter().enumerate() {
+        let sc = score_snippet_span(span, &q_sig);
+        if sc > best_span_score {
+            best_span_score = sc;
             best_idx = idx;
         }
     }
@@ -3205,11 +3386,11 @@ pub(crate) fn extract_compact_snippet(
     // Expand symmetrically around `best_idx` while staying inside `body_budget`.
     let mut start = best_idx;
     let mut end = best_idx;
-    let mut window = lines[best_idx].to_string();
+    let mut window = spans[best_idx].clone();
     while estimate_tokens(&window) < body_budget {
         let mut grew = false;
-        if end + 1 < lines.len() {
-            let cand = format!("{window} {}", lines[end + 1]);
+        if end + 1 < spans.len() {
+            let cand = format!("{window} {}", spans[end + 1]);
             if estimate_tokens(&cand) <= body_budget {
                 end += 1;
                 window = cand;
@@ -3217,7 +3398,7 @@ pub(crate) fn extract_compact_snippet(
             }
         }
         if start > 0 {
-            let cand = format!("{} {window}", lines[start - 1]);
+            let cand = format!("{} {window}", spans[start - 1]);
             if estimate_tokens(&cand) <= body_budget {
                 start -= 1;
                 window = cand;
@@ -3229,7 +3410,7 @@ pub(crate) fn extract_compact_snippet(
         }
     }
 
-    let fitted = fit_content_to_budget(&window, body_budget);
+    let fitted = center_long_span_around_query(&window, &q_sig, body_budget);
     format!("{banner_prefix}{fitted}")
 }
 
@@ -3432,12 +3613,14 @@ fn assemble_search_response(
             privacy_fence,
         );
 
-        let snippet_budget = if idx < 3 {
-            48
+        let snippet_budget = if idx == 0 {
+            68
+        } else if idx < 3 {
+            60
         } else if idx < 6 {
-            28
+            26
         } else {
-            18
+            16
         };
         let snippet = extract_compact_snippet(
             &cand.text,
@@ -4071,6 +4254,45 @@ mod tests {
             "query-centered snippet missed pinpoint evidence: {snippet}"
         );
         assert!(estimate_tokens(&snippet) <= 38);
+
+        // Regression test: single-line multi-sentence Markdown paragraph (>64 tokens) where the
+        // exact answer & identifier sit in sentence 2+ MUST be centered, NOT truncated from front!
+        let single_line_para = "[rfc | active] RFC HTTP/2 Flow Control > ## Window Tuning\n\n\
+            Our edge ingress fleet terminates millions of concurrent multiplexed HTTP/2 streams across regional PoPs, and legacy static buffers routinely suffered head-of-line stalling during bursty fan-out workloads under high BDP links across continents. \
+            To eliminate receive-window starvation, `Http2GatewayConfig` mandates `initial_connection_window_size = 4_194_304` (4 MiB) paired with `initial_stream_window_size = 1_048_576` (1 MiB) and adaptive BDP probing enabled on all production gateways. \
+            Operators should additionally monitor `h2_flow_control_blocked_ms` in Grafana dashboards during canary rollouts.";
+
+        let http2_snippet = extract_compact_snippet(
+            single_line_para,
+            "What `initial_connection_window_size` is specified in `Http2GatewayConfig`?",
+            None,
+            64,
+        );
+        assert!(
+            http2_snippet.contains("Http2GatewayConfig")
+                && http2_snippet.contains("initial_connection_window_size = 4_194_304"),
+            "sentence-aware snippet dropped sentence 2 answer: {http2_snippet}"
+        );
+        assert!(estimate_tokens(&http2_snippet) <= 66);
+
+        // Regression test: single extra-long run-on sentence (>64 tokens) still centers around the
+        // matching identifier instead of truncating from index 0!
+        let runon = format!(
+            "{} configuring TARGET_QUORUM_TIMEOUT_MS=7500 for Raft leader election stability {}",
+            "distributed systems background context explanation ".repeat(14),
+            "trailing operational monitoring details ".repeat(10),
+        );
+        let runon_snippet = extract_compact_snippet(
+            &runon,
+            "What is TARGET_QUORUM_TIMEOUT_MS?",
+            None,
+            40,
+        );
+        assert!(
+            runon_snippet.contains("TARGET_QUORUM_TIMEOUT_MS=7500"),
+            "word-centered long span dropped pinpoint identifier: {runon_snippet}"
+        );
+        assert!(estimate_tokens(&runon_snippet) <= 42);
     }
 
     #[test]
