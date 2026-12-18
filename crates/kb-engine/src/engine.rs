@@ -17,20 +17,21 @@ use kb_core::{
     CallerContext, ChunkRecord, DEFAULT_LOCAL_ONLY_IGNORE_CONTENT, DocStatus, FlatYamlValue,
     Frontmatter, HeadingNode, InferenceTier, KbConfig, KbError, KbResult, LocalOnlyPrivacyFence,
     PolicyVerificationReport, PrivacyLevel, QueryResponse, ReadView, SpendLedger, SpendStatus,
-    TelemetryStore, TrustTier, blake3_hex, canonical_vault_rel_path, extract_section,
-    is_forbidden_config_or_override_path, is_markdown_path, normalize_vault_path,
+    TelemetryStore, TrustTier, blake3_hex, canonical_vault_rel_path, estimate_tokens,
+    extract_section, is_forbidden_config_or_override_path, is_markdown_path, normalize_vault_path,
     parse_date_to_epoch, parse_frontmatter, parse_markdown, patch_auto_fence,
-    patch_frontmatter_lossless, patch_section, render_frontmatter, resolve_vault_path,
-    split_frontmatter, validate_mcp_read_path, validate_mcp_write_path,
+    patch_frontmatter_lossless, patch_section, render_frontmatter, resolve_relative_vault_link,
+    resolve_vault_path, split_frontmatter, validate_mcp_read_path, validate_mcp_write_path,
 };
 use kb_models::{
     CandleQwen3Reranker, CandleRerankFactory, EmbedderRouter, PolicyRouter, RerankerRouter,
     SidecarClient, apply_graph_overrides, load_graph_overrides, parse_canonical_claims_markdown,
 };
 use kb_store::{
-    CatalogDocument, CatalogSqliteStore, CatalogStats, CompactionStats, CsrEdge, EdgeKind,
-    ExpandOptions, GraphExpansionResult, LiveGraph, NodeKind, VaultWriter, WriteLoopBreaker,
-    WriteOutcome, spawn_vault_watcher,
+    CatalogDocument, CatalogHeading, CatalogLink, CatalogSqliteStore, CatalogStats,
+    CompactionStats, CsrEdge, DocGapReport, EdgeKind, ExpandOptions, GraphExpansionResult,
+    LiveGraph, McpTrajectoryEvent, NodeKind, VaultWriter, WriteLoopBreaker, WriteOutcome,
+    spawn_vault_watcher,
 };
 use parking_lot::Mutex;
 use percent_encoding::percent_decode_str;
@@ -38,34 +39,124 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use crate::cag_compiler::{HOT_CORE_URI, HotCoreDocument, compile_hot_core};
 use crate::indexer::{
     IndexSummary, hydrate_live_graph_from_catalog, index_single_file_with_fence, reindex_vault,
     reindex_vault_cancellable,
 };
 use crate::jobs::{JobManager, JobRecord};
 use crate::privacy_sweep::{PrivacySweepReport, reload_privacy_fence_atomic, run_privacy_sweep};
-use crate::query::{QueryRequest, execute_query, materialize_visible_conflicts, recall_hybrid_rrf};
+use crate::query::{
+    QueryRequest, SearchRequest, SearchResponse, execute_query, execute_search,
+    materialize_visible_conflicts, recall_hybrid_rrf,
+};
 use crate::reconciler::{
     LazySearchIndex, ReconcileSummary, reconcile_outbox_all, reconcile_tombstones_only,
     run_ann_synonymy_refresh, run_safe_lance_optimize,
 };
 
+/// Hard token ceiling for Tier-3 `kb_read(include_parent=true)` parent section expansion (Blueprint §2.6).
+pub const READ_INCLUDE_PARENT_MAX_TOKENS: usize = 1_500;
+
 // =============================================================================
 // Tool Request / Response Payloads (Strictly Flat, Zero Union Types)
 // =============================================================================
 
+/// Tier-2 `kb_outline` request accepting a `doc_id`, vault-relative path, or `kb://` URI.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OutlineRequest {
+    pub target: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+/// PageIndex L1 heading tree entry returned by `kb_outline`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutlineHeadingItem {
+    pub section_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_section_id: Option<String>,
+    pub level: u8,
+    pub title: String,
+    pub breadcrumb: String,
+    pub line_start: usize,
+    pub line_end: usize,
+    pub token_count: usize,
+}
+
+/// Compact typed incoming/outgoing link summary returned by `kb_outline`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutlineLinkItem {
+    pub edge_kind: String,
+    pub target_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence_span: Option<String>,
+}
+
+/// Tier-2 `kb_outline` response payload (~200–500 tokens): PageIndex heading tree, frontmatter
+/// metadata, and live-privacy-filtered incoming/outgoing typed link summaries.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutlineResponse {
+    pub doc_id: String,
+    pub path: String,
+    pub uri: String,
+    pub title: String,
+    pub doc_type: String,
+    pub authority_tier: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version_range: Option<String>,
+    pub tags: Vec<String>,
+    pub token_count: usize,
+    pub blake3_hash: String,
+    pub headings: Vec<OutlineHeadingItem>,
+    pub outgoing_links: Vec<OutlineLinkItem>,
+    pub incoming_links: Vec<OutlineLinkItem>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReadRequest {
     pub target: String,
     #[serde(default)]
     pub view: ReadView,
+    #[serde(default)]
     pub section: Option<String>,
+    /// Exact `section_id` or heading breadcrumb selector from `kb_search` / `kb_outline`.
+    #[serde(default)]
+    pub section_id: Option<String>,
+    /// Expand section read to parent heading ONLY when combined parent section tokens <= 1,500.
+    #[serde(default)]
+    pub include_parent: bool,
+    #[serde(default)]
     pub line_start: Option<usize>,
+    #[serde(default)]
     pub line_end: Option<usize>,
+    /// 1-based visual page / diagram index for `view = "visual_page"`.
+    #[serde(default)]
+    pub page_num: Option<usize>,
+    /// Optional explicit view override string (`section | lines | frontmatter | full | visual_page`).
+    #[serde(default)]
+    pub view_override: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_id: Option<String>,
     pub path: String,
     pub uri: String,
     pub view: String,
@@ -73,6 +164,14 @@ pub struct ReadResponse {
     pub content: serde_json::Value,
     pub line_start: Option<usize>,
     pub line_end: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breadcrumb: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded_to_parent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +186,21 @@ pub struct GraphRequest {
     pub as_of: Option<String>,
 }
 
+impl Default for GraphRequest {
+    fn default() -> Self {
+        Self {
+            seed_ids: Vec::new(),
+            direction: default_dir(),
+            edge_types: Vec::new(),
+            hops: default_hops(),
+            as_of: None,
+        }
+    }
+}
+
+/// Phase 2 Tier-4 `kb_traverse` request alias (1–5 seeds, 1–2 hops, typed edges, bi-temporal `as_of`).
+pub type TraverseRequest = GraphRequest;
+
 fn default_dir() -> String {
     "both".to_string()
 }
@@ -94,7 +208,7 @@ fn default_hops() -> usize {
     1
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WriteRequest {
     pub action: String,
     pub path: String,
@@ -103,11 +217,15 @@ pub struct WriteRequest {
     pub if_match_hash: Option<String>,
     #[serde(default)]
     pub unset_fields: Vec<String>,
-    // Strictly flat Obsidian-native frontmatter patch fields
+    // Strictly flat Obsidian-native frontmatter patch fields (ZERO `repo`)
     pub title: Option<String>,
     #[serde(rename = "type")]
     pub doc_type: Option<String>,
     pub status: Option<String>,
+    #[serde(default)]
+    pub authority_tier: Option<String>,
+    #[serde(default)]
+    pub superseded_by: Option<String>,
     pub trust_tier: Option<String>,
     pub pinned: Option<bool>,
     pub privacy: Option<String>,
@@ -116,12 +234,25 @@ pub struct WriteRequest {
     pub valid_until: Option<String>,
     pub supersedes: Option<Vec<String>>,
     pub depends_on: Option<Vec<String>>,
+    #[serde(default)]
+    pub applies_to: Option<Vec<String>>,
+    #[serde(default)]
+    pub postmortem_of: Option<Vec<String>>,
+    #[serde(default)]
+    pub cites: Option<Vec<String>>,
+    #[serde(default)]
+    pub implements_policy: Option<Vec<String>>,
+    #[serde(default)]
+    pub contradicts: Option<Vec<String>>,
     pub domain: Option<String>,
     pub scope: Option<String>,
     pub library: Option<String>,
     pub version_range: Option<String>,
     pub source_url: Option<String>,
 }
+
+/// Phase 2 Write-Back `kb_propose` request alias (refactored from `kb_write` with Obsidian CAS).
+pub type ProposeRequest = WriteRequest;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IngestRequest {
@@ -141,11 +272,16 @@ pub struct IngestRequest {
     pub version_range: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AdminRequest {
-    pub action: String, // "status" | "health" | "spend" | "conflicts" | "verify_policy" | "reindex" | "compact" | "clear_billing_paused"
+    pub action: String, // "status" | "health" | "spend" | "conflicts" | "verify_policy" | "reindex" | "compact" | "clear_billing_paused" | "doc_gaps" | "eval_summary"
+    #[serde(default)]
     pub job_id: Option<String>,
+    #[serde(default)]
     pub as_of: Option<String>,
+    /// Lookback window in days for `action = "doc_gaps"` (default 30).
+    #[serde(default)]
+    pub window_days: Option<u32>,
 }
 
 /// Lightweight O(1) health snapshot returned by `kb://status`, `kb status`, and `kb_admin`.
@@ -623,6 +759,62 @@ impl BrainEngine {
         .await
     }
 
+    // =========================================================================
+    // Tier 0: Prompt-Cacheable CAG Hot-Core Compiler (`kb://standards/hot-core`)
+    // =========================================================================
+    /// Deterministically compile `kb://standards/hot-core` from active, non-proposed
+    /// `pinned: true` and `authority_tier: canonical_standard` documents — strictly live-filtered
+    /// against `ArcSwap<LocalOnlyPrivacyFence>` and strictly token-capped.
+    pub fn compile_hot_core(&self, _caller: CallerContext) -> KbResult<HotCoreDocument> {
+        self.touch_activity();
+        let fence = self.current_privacy_fence();
+        compile_hot_core(
+            &self.config.vault_root,
+            &self.catalog,
+            &fence,
+            self.config.effective_hot_core_max_tokens(),
+        )
+    }
+
+    /// Compile `kb://standards/hot-core` with an explicit token budget override (still clamped to
+    /// the hard cap of 12,000 tokens fail-closed).
+    pub fn compile_hot_core_with_budget(
+        &self,
+        _caller: CallerContext,
+        max_tokens: usize,
+    ) -> KbResult<HotCoreDocument> {
+        self.touch_activity();
+        let fence = self.current_privacy_fence();
+        compile_hot_core(&self.config.vault_root, &self.catalog, &fence, max_tokens)
+    }
+
+    // =========================================================================
+    // Tier 1: kb_search (Compact Decision Cards + Calibrated CRAG + Live Privacy)
+    // =========================================================================
+    pub async fn kb_search(
+        &self,
+        req: &SearchRequest,
+        caller: CallerContext,
+    ) -> KbResult<SearchResponse> {
+        self.touch_activity();
+        self.ensure_boot_tombstones_reconciled().await?;
+        let fence = self.current_privacy_fence();
+        execute_search(
+            req,
+            caller,
+            &self.config,
+            &self.catalog,
+            self.search.as_ref(),
+            &self.graph,
+            &self.router,
+            &self.spend,
+            &self.telemetry,
+            fence,
+            self.config.telemetry.record_redacted_queries,
+        )
+        .await
+    }
+
     /// Pre-rerank hybrid DBSF + sparse push-PPR recall used by the evaluation/benchmark harness.
     pub async fn kb_recall_rrf(&self, req: &QueryRequest) -> KbResult<Vec<(ChunkRecord, f32)>> {
         let fence = self.current_privacy_fence();
@@ -639,8 +831,226 @@ impl BrainEngine {
         .await
     }
 
+    async fn ensure_boot_tombstones_reconciled(&self) -> KbResult<()> {
+        if !self.boot_tombstones_reconciled.load(Ordering::Acquire) {
+            if self.catalog.stats().pending_outbox_count > 0 {
+                let _guard = self.outbox_lock.lock().await;
+                if !self.boot_tombstones_reconciled.load(Ordering::Acquire) {
+                    let _ = reconcile_tombstones_only(
+                        &self.config,
+                        &self.catalog,
+                        self.search.as_ref(),
+                        &self.router,
+                    )
+                    .await?;
+                    self.boot_tombstones_reconciled
+                        .store(true, Ordering::Release);
+                }
+            } else {
+                self.boot_tombstones_reconciled
+                    .store(true, Ordering::Release);
+            }
+        }
+        Ok(())
+    }
+
     // =========================================================================
-    // Tool 2: kb_read (accepts vault paths OR kb:// URIs; always returns blake3 hash)
+    // Tier 2: kb_outline (PageIndex Heading Tree + Frontmatter + Typed Links)
+    // =========================================================================
+    pub fn kb_outline(
+        &self,
+        req: &OutlineRequest,
+        caller: CallerContext,
+    ) -> KbResult<OutlineResponse> {
+        let start = Instant::now();
+        self.touch_activity();
+        let is_mcp_agent = caller.is_mcp_agent();
+        let session_id = req
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        let _span = tracing::info_span!(
+            "kb.outline",
+            "kb.tool" = "kb_outline",
+            "kb.session_id" = %session_id,
+            "kb.tokens_returned" = tracing::field::Empty,
+            "kb.latency_ms" = tracing::field::Empty,
+        )
+        .entered();
+
+        let (norm, canon_rel, abs, doc_opt) =
+            self.resolve_and_verify_target(&req.target, is_mcp_agent)?;
+        let raw = std::fs::read_to_string(&abs)?;
+        if is_mcp_agent {
+            verify_raw_frontmatter_privacy(&raw, &norm, &canon_rel)?;
+        }
+        let hash = blake3_hex(raw.as_bytes());
+        let fence = self.current_privacy_fence();
+
+        let (doc_id, title, doc_type, authority_tier, status, superseded_by, domain, scope, library, version_range, tags, token_count) =
+            if let Some(ref doc) = doc_opt {
+                let safe_sup = doc
+                    .superseded_by
+                    .as_deref()
+                    .filter(|p| {
+                        !is_mcp_agent
+                            || (!fence.is_local_only(p)
+                                && self
+                                    .catalog
+                                    .resolve_doc_id_or_path(p)
+                                    .ok()
+                                    .flatten()
+                                    .is_none_or(|d| {
+                                        d.privacy != PrivacyLevel::LocalOnly
+                                            && !fence.is_local_only(&d.rel_path)
+                                    }))
+                    })
+                    .map(str::to_string);
+                (
+                    doc.doc_id.clone(),
+                    doc.title.clone(),
+                    doc.doc_type.clone(),
+                    doc.authority_tier.as_str().to_string(),
+                    doc.status.as_str().to_string(),
+                    safe_sup,
+                    doc.domain.clone(),
+                    doc.scope.clone(),
+                    doc.library.clone(),
+                    doc.version_range.clone(),
+                    doc.tags.clone(),
+                    doc.token_count,
+                )
+            } else {
+                let (fm, _) = parse_frontmatter(&raw)
+                    .unwrap_or_else(|_| (Frontmatter::default(), raw.clone()));
+                (
+                    blake3_hex(norm.as_bytes()),
+                    fm.title.clone().unwrap_or_else(|| norm.clone()),
+                    fm.doc_type.clone().unwrap_or_else(|| "note".to_string()),
+                    fm.effective_authority_tier(&norm).as_str().to_string(),
+                    fm.effective_status(&norm).as_str().to_string(),
+                    None,
+                    fm.domain.clone(),
+                    fm.scope.clone(),
+                    fm.library.clone(),
+                    fm.version_range.clone(),
+                    fm.tags.clone(),
+                    estimate_tokens(&raw),
+                )
+            };
+
+        let catalog_headings = self.catalog.list_doc_headings(&doc_id)?;
+        let headings: Vec<OutlineHeadingItem> = if !catalog_headings.is_empty() {
+            catalog_headings
+                .into_iter()
+                .map(|h| OutlineHeadingItem {
+                    section_id: h.section_id,
+                    parent_section_id: h.parent_section_id,
+                    level: h.level,
+                    title: h.title,
+                    breadcrumb: h.breadcrumb,
+                    line_start: h.line_start,
+                    line_end: h.line_end,
+                    token_count: h.token_count,
+                })
+                .collect()
+        } else if is_markdown_path(&norm) {
+            parse_markdown(&raw)?
+                .headings
+                .into_iter()
+                .map(|h| OutlineHeadingItem {
+                    section_id: format!(
+                        "{doc_id}#{}",
+                        slugify_heading_id(&h.disambiguated_path)
+                    ),
+                    parent_section_id: None,
+                    level: h.level,
+                    title: h.title,
+                    breadcrumb: h.disambiguated_path,
+                    line_start: h.line_start,
+                    line_end: h.line_end,
+                    token_count: h.token_estimate,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // O(deg) outgoing & incoming typed links via CatalogSqliteStore, strictly live
+        // privacy-filtered against `ArcSwap<LocalOnlyPrivacyFence>` for MCP agents!
+        let link_summary = self
+            .catalog
+            .list_doc_links_for_traverse_filtered(&doc_id, is_mcp_agent)?;
+        let mut outgoing_links: Vec<OutlineLinkItem> = Vec::new();
+        for link in link_summary.outgoing {
+            if let Some(item) = self.materialize_outline_link(&link, true, is_mcp_agent, &fence)? {
+                outgoing_links.push(item);
+            }
+        }
+
+        let mut incoming_links: Vec<OutlineLinkItem> = Vec::new();
+        for link in link_summary.incoming {
+            if link.source_doc_id == doc_id {
+                continue;
+            }
+            if let Some(item) = self.materialize_outline_link(&link, false, is_mcp_agent, &fence)? {
+                incoming_links.push(item);
+            }
+        }
+
+        let resp = OutlineResponse {
+            doc_id: doc_id.clone(),
+            path: norm.clone(),
+            uri: format!("kb://outline/{norm}"),
+            title,
+            doc_type,
+            authority_tier,
+            status,
+            superseded_by,
+            domain,
+            scope,
+            library,
+            version_range,
+            tags,
+            token_count,
+            blake3_hash: hash,
+            headings,
+            outgoing_links,
+            incoming_links,
+        };
+
+        let latency_ms = start.elapsed().as_millis() as u64;
+        let tokens_returned =
+            estimate_tokens(&serde_json::to_string(&resp).unwrap_or_default());
+        let span = tracing::Span::current();
+        span.record("kb.tokens_returned", tokens_returned as u64);
+        span.record("kb.latency_ms", latency_ms);
+
+        if is_mcp_agent {
+            let _ = self.catalog.record_mcp_trajectory(&McpTrajectoryEvent {
+                event_id: None,
+                session_id: session_id.to_string(),
+                ts_epoch: Utc::now().timestamp(),
+                tool_name: "kb_outline".to_string(),
+                query_hash: None,
+                query_norm_redacted: None,
+                crag_verdict: None,
+                top_doc_ids: Vec::new(),
+                opened_doc_id: Some(doc_id),
+                opened_section_id: None,
+                latency_ms,
+                tokens_returned,
+                degraded_reason: None,
+            });
+        }
+
+        Ok(resp)
+    }
+
+    // =========================================================================
+    // Tier 3: kb_read (Intact Sections, include_parent <= 1500 tok, Lines, Visual Page)
     // =========================================================================
     /// Fail-closed MCP `kb_read`: blocks protected config/override/steering paths,
     /// `privacy: local_only` docs (indexed, fenced, or unindexed frontmatter), and symlink escapes.
@@ -655,12 +1065,29 @@ impl BrainEngine {
     }
 
     fn kb_read_with_policy(&self, req: &ReadRequest, is_mcp_agent: bool) -> KbResult<ReadResponse> {
+        let start = Instant::now();
         self.touch_activity();
-        let (rel_path, uri_view_override) = parse_kb_target(&req.target)?;
-        if rel_path == "_status" {
+        let session_id = req
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        let _span = tracing::info_span!(
+            "kb.read",
+            "kb.tool" = "kb_read",
+            "kb.session_id" = %session_id,
+            "kb.tokens_returned" = tracing::field::Empty,
+            "kb.latency_ms" = tracing::field::Empty,
+        )
+        .entered();
+
+        let (raw_target, uri_view_override) = parse_kb_target(&req.target)?;
+        if raw_target == "_status" {
             let health = self.health_report()?;
             let serialized = serde_json::to_string(&health).unwrap_or_default();
             return Ok(ReadResponse {
+                doc_id: None,
                 path: "_status".into(),
                 uri: "kb://status".into(),
                 view: "status".into(),
@@ -668,180 +1095,362 @@ impl BrainEngine {
                 content: serde_json::to_value(health).unwrap_or(serde_json::Value::Null),
                 line_start: None,
                 line_end: None,
+                section_id: None,
+                breadcrumb: None,
+                expanded_to_parent: None,
+                token_count: Some(estimate_tokens(&serialized)),
+            });
+        }
+        if raw_target == "_hot_core" {
+            let caller = if is_mcp_agent {
+                CallerContext::McpAgent
+            } else {
+                CallerContext::LocalCli
+            };
+            let hot = self.compile_hot_core(caller)?;
+            return Ok(ReadResponse {
+                doc_id: None,
+                path: "_hot_core".into(),
+                uri: HOT_CORE_URI.into(),
+                view: "hot_core".into(),
+                hash: hot.etag.clone(),
+                content: serde_json::to_value(&hot).unwrap_or(serde_json::Value::Null),
+                line_start: None,
+                line_end: None,
+                section_id: None,
+                breadcrumb: None,
+                expanded_to_parent: None,
+                token_count: Some(hot.token_count),
             });
         }
 
-        let norm = normalize_vault_path(&rel_path)?;
-        if is_mcp_agent {
-            validate_mcp_read_path(&norm)?;
-        }
-        let abs = resolve_vault_path(&self.config.vault_root, &norm)?;
-        let canon_rel = canonical_vault_rel_path(&self.config.vault_root, &abs)?;
-        if is_mcp_agent {
-            validate_mcp_read_path(&canon_rel)?;
-            let fence = self.current_privacy_fence();
-            if fence.is_local_only(&norm) || fence.is_local_only(&canon_rel) {
-                return Err(KbError::PrivacyBlocked {
-                    reason: format!("path `{norm}` is fenced as local_only"),
-                });
-            }
-            if self
-                .catalog
-                .get_document_by_path(&norm)?
-                .is_some_and(|d| d.privacy == PrivacyLevel::LocalOnly)
-                || self
-                    .catalog
-                    .get_document_by_path(&canon_rel)?
-                    .is_some_and(|d| d.privacy == PrivacyLevel::LocalOnly)
-            {
-                return Err(KbError::PrivacyBlocked {
-                    reason: format!("document `{norm}` is marked privacy: local_only"),
-                });
-            }
-        }
-        if !abs.exists() || !abs.is_file() {
-            return Err(KbError::NotFound(norm));
-        }
-
+        let (norm, canon_rel, abs, doc_opt) =
+            self.resolve_and_verify_target(&raw_target, is_mcp_agent)?;
         let raw = std::fs::read_to_string(&abs)?;
-        if is_mcp_agent
-            && (is_indexable_text_path(&norm) || is_indexable_text_path(&canon_rel))
-            && split_frontmatter(&raw).0.is_some()
-        {
-            match parse_frontmatter(&raw) {
-                Ok((fm, _)) if fm.effective_privacy() == PrivacyLevel::LocalOnly => {
-                    return Err(KbError::PrivacyBlocked {
-                        reason: format!("document `{norm}` declares privacy: local_only"),
-                    });
-                }
-                Ok(_) => {}
-                Err(_) => {
-                    return Err(KbError::PrivacyBlocked {
-                        reason: format!(
-                            "cannot verify privacy frontmatter for `{norm}` (malformed or nested YAML); failing closed for MCP read"
-                        ),
-                    });
-                }
-            }
+        if is_mcp_agent {
+            verify_raw_frontmatter_privacy(&raw, &norm, &canon_rel)?;
         }
         let hash = blake3_hex(raw.as_bytes());
+        let doc_id = doc_opt
+            .as_ref()
+            .map(|d| d.doc_id.clone())
+            .unwrap_or_else(|| blake3_hex(norm.as_bytes()));
+
+        let view_override_norm = if uri_view_override.is_some() {
+            None
+        } else {
+            req.view_override
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+        };
         let view = uri_view_override.unwrap_or(req.view);
 
-        let (content, l_start, l_end) = match view {
-            ReadView::Full => (
-                serde_json::Value::String(raw.clone()),
-                Some(1),
-                Some(raw.lines().count().max(1)),
-            ),
-            ReadView::Frontmatter => {
-                let (fm, _) = parse_frontmatter(&raw)?;
-                (
-                    serde_json::to_value(fm).map_err(|e| KbError::Internal(e.to_string()))?,
-                    Some(1),
-                    None,
-                )
-            }
-            ReadView::Toc => {
-                let catalog_headings: Vec<HeadingNode> =
-                    if let Some(doc) = self.catalog.get_document_by_path(&norm)? {
-                        self.catalog
-                            .list_doc_headings(&doc.doc_id)?
-                            .into_iter()
-                            .map(|h| HeadingNode {
-                                level: h.level,
-                                title: h.title,
-                                disambiguated_path: h.breadcrumb,
-                                line_start: h.line_start,
-                                line_end: h.line_end,
-                                token_estimate: h.token_count,
-                            })
-                            .collect()
+        let effective_view_label: String;
+        let mut resolved_section_id: Option<String> = None;
+        let mut resolved_breadcrumb: Option<String> = None;
+        let mut expanded_to_parent: Option<bool> = None;
+
+        let (content, l_start, l_end) = if view_override_norm.as_deref() == Some("visual_page")
+            || (view_override_norm.is_none() && view == ReadView::VisualPage)
+        {
+            effective_view_label = "visual_page".to_string();
+            let page_num = req.page_num.unwrap_or(1).max(1);
+            let visual_payload = self.extract_visual_page_payload(
+                &norm,
+                &raw,
+                page_num,
+                is_mcp_agent,
+            )?;
+            (visual_payload, None, None)
+        } else if view_override_norm.as_deref() == Some("lines")
+            || (view_override_norm.is_none() && view == ReadView::Lines)
+        {
+            effective_view_label = "lines".to_string();
+            let (slice, ls, le) = slice_lines_range(&raw, req.line_start, req.line_end);
+            (serde_json::Value::String(slice), Some(ls), Some(le))
+        } else if view_override_norm.as_deref() == Some("section")
+            || (view_override_norm.is_none() && view == ReadView::Section)
+            || (view == ReadView::Snippet
+                && (req.section_id.is_some() || req.section.is_some()))
+        {
+            effective_view_label = if view_override_norm.as_deref() == Some("section")
+                || view == ReadView::Section
+            {
+                "section".to_string()
+            } else {
+                "snippet".to_string()
+            };
+            let selector = req
+                .section_id
+                .as_deref()
+                .or(req.section.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            if let Some(sel) = selector {
+                if let Some(matched) = self.catalog.find_heading_by_id_or_breadcrumb(&doc_id, sel)? {
+                    let (target_h, did_expand) = if req.include_parent {
+                        if let Some(parent_h) = self.catalog.get_parent_heading(&matched.section_id)? {
+                            let parent_slice = slice_heading_intact(&raw, &parent_h);
+                            let parent_tokens =
+                                parent_h.token_count.max(estimate_tokens(&parent_slice));
+                            if parent_tokens <= READ_INCLUDE_PARENT_MAX_TOKENS {
+                                (parent_h, Some(true))
+                            } else {
+                                (matched, Some(false))
+                            }
+                        } else {
+                            (matched, Some(false))
+                        }
                     } else {
-                        Vec::new()
+                        (matched, None)
                     };
-                let final_headings = if catalog_headings.is_empty() && is_markdown_path(&norm) {
-                    parse_markdown(&raw)?.headings
+                    let txt = slice_heading_intact(&raw, &target_h);
+                    resolved_section_id = Some(target_h.section_id.clone());
+                    resolved_breadcrumb = Some(target_h.breadcrumb.clone());
+                    expanded_to_parent = did_expand;
+                    (
+                        serde_json::Value::String(txt),
+                        Some(target_h.line_start),
+                        Some(target_h.line_end),
+                    )
                 } else {
-                    catalog_headings
-                };
-                (
-                    serde_json::to_value(final_headings)
-                        .map_err(|e| KbError::Internal(e.to_string()))?,
-                    None,
-                    None,
-                )
-            }
-            ReadView::Claims => {
-                let overrides = load_graph_overrides(&self.config.graph_overrides_path());
-                let (fm, body) = parse_frontmatter(&raw)
-                    .unwrap_or_else(|_| (Frontmatter::default(), raw.clone()));
-                let parsed_claims = parse_canonical_claims_markdown(
-                    &norm,
-                    &body,
-                    fm.valid_from_epoch(),
-                    fm.valid_until_epoch(),
-                );
-                let claims = apply_graph_overrides(parsed_claims, &overrides, &norm);
-                (
-                    serde_json::to_value(claims).map_err(|e| KbError::Internal(e.to_string()))?,
-                    None,
-                    None,
-                )
-            }
-            ReadView::Snippet | ReadView::Section | ReadView::Lines | ReadView::VisualPage => {
-                if let Some(ref sec) = req.section {
                     let parsed = parse_markdown(&raw)?;
-                    let (ls, le, txt) = extract_section(&raw, &parsed, sec, &norm)?;
+                    let (ls, le, txt) = extract_section(&raw, &parsed, sel, &norm)?;
+                    resolved_section_id = Some(sel.to_string());
+                    resolved_breadcrumb = Some(sel.to_string());
+                    if req.include_parent {
+                        expanded_to_parent = Some(false);
+                    }
                     (serde_json::Value::String(txt), Some(ls), Some(le))
+                }
+            } else {
+                // `view = "section"` with no `section_id`: return first heading section if present, else lines 1..80.
+                let headings = self.catalog.list_doc_headings(&doc_id)?;
+                if let Some(first_h) = headings.first() {
+                    let txt = slice_heading_intact(&raw, first_h);
+                    resolved_section_id = Some(first_h.section_id.clone());
+                    resolved_breadcrumb = Some(first_h.breadcrumb.clone());
+                    (
+                        serde_json::Value::String(txt),
+                        Some(first_h.line_start),
+                        Some(first_h.line_end),
+                    )
                 } else {
-                    let all_lines: Vec<&str> = raw.lines().collect();
-                    let ls = req.line_start.unwrap_or(1).max(1);
-                    let le = req
-                        .line_end
-                        .unwrap_or_else(|| (ls + 79).min(all_lines.len().max(1)))
-                        .min(all_lines.len().max(1));
-                    let s_idx = ls.saturating_sub(1).min(all_lines.len());
-                    let e_idx = le.min(all_lines.len());
-                    let slice = if s_idx < e_idx {
-                        all_lines[s_idx..e_idx].join("\n")
+                    let (slice, ls, le) = slice_lines_range(&raw, req.line_start, req.line_end);
+                    (serde_json::Value::String(slice), Some(ls), Some(le))
+                }
+            }
+        } else {
+            effective_view_label = format!("{view:?}").to_ascii_lowercase();
+            match view {
+                ReadView::Full => (
+                    serde_json::Value::String(raw.clone()),
+                    Some(1),
+                    Some(raw.lines().count().max(1)),
+                ),
+                ReadView::Frontmatter => {
+                    let (fm, _) = parse_frontmatter(&raw)?;
+                    (
+                        serde_json::to_value(fm).map_err(|e| KbError::Internal(e.to_string()))?,
+                        Some(1),
+                        None,
+                    )
+                }
+                ReadView::Toc => {
+                    let catalog_headings: Vec<HeadingNode> = self
+                        .catalog
+                        .list_doc_headings(&doc_id)?
+                        .into_iter()
+                        .map(|h| HeadingNode {
+                            level: h.level,
+                            title: h.title,
+                            disambiguated_path: h.breadcrumb,
+                            line_start: h.line_start,
+                            line_end: h.line_end,
+                            token_estimate: h.token_count,
+                        })
+                        .collect();
+                    let final_headings = if catalog_headings.is_empty() && is_markdown_path(&norm) {
+                        parse_markdown(&raw)?.headings
                     } else {
-                        String::new()
+                        catalog_headings
                     };
+                    (
+                        serde_json::to_value(final_headings)
+                            .map_err(|e| KbError::Internal(e.to_string()))?,
+                        None,
+                        None,
+                    )
+                }
+                ReadView::Claims => {
+                    let overrides = load_graph_overrides(&self.config.graph_overrides_path());
+                    let (fm, body) = parse_frontmatter(&raw)
+                        .unwrap_or_else(|_| (Frontmatter::default(), raw.clone()));
+                    let parsed_claims = parse_canonical_claims_markdown(
+                        &norm,
+                        &body,
+                        fm.valid_from_epoch(),
+                        fm.valid_until_epoch(),
+                    );
+                    let claims = apply_graph_overrides(parsed_claims, &overrides, &norm);
+                    (
+                        serde_json::to_value(claims)
+                            .map_err(|e| KbError::Internal(e.to_string()))?,
+                        None,
+                        None,
+                    )
+                }
+                ReadView::Snippet | ReadView::Section | ReadView::Lines | ReadView::VisualPage => {
+                    let (slice, ls, le) = slice_lines_range(&raw, req.line_start, req.line_end);
                     (serde_json::Value::String(slice), Some(ls), Some(le))
                 }
             }
         };
 
-        Ok(ReadResponse {
+        let content_tokens = match &content {
+            serde_json::Value::String(s) => estimate_tokens(s),
+            other => estimate_tokens(&serde_json::to_string(other).unwrap_or_default()),
+        };
+
+        let resp = ReadResponse {
+            doc_id: Some(doc_id.clone()),
             path: norm.clone(),
             uri: format!("kb://doc/{norm}"),
-            view: format!("{view:?}").to_ascii_lowercase(),
+            view: effective_view_label,
             hash,
             content,
             line_start: l_start,
             line_end: l_end,
-        })
+            section_id: resolved_section_id.clone(),
+            breadcrumb: resolved_breadcrumb,
+            expanded_to_parent,
+            token_count: Some(content_tokens),
+        };
+
+        let latency_ms = start.elapsed().as_millis() as u64;
+        let span = tracing::Span::current();
+        span.record("kb.tokens_returned", content_tokens as u64);
+        span.record("kb.latency_ms", latency_ms);
+
+        if is_mcp_agent {
+            let _ = self.catalog.record_mcp_trajectory(&McpTrajectoryEvent {
+                event_id: None,
+                session_id: session_id.to_string(),
+                ts_epoch: Utc::now().timestamp(),
+                tool_name: "kb_read".to_string(),
+                query_hash: None,
+                query_norm_redacted: None,
+                crag_verdict: None,
+                top_doc_ids: Vec::new(),
+                opened_doc_id: Some(doc_id),
+                opened_section_id: resolved_section_id,
+                latency_ms,
+                tokens_returned: content_tokens,
+                degraded_reason: None,
+            });
+        }
+
+        Ok(resp)
     }
 
     // =========================================================================
-    // Tool 3: kb_graph (1–2 hop expansion from frontier seed_ids[], max 5)
+    // Tier 4: kb_traverse / kb_graph (1–2 hop deterministic typed graph walk)
     // =========================================================================
+    /// Legacy fail-closed MCP graph expansion (`CallerContext::McpAgent`).
     pub fn kb_graph(&self, req: &GraphRequest) -> KbResult<GraphExpansionResult> {
+        self.kb_traverse(req, CallerContext::McpAgent)
+    }
+
+    /// Phase 2 Tier-4 deterministic 1–2 hop typed graph traversal (`kb_traverse`).
+    ///
+    /// Supports `seed_ids` (`1..=5`, accepting `doc:<path>`, `doc_id`, or vault-relative path),
+    /// `direction` (`out | in | both`), all 9 typed `edge_types`, `hops` (`1..=2`), and
+    /// bi-temporal `as_of` masking — strictly live privacy-filtered for `CallerContext::McpAgent`.
+    pub fn kb_traverse(
+        &self,
+        req: &TraverseRequest,
+        caller: CallerContext,
+    ) -> KbResult<GraphExpansionResult> {
+        self.kb_traverse_with_session(req, caller, None)
+    }
+
+    /// Execute `kb_traverse` with explicit session attribution for `mcp_trajectories` & OTel.
+    pub fn kb_traverse_with_session(
+        &self,
+        req: &TraverseRequest,
+        caller: CallerContext,
+        session_id: Option<&str>,
+    ) -> KbResult<GraphExpansionResult> {
+        let start = Instant::now();
         self.touch_activity();
-        if req.seed_ids.is_empty() {
-            return Err(KbError::BadRequest("seed_ids must not be empty".into()));
+        let is_mcp_agent = caller.is_mcp_agent();
+        let sid = session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        let _span = tracing::info_span!(
+            "kb.traverse",
+            "kb.tool" = "kb_traverse",
+            "kb.session_id" = %sid,
+            "kb.tokens_returned" = tracing::field::Empty,
+            "kb.latency_ms" = tracing::field::Empty,
+        )
+        .entered();
+
+        if req.seed_ids.is_empty() || req.seed_ids.len() > 5 {
+            return Err(KbError::BadRequest(
+                "seed_ids must contain between 1 and 5 items".into(),
+            ));
         }
-        let edge_kinds: Vec<EdgeKind> = req.edge_types.iter().map(|s| EdgeKind::parse(s)).collect();
+        if !matches!(req.direction.as_str(), "out" | "in" | "both") {
+            return Err(KbError::BadRequest(format!(
+                "invalid direction `{}`: expected out | in | both",
+                req.direction
+            )));
+        }
+
+        let mut edge_kinds: Vec<EdgeKind> = Vec::with_capacity(req.edge_types.len());
+        for raw_kind in &req.edge_types {
+            let parsed = EdgeKind::parse_strict(raw_kind).ok_or_else(|| {
+                KbError::BadRequest(format!(
+                    "unsupported edge_type `{raw_kind}`: expected one of wikilink | markdown_link | supersedes | depends_on | cites | postmortem_of | implements_policy | contradicts | git_cochange"
+                ))
+            })?;
+            edge_kinds.push(parsed);
+        }
         let as_of_epoch = parse_optional_as_of(req.as_of.as_deref())?;
         let fence = self.current_privacy_fence();
+
+        // Normalize seed_ids: resolve `doc_id`, `kb://` URI, or vault path via O(1) catalog lookup!
+        let mut resolved_seeds: Vec<String> = Vec::with_capacity(req.seed_ids.len());
+        for raw_seed in &req.seed_ids {
+            let trimmed = raw_seed.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(doc) = self.catalog.resolve_doc_id_or_path(trimmed)? {
+                resolved_seeds.push(format!("doc:{}", doc.rel_path));
+            } else if let Some(tail) = trimmed
+                .strip_prefix("kb://doc/")
+                .or_else(|| trimmed.strip_prefix("kb://outline/"))
+                .or_else(|| trimmed.strip_prefix("kb://links/"))
+            {
+                let decoded = percent_decode_str(tail).decode_utf8_lossy().into_owned();
+                resolved_seeds.push(format!("doc:{decoded}"));
+            } else {
+                resolved_seeds.push(trimmed.to_string());
+            }
+        }
+
         let doc_cache: RefCell<HashMap<String, Result<Option<CatalogDocument>, ()>>> =
             RefCell::new(HashMap::new());
         let is_path_allowed = |rel: &str| -> bool {
             let rel_lower = rel.to_ascii_lowercase();
-            if rel_lower.starts_with("proposed/")
-                || fence.is_local_only(rel)
-                || is_forbidden_config_or_override_path(rel)
-            {
+            if is_forbidden_config_or_override_path(rel) {
+                return false;
+            }
+            if is_mcp_agent && (rel_lower.starts_with("proposed/") || fence.is_local_only(rel)) {
                 return false;
             }
             let doc_res = {
@@ -856,11 +1465,15 @@ impl BrainEngine {
             };
             match doc_res {
                 Ok(Some(doc)) => {
-                    doc.status != DocStatus::Proposed
-                        && doc.privacy != PrivacyLevel::LocalOnly
-                        && doc.trust_tier != TrustTier::UntrustedExternal
+                    if is_mcp_agent {
+                        doc.status != DocStatus::Proposed
+                            && doc.privacy != PrivacyLevel::LocalOnly
+                            && doc.trust_tier != TrustTier::UntrustedExternal
+                    } else {
+                        true
+                    }
                 }
-                Ok(None) => !rel_lower.starts_with("raw/"),
+                Ok(None) => !is_mcp_agent || !rel_lower.starts_with("raw/"),
                 Err(()) => false,
             }
         };
@@ -891,8 +1504,8 @@ impl BrainEngine {
             max_nodes: kb_store::DEFAULT_EXPAND_MAX_NODES,
             max_edges: kb_store::DEFAULT_EXPAND_MAX_EDGES,
         };
-        Ok(snap.expand_hops_filtered(
-            &req.seed_ids,
+        let result = snap.expand_hops_filtered(
+            &resolved_seeds,
             &opts,
             |node| {
                 if let Some(ref rel) = node.path {
@@ -917,17 +1530,117 @@ impl BrainEngine {
                 snap.has_live_edge_matching(node.id, allow_doc_backed_edge)
             },
             allow_edge,
-        ))
+        );
+
+        let latency_ms = start.elapsed().as_millis() as u64;
+        let tokens_returned =
+            estimate_tokens(&serde_json::to_string(&result).unwrap_or_default());
+        let span = tracing::Span::current();
+        span.record("kb.tokens_returned", tokens_returned as u64);
+        span.record("kb.latency_ms", latency_ms);
+
+        if is_mcp_agent {
+            let _ = self.catalog.record_mcp_trajectory(&McpTrajectoryEvent {
+                event_id: None,
+                session_id: sid.to_string(),
+                ts_epoch: Utc::now().timestamp(),
+                tool_name: "kb_traverse".to_string(),
+                query_hash: None,
+                query_norm_redacted: None,
+                crag_verdict: None,
+                top_doc_ids: Vec::new(),
+                opened_doc_id: None,
+                opened_section_id: None,
+                latency_ms,
+                tokens_returned,
+                degraded_reason: None,
+            });
+        }
+
+        Ok(result)
     }
 
     // =========================================================================
-    // Tool 4: kb_write (CAS-guarded, fail-closed pinned & trust elevation)
+    // Write-Back: kb_propose / kb_write (CAS-guarded, fail-closed pinned & trust elevation)
     // =========================================================================
+    /// Phase 2 Write-Back (`kb_propose`): Obsidian 3-state BLAKE3 CAS protections supporting
+    /// `create`, `patch_section`, `append`, `set_frontmatter`, `stage_proposal`, and
+    /// `propose_supersession` with domain-agnostic flat YAML fields (ZERO `repo`).
+    pub async fn kb_propose(
+        &self,
+        req: &ProposeRequest,
+        is_mcp_agent: bool,
+    ) -> KbResult<WriteOutcome> {
+        self.kb_propose_with_session(req, is_mcp_agent, None).await
+    }
+
+    /// Execute `kb_propose` with explicit session attribution for `mcp_trajectories` & OTel spans.
+    pub async fn kb_propose_with_session(
+        &self,
+        req: &ProposeRequest,
+        is_mcp_agent: bool,
+        session_id: Option<&str>,
+    ) -> KbResult<WriteOutcome> {
+        let start = Instant::now();
+        let sid = session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        let span = tracing::info_span!(
+            "kb.propose",
+            "kb.tool" = "kb_propose",
+            "kb.session_id" = %sid,
+            "kb.tokens_returned" = tracing::field::Empty,
+            "kb.latency_ms" = tracing::field::Empty,
+        );
+        let outcome = {
+            let _entered = span.enter();
+            // Run async write while keeping span metadata recorded below.
+            drop(_entered);
+            self.kb_write(req, is_mcp_agent).await?
+        };
+        let latency_ms = start.elapsed().as_millis() as u64;
+        let tokens_returned =
+            estimate_tokens(&serde_json::to_string(&outcome).unwrap_or_default());
+        span.record("kb.tokens_returned", tokens_returned as u64);
+        span.record("kb.latency_ms", latency_ms);
+
+        if is_mcp_agent {
+            let _ = self.catalog.record_mcp_trajectory(&McpTrajectoryEvent {
+                event_id: None,
+                session_id: sid.to_string(),
+                ts_epoch: Utc::now().timestamp(),
+                tool_name: "kb_propose".to_string(),
+                query_hash: None,
+                query_norm_redacted: None,
+                crag_verdict: None,
+                top_doc_ids: Vec::new(),
+                opened_doc_id: Some(blake3_hex(outcome.path.as_bytes())),
+                opened_section_id: req.section.clone(),
+                latency_ms,
+                tokens_returned,
+                degraded_reason: None,
+            });
+        }
+        Ok(outcome)
+    }
+
     pub async fn kb_write(&self, req: &WriteRequest, is_mcp_agent: bool) -> KbResult<WriteOutcome> {
         self.touch_activity();
         let norm = normalize_vault_path(&req.path)?;
 
-        if req.action == "stage_proposal" {
+        if req.action == "stage_proposal" || req.action == "propose_supersession" {
+            if req.action == "propose_supersession"
+                && req
+                    .supersedes
+                    .as_ref()
+                    .is_none_or(|items| items.iter().all(|s| s.trim().is_empty()))
+            {
+                return Err(KbError::BadRequest(
+                    "`propose_supersession` requires a non-empty `supersedes` list targeting the superseded doc(s)".into(),
+                ));
+            }
+
             let norm_lower = norm.to_ascii_lowercase();
             let target_path = if norm_lower.starts_with("proposed/") {
                 norm.clone()
@@ -942,7 +1655,13 @@ impl BrainEngine {
             let raw_body = req.content.as_deref().unwrap_or("");
             let (mut fm, clean_body) = merge_write_req_into_content(req, &target_path, raw_body)?;
             fm.status = Some("proposed".to_string());
-            fm.doc_type.get_or_insert_with(|| "proposal".to_string());
+            if req.action == "propose_supersession" {
+                fm.doc_type.get_or_insert_with(|| "adr".to_string());
+                fm.valid_from
+                    .get_or_insert_with(|| Utc::now().format("%Y-%m-%d").to_string());
+            } else {
+                fm.doc_type.get_or_insert_with(|| "proposal".to_string());
+            }
             fm.pinned = None;
             let rendered = format!("{}{}", render_frontmatter(&fm), clean_body);
             let outcome = self
@@ -1397,6 +2116,12 @@ impl BrainEngine {
                     "poll_via": "kb_admin(action=\"status\", job_id=...)"
                 }))
             }
+            "doc_gaps" => {
+                let window_days = req.window_days.unwrap_or(30).max(1);
+                let report = self.doc_gaps(window_days)?;
+                serde_json::to_value(report).map_err(|e| KbError::Internal(e.to_string()))
+            }
+            "eval_summary" => self.eval_summary_json(),
             other => Err(KbError::BadRequest(format!(
                 "unsupported kb_admin action `{other}`"
             ))),
@@ -1513,11 +2238,18 @@ impl BrainEngine {
 
     pub fn list_resources(&self) -> KbResult<Vec<(String, String, String)>> {
         let fence = self.current_privacy_fence();
-        let mut out = vec![(
-            "kb://status".to_string(),
-            "KB Daemon Health & Stats".to_string(),
-            "application/json".to_string(),
-        )];
+        let mut out = vec![
+            (
+                HOT_CORE_URI.to_string(),
+                "KB Standards Hot-Core Manifest (Tier-0 CAG)".to_string(),
+                "text/markdown".to_string(),
+            ),
+            (
+                "kb://status".to_string(),
+                "KB Daemon Health & Stats".to_string(),
+                "application/json".to_string(),
+            ),
+        ];
         for doc in self.catalog.list_all_documents()? {
             let rel_lower = doc.rel_path.to_ascii_lowercase();
             if doc.status == DocStatus::Proposed
@@ -1535,6 +2267,236 @@ impl BrainEngine {
             ));
         }
         Ok(out)
+    }
+
+    /// Analyze implicit MCP behavioral trajectories (`mcp_trajectories`) over the trailing
+    /// `window_days` via [`CatalogSqliteStore::analyze_mcp_trajectories`], computing re-query
+    /// reformulation rate, top-3 card-to-read conversion, and ranked missing documentation gaps.
+    pub fn doc_gaps(&self, window_days: u32) -> KbResult<DocGapReport> {
+        self.touch_activity();
+        self.catalog
+            .analyze_mcp_trajectories(window_days, self.config.telemetry.requery_window_secs)
+    }
+
+    /// Return the latest persisted `kb eval` summary (`.kb/last_eval_summary.json`) alongside
+    /// current catalog and behavioral telemetry health metrics.
+    pub fn eval_summary_json(&self) -> KbResult<serde_json::Value> {
+        let summary_path = self.config.kb_dir().join("last_eval_summary.json");
+        let last_eval = if summary_path.is_file() {
+            std::fs::read_to_string(&summary_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        } else {
+            None
+        };
+        let health = self.health_report()?;
+        let gaps = self.doc_gaps(30)?;
+        Ok(serde_json::json!({
+            "has_eval_report": last_eval.is_some(),
+            "report_path": summary_path.to_string_lossy(),
+            "last_eval": last_eval,
+            "catalog_stats": health.store,
+            "telemetry_summary": {
+                "total_searches_30d": gaps.total_searches,
+                "requery_reformulation_rate": gaps.requery_reformulation_rate,
+                "avg_search_tokens_returned": gaps.avg_search_tokens_returned,
+                "missing_doc_cluster_count": gaps.missing_doc_clusters.len(),
+            }
+        }))
+    }
+
+    fn resolve_and_verify_target(
+        &self,
+        raw_target: &str,
+        is_mcp_agent: bool,
+    ) -> KbResult<(String, String, PathBuf, Option<CatalogDocument>)> {
+        let trimmed = raw_target.trim();
+        let (rel_path, doc_opt) = if let Some(doc) = self.catalog.resolve_doc_id_or_path(trimmed)? {
+            (doc.rel_path.clone(), Some(doc))
+        } else {
+            let (parsed_rel, _) = parse_kb_target(trimmed)?;
+            let norm_try = normalize_vault_path(&parsed_rel)?;
+            let doc = self.catalog.resolve_doc_id_or_path(&norm_try)?;
+            (norm_try, doc)
+        };
+
+        let norm = normalize_vault_path(&rel_path)?;
+        if is_mcp_agent {
+            validate_mcp_read_path(&norm)?;
+        }
+        let abs = resolve_vault_path(&self.config.vault_root, &norm)?;
+        let canon_rel = canonical_vault_rel_path(&self.config.vault_root, &abs)?;
+        if is_mcp_agent {
+            validate_mcp_read_path(&canon_rel)?;
+            let fence = self.current_privacy_fence();
+            if fence.is_local_only(&norm) || fence.is_local_only(&canon_rel) {
+                return Err(KbError::PrivacyBlocked {
+                    reason: format!("path `{norm}` is fenced as local_only"),
+                });
+            }
+            if doc_opt
+                .as_ref()
+                .is_some_and(|d| d.privacy == PrivacyLevel::LocalOnly)
+                || self
+                    .catalog
+                    .get_document_by_path(&norm)?
+                    .is_some_and(|d| d.privacy == PrivacyLevel::LocalOnly)
+                || self
+                    .catalog
+                    .get_document_by_path(&canon_rel)?
+                    .is_some_and(|d| d.privacy == PrivacyLevel::LocalOnly)
+            {
+                return Err(KbError::PrivacyBlocked {
+                    reason: format!("document `{norm}` is marked privacy: local_only"),
+                });
+            }
+        }
+        if !abs.exists() || !abs.is_file() {
+            return Err(KbError::NotFound(norm));
+        }
+        Ok((norm, canon_rel, abs, doc_opt))
+    }
+
+    fn materialize_outline_link(
+        &self,
+        link: &CatalogLink,
+        is_outgoing: bool,
+        is_mcp_agent: bool,
+        fence: &LocalOnlyPrivacyFence,
+    ) -> KbResult<Option<OutlineLinkItem>> {
+        if is_mcp_agent && link.source_privacy == PrivacyLevel::LocalOnly {
+            return Ok(None);
+        }
+        let neighbor_doc = if is_outgoing {
+            self.catalog
+                .get_document_by_id(&link.target_key)?
+                .or(self.catalog.get_document_by_path(&link.target_key)?)
+                .or(self
+                    .catalog
+                    .get_document_by_path(&format!("{}.md", link.target_key))?)
+                .or(self
+                    .catalog
+                    .get_document_by_path(&format!("wiki/{}.md", link.target_key))?)
+        } else {
+            self.catalog.get_document_by_id(&link.source_doc_id)?
+        };
+
+        if let Some(ref doc) = neighbor_doc {
+            if is_mcp_agent
+                && (doc.privacy == PrivacyLevel::LocalOnly
+                    || fence.is_local_only(&doc.rel_path)
+                    || doc.status == DocStatus::Proposed
+                    || doc.rel_path.to_ascii_lowercase().starts_with("proposed/")
+                    || is_forbidden_config_or_override_path(&doc.rel_path))
+            {
+                return Ok(None);
+            }
+            return Ok(Some(OutlineLinkItem {
+                edge_kind: link.edge_kind.clone(),
+                target_key: if is_outgoing {
+                    link.target_key.clone()
+                } else {
+                    doc.doc_id.clone()
+                },
+                target_path: Some(doc.rel_path.clone()),
+                target_title: Some(doc.title.clone()),
+                evidence_span: link.evidence_span.clone(),
+            }));
+        }
+
+        // Unresolved outgoing target: check raw target_key against live privacy fence fail-closed!
+        if is_outgoing {
+            let key_clean = link.target_key.trim();
+            if is_mcp_agent
+                && (fence.is_local_only(key_clean)
+                    || fence.is_local_only(&format!("{key_clean}.md"))
+                    || is_forbidden_config_or_override_path(key_clean)
+                    || key_clean.to_ascii_lowercase().starts_with("proposed/"))
+            {
+                return Ok(None);
+            }
+            return Ok(Some(OutlineLinkItem {
+                edge_kind: link.edge_kind.clone(),
+                target_key: link.target_key.clone(),
+                target_path: None,
+                target_title: None,
+                evidence_span: link.evidence_span.clone(),
+            }));
+        }
+
+        Ok(None)
+    }
+
+    fn extract_visual_page_payload(
+        &self,
+        norm_path: &str,
+        raw: &str,
+        page_num: usize,
+        is_mcp_agent: bool,
+    ) -> KbResult<serde_json::Value> {
+        let fence = self.current_privacy_fence();
+        let mut visuals: Vec<serde_json::Value> = Vec::new();
+        let mut in_fence = false;
+
+        for (idx, line) in raw.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                if !in_fence && trimmed.to_ascii_lowercase().starts_with("```mermaid") {
+                    visuals.push(serde_json::json!({
+                        "page_num": visuals.len() + 1,
+                        "kind": "mermaid_diagram",
+                        "line": idx + 1,
+                        "source_doc": norm_path,
+                    }));
+                }
+                in_fence = !in_fence;
+                continue;
+            }
+            if in_fence {
+                continue;
+            }
+            // Match standard Markdown image embeds `![alt](target)`
+            let mut scan = trimmed;
+            while let Some(pos) = scan.find("![") {
+                let after = &scan[pos + 2..];
+                if let Some((alt, rest)) = after.split_once("](")
+                    && let Some((dest, tail)) = rest.split_once(')')
+                {
+                    let dest_clean = dest.split_whitespace().next().unwrap_or("").trim();
+                    if !dest_clean.is_empty()
+                        && !dest_clean.starts_with("http://")
+                        && !dest_clean.starts_with("https://")
+                        && let Some(asset_norm) = resolve_relative_vault_link(norm_path, dest_clean)
+                    {
+                        let allowed = !is_mcp_agent
+                            || (validate_mcp_read_path(&asset_norm).is_ok()
+                                && !fence.is_local_only(&asset_norm));
+                        if allowed {
+                            visuals.push(serde_json::json!({
+                                "page_num": visuals.len() + 1,
+                                "kind": "image_asset",
+                                "alt": alt.trim(),
+                                "image_rel_path": asset_norm,
+                                "line": idx + 1,
+                                "source_doc": norm_path,
+                            }));
+                        }
+                    }
+                    scan = tail;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let selected = visuals.get(page_num.saturating_sub(1)).cloned();
+        Ok(serde_json::json!({
+            "source_doc": norm_path,
+            "requested_page": page_num,
+            "total_visual_pages": visuals.len(),
+            "page": selected,
+            "pages": visuals,
+        }))
     }
 
     pub fn get_job(&self, job_id: &str) -> Option<JobRecord> {
@@ -1578,10 +2540,89 @@ fn is_indexable_text_path(norm_path: &str) -> bool {
     is_markdown_path(norm_path) || norm_path.trim().to_ascii_lowercase().ends_with(".txt")
 }
 
+fn verify_raw_frontmatter_privacy(raw: &str, norm: &str, canon_rel: &str) -> KbResult<()> {
+    if (is_indexable_text_path(norm) || is_indexable_text_path(canon_rel))
+        && split_frontmatter(raw).0.is_some()
+    {
+        match parse_frontmatter(raw) {
+            Ok((fm, _)) if fm.effective_privacy() == PrivacyLevel::LocalOnly => {
+                return Err(KbError::PrivacyBlocked {
+                    reason: format!("document `{norm}` declares privacy: local_only"),
+                });
+            }
+            Ok(_) => {}
+            Err(_) => {
+                return Err(KbError::PrivacyBlocked {
+                    reason: format!(
+                        "cannot verify privacy frontmatter for `{norm}` (malformed or nested YAML); failing closed for MCP read"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn slice_heading_intact(raw: &str, h: &CatalogHeading) -> String {
+    if h.byte_end > h.byte_start
+        && h.byte_end <= raw.len()
+        && raw.is_char_boundary(h.byte_start)
+        && raw.is_char_boundary(h.byte_end)
+    {
+        let s = raw[h.byte_start..h.byte_end].trim_end();
+        if !s.is_empty() {
+            return s.to_string();
+        }
+    }
+    let all_lines: Vec<&str> = raw.lines().collect();
+    let s_idx = h.line_start.saturating_sub(1).min(all_lines.len());
+    let e_idx = h.line_end.min(all_lines.len()).max(s_idx);
+    all_lines[s_idx..e_idx].join("\n")
+}
+
+fn slice_lines_range(
+    raw: &str,
+    line_start: Option<usize>,
+    line_end: Option<usize>,
+) -> (String, usize, usize) {
+    let all_lines: Vec<&str> = raw.lines().collect();
+    let ls = line_start.unwrap_or(1).max(1);
+    let le = line_end
+        .unwrap_or_else(|| (ls + 79).min(all_lines.len().max(1)))
+        .min(all_lines.len().max(1));
+    let s_idx = ls.saturating_sub(1).min(all_lines.len());
+    let e_idx = le.min(all_lines.len());
+    let slice = if s_idx < e_idx {
+        all_lines[s_idx..e_idx].join("\n")
+    } else {
+        String::new()
+    };
+    (slice, ls, le)
+}
+
+fn slugify_heading_id(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = true;
+    for ch in raw.chars() {
+        let lc = ch.to_ascii_lowercase();
+        if lc.is_ascii_alphanumeric() {
+            out.push(lc);
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+
 fn parse_kb_target(target: &str) -> KbResult<(String, Option<ReadView>)> {
     let t = target.trim();
     if t == "kb://status" {
         return Ok(("_status".to_string(), None));
+    }
+    if t == HOT_CORE_URI {
+        return Ok(("_hot_core".to_string(), None));
     }
     if let Some(rest) = t.strip_prefix("kb://doc/") {
         let decoded = percent_decode_str(rest).decode_utf8_lossy().into_owned();
@@ -1650,6 +2691,8 @@ fn merge_write_req_into_content(
                 Some("active".into())
             }
         }),
+        authority_tier: req.authority_tier.clone().or(existing_fm.authority_tier),
+        superseded_by: req.superseded_by.clone().or(existing_fm.superseded_by),
         trust_tier: req
             .trust_tier
             .clone()
@@ -1666,6 +2709,17 @@ fn merge_write_req_into_content(
         valid_until: req.valid_until.clone().or(existing_fm.valid_until),
         supersedes: req.supersedes.clone().unwrap_or(existing_fm.supersedes),
         depends_on: req.depends_on.clone().unwrap_or(existing_fm.depends_on),
+        applies_to: req.applies_to.clone().unwrap_or(existing_fm.applies_to),
+        postmortem_of: req
+            .postmortem_of
+            .clone()
+            .unwrap_or(existing_fm.postmortem_of),
+        cites: req.cites.clone().unwrap_or(existing_fm.cites),
+        implements_policy: req
+            .implements_policy
+            .clone()
+            .unwrap_or(existing_fm.implements_policy),
+        contradicts: req.contradicts.clone().unwrap_or(existing_fm.contradicts),
         domain: req.domain.clone().or(existing_fm.domain),
         scope: req.scope.clone().or(existing_fm.scope),
         library: req.library.clone().or(existing_fm.library),
@@ -1673,7 +2727,6 @@ fn merge_write_req_into_content(
         source_url: effective_source_url,
         created: existing_fm.created.or_else(|| Some(today.clone())),
         updated: Some(today),
-        ..Default::default()
     };
     Ok((merged, body))
 }
@@ -1688,6 +2741,12 @@ fn flat_map_from_write_req(req: &WriteRequest) -> BTreeMap<String, FlatYamlValue
     }
     if let Some(v) = &req.status {
         m.insert("status".into(), FlatYamlValue::String(v.clone()));
+    }
+    if let Some(v) = &req.authority_tier {
+        m.insert("authority_tier".into(), FlatYamlValue::String(v.clone()));
+    }
+    if let Some(v) = &req.superseded_by {
+        m.insert("superseded_by".into(), FlatYamlValue::String(v.clone()));
     }
     if let Some(v) = &req.trust_tier {
         m.insert("trust_tier".into(), FlatYamlValue::String(v.clone()));
@@ -1712,6 +2771,21 @@ fn flat_map_from_write_req(req: &WriteRequest) -> BTreeMap<String, FlatYamlValue
     }
     if let Some(v) = &req.depends_on {
         m.insert("depends_on".into(), FlatYamlValue::List(v.clone()));
+    }
+    if let Some(v) = &req.applies_to {
+        m.insert("applies_to".into(), FlatYamlValue::List(v.clone()));
+    }
+    if let Some(v) = &req.postmortem_of {
+        m.insert("postmortem_of".into(), FlatYamlValue::List(v.clone()));
+    }
+    if let Some(v) = &req.cites {
+        m.insert("cites".into(), FlatYamlValue::List(v.clone()));
+    }
+    if let Some(v) = &req.implements_policy {
+        m.insert("implements_policy".into(), FlatYamlValue::List(v.clone()));
+    }
+    if let Some(v) = &req.contradicts {
+        m.insert("contradicts".into(), FlatYamlValue::List(v.clone()));
     }
     if let Some(v) = &req.domain {
         m.insert("domain".into(), FlatYamlValue::String(v.clone()));
@@ -1739,7 +2813,7 @@ fn flat_map_from_write_req(req: &WriteRequest) -> BTreeMap<String, FlatYamlValue
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use kb_core::{PolicyConfig, QueryMode};
+    use kb_core::{CragVerdict, PolicyConfig, QueryMode};
     use kb_models::{
         CandleEmbedBackend, CandleEmbedFactory, CandleQwen3Embedder, CandleRerankBackend,
         DeterministicHashEmbedder,
@@ -2231,9 +3305,7 @@ mod tests {
                 .kb_read(&ReadRequest {
                     target: "wiki/newly-secret.md".into(),
                     view: ReadView::Full,
-                    section: None,
-                    line_start: None,
-                    line_end: None,
+                    ..Default::default()
                 })
                 .unwrap_err()
                 .code(),
@@ -2664,8 +3736,7 @@ mod tests {
         let conflicts = engine
             .kb_admin(&AdminRequest {
                 action: "conflicts".into(),
-                job_id: None,
-                as_of: None,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2751,9 +3822,7 @@ mod tests {
             .kb_read(&ReadRequest {
                 target: "wiki/long-spec.md".into(),
                 view: ReadView::Full,
-                section: None,
-                line_start: None,
-                line_end: None,
+                ..Default::default()
             })
             .unwrap();
         let w_auto = engine
@@ -2764,23 +3833,7 @@ mod tests {
                     content: Some("Refreshed Phase 1 summary.".into()),
                     section: Some("kb:auto".into()),
                     if_match_hash: Some(r0.hash),
-                    unset_fields: vec![],
-                    title: None,
-                    doc_type: None,
-                    status: None,
-                    trust_tier: None,
-                    pinned: None,
-                    privacy: None,
-                    tags: None,
-                    valid_from: None,
-                    valid_until: None,
-                    supersedes: None,
-                    depends_on: None,
-                    domain: None,
-                    scope: None,
-                    library: None,
-                    version_range: None,
-                    source_url: None,
+                    ..Default::default()
                 },
                 true,
             )
@@ -2791,26 +3844,11 @@ mod tests {
                 &WriteRequest {
                     action: "set_frontmatter".into(),
                     path: "wiki/long-spec.md".into(),
-                    content: None,
-                    section: None,
                     if_match_hash: Some(w_auto.hash),
                     unset_fields: vec!["type".into()],
-                    title: None,
-                    doc_type: None,
-                    status: None,
-                    trust_tier: None,
-                    pinned: None,
-                    privacy: None,
                     tags: Some(vec!["verified".into()]),
-                    valid_from: None,
-                    valid_until: None,
-                    supersedes: None,
-                    depends_on: None,
                     domain: Some("billing".into()),
-                    scope: None,
-                    library: None,
-                    version_range: None,
-                    source_url: None,
+                    ..Default::default()
                 },
                 true,
             )
@@ -2829,25 +3867,9 @@ mod tests {
                     action: "stage_proposal".into(),
                     path: "adr-draft.md".into(),
                     content: Some("# Draft ADR\nPROPOSED_PROMOTE_CANARY_5566 content.\n".into()),
-                    section: None,
-                    if_match_hash: None,
-                    unset_fields: vec![],
                     title: Some("Draft ADR".into()),
                     doc_type: Some("adr".into()),
-                    status: None,
-                    trust_tier: None,
-                    pinned: None,
-                    privacy: None,
-                    tags: None,
-                    valid_from: None,
-                    valid_until: None,
-                    supersedes: None,
-                    depends_on: None,
-                    domain: None,
-                    scope: None,
-                    library: None,
-                    version_range: None,
-                    source_url: None,
+                    ..Default::default()
                 },
                 true,
             )
@@ -2947,5 +3969,388 @@ mod tests {
             .unwrap();
         assert_eq!(canonical_hits.hits.len(), 1);
         assert_eq!(canonical_hits.hits[0].path, "wiki/elevated-note.md");
+    }
+
+    // =========================================================================
+    // Test 9: Phase 2 4-Tier Progressive Disclosure, Bi-Temporal, CRAG & CAG
+    // =========================================================================
+    #[tokio::test]
+    async fn phase2_four_tier_progressive_disclosure_cag_bitemporal_and_propose() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = BrainEngine::init_vault(dir.path()).unwrap();
+        cfg.inference.tier_a.mrl_dim = 64;
+
+        std::fs::create_dir_all(dir.path().join("secrets")).unwrap();
+        std::fs::write(
+            dir.path().join("secrets/pinned-secret.md"),
+            "---\ntitle: Secret Pinned Policy\ntype: guideline\npinned: true\nstatus: active\n---\n# Secret Rule\nNEVER_LEAK_HOT_CORE_CANARY_8899\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("wiki/std-retry-policy.md"),
+            "---\ntitle: Standard Retry Policy\ntype: guideline\npinned: true\nstatus: active\ndomain: reliability\nlibrary: reqwest\nversion_range: \">=0.12.0, <1.0.0\"\n---\n# Retry Guardrails\nMUST NOT retry non-idempotent POST payment endpoints.\n\n## Circuit Breakers\nAlways enforce exponential backoff with jitter.\n\n```rust\nfn retry_budget() -> u32 { 3 }\n```\n\n| Endpoint | Retryable |\n|---|---|\n| GET | yes |\n| POST | no |\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("wiki/adr-089-idempotency.md"),
+            "---\ntitle: ADR-089 Idempotency Keys\ntype: adr\nstatus: active\ndomain: reliability\nlibrary: reqwest\nversion_range: \">=0.12.0, <1.0.0\"\nvalid_from: 2025-06-01\nsupersedes:\n  - \"[[adr-012-legacy-retry]]\"\ndepends_on:\n  - \"[[std-retry-policy]]\"\n---\n# Decision\nADR-089 enforces client-generated UUIDv7 idempotency keys for all payment retries.\n\n## Implementation\nSee [[std-retry-policy]] for backoff ceilings and ![Retry Flow](../assets/retry.png).\n\n```mermaid\ngraph LR\n  A-->B\n```\n\n### Small Child Section\nStore idempotency keys in Postgres for 24 hours.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("wiki/adr-012-legacy-retry.md"),
+            "---\ntitle: ADR-012 Legacy Retry Token\ntype: adr\nstatus: superseded\ndomain: reliability\nvalid_from: 2024-01-01\nvalid_until: 2025-06-01\n---\n# Legacy Decision\nADR-012 used blind stateless retries without idempotency keys for payment retries.\n",
+        )
+        .unwrap();
+
+        let engine = BrainEngine::open_async(cfg, true).await.unwrap();
+        let summary = engine.reindex_all().await.unwrap();
+        assert_eq!(summary.docs_indexed, 4);
+
+        // Tier 0: CAG Hot-Core Manifest is deterministic, live-privacy-filtered, and ETag-stable.
+        let hot1 = engine.compile_hot_core(CallerContext::McpAgent).unwrap();
+        let hot2 = engine.compile_hot_core(CallerContext::McpAgent).unwrap();
+        assert_eq!(hot1.etag, hot2.etag);
+        assert!(hot1.markdown.contains("Standard Retry Policy"));
+        assert!(hot1.markdown.contains("MUST NOT retry non-idempotent POST"));
+        assert!(!hot1.markdown.contains("NEVER_LEAK_HOT_CORE_CANARY_8899"));
+        assert!(!hot1.markdown.contains("secrets/pinned-secret.md"));
+        assert!(hot1.token_count <= crate::cag_compiler::DEFAULT_HOT_CORE_MAX_TOKENS);
+
+        // Tier 1: kb_search default excludes superseded ADR-012, keeps compact payload <= 1100 tok!
+        let s_default = engine
+            .kb_search(
+                &SearchRequest {
+                    query: "payment retries idempotency keys".into(),
+                    session_id: Some("sess-p2".into()),
+                    ..Default::default()
+                },
+                CallerContext::McpAgent,
+            )
+            .await
+            .unwrap();
+        let s_json = serde_json::to_string(&s_default).unwrap();
+        assert!(
+            estimate_tokens(&s_json) <= 1_100,
+            "kb_search compact payload exceeded 1,100 tokens: {}",
+            estimate_tokens(&s_json)
+        );
+        assert!(
+            s_default
+                .cards
+                .iter()
+                .all(|c| c.path != "wiki/adr-012-legacy-retry.md"),
+            "superseded doc leaked when include_deprecated=false: {:?}",
+            s_default.cards
+        );
+        assert!(
+            s_default
+                .cards
+                .iter()
+                .any(|c| c.path == "wiki/adr-089-idempotency.md")
+        );
+        assert!(matches!(
+            s_default.crag_verdict,
+            CragVerdict::High | CragVerdict::Medium
+        ));
+        assert!(s_default.cards.iter().all(|c| c.expanded_section.is_none()));
+
+        // Tier 1: expand_top=1 expands ONLY top card.
+        let s_exp = engine
+            .kb_search(
+                &SearchRequest {
+                    query: "ADR-089 idempotency keys".into(),
+                    expand_top: 1,
+                    ..Default::default()
+                },
+                CallerContext::McpAgent,
+            )
+            .await
+            .unwrap();
+        assert!(s_exp.cards[0].expanded_section.is_some());
+
+        // Tier 1: include_deprecated=true includes ADR-012 WITH explicit `[SUPERSEDED]` / `[DEPRECATED]` banner!
+        let s_dep = engine
+            .kb_search(
+                &SearchRequest {
+                    query: "blind stateless retries payment retries".into(),
+                    include_deprecated: true,
+                    ..Default::default()
+                },
+                CallerContext::McpAgent,
+            )
+            .await
+            .unwrap();
+        let legacy_card = s_dep
+            .cards
+            .iter()
+            .find(|c| c.path == "wiki/adr-012-legacy-retry.md")
+            .expect("include_deprecated=true must include superseded ADR-012");
+        assert!(
+            legacy_card.snippet.contains("[SUPERSEDED")
+                || legacy_card.snippet.contains("[DEPRECATED"),
+            "missing warning banner on superseded card: {}",
+            legacy_card.snippet
+        );
+
+        // Tier 1: historical as_of inside [2024-01-01, 2025-06-01) surfaces ADR-012 even with include_deprecated=false,
+        // while as_of == valid_until (2025-06-01) excludes it (half-open)!
+        let s_hist_in = engine
+            .kb_search(
+                &SearchRequest {
+                    query: "blind stateless retries".into(),
+                    as_of: Some("2024-09-15".into()),
+                    include_deprecated: false,
+                    ..Default::default()
+                },
+                CallerContext::McpAgent,
+            )
+            .await
+            .unwrap();
+        assert!(
+            s_hist_in
+                .cards
+                .iter()
+                .any(|c| c.path == "wiki/adr-012-legacy-retry.md"),
+            "historical as_of inside [valid_from, valid_until) must return ADR-012"
+        );
+        let s_hist_boundary = engine
+            .kb_search(
+                &SearchRequest {
+                    query: "blind stateless retries".into(),
+                    as_of: Some("2025-06-01".into()),
+                    include_deprecated: false,
+                    ..Default::default()
+                },
+                CallerContext::McpAgent,
+            )
+            .await
+            .unwrap();
+        assert!(
+            s_hist_boundary
+                .cards
+                .iter()
+                .all(|c| c.path != "wiki/adr-012-legacy-retry.md"),
+            "half-open valid_until boundary 2025-06-01 must exclude ADR-012"
+        );
+
+        // Tier 1: out-of-scope query emits Low/None + actionable crag_hint (abstention calibration!)
+        let s_oos = engine
+            .kb_search(
+                &SearchRequest {
+                    query: "sourdough fermentation hydration percentage baking recipe".into(),
+                    session_id: Some("sess-p2".into()),
+                    ..Default::default()
+                },
+                CallerContext::McpAgent,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(s_oos.crag_verdict, CragVerdict::Low | CragVerdict::None),
+            "out-of-scope query must emit Low/None, got {:?} with cards {:?}",
+            s_oos.crag_verdict,
+            s_oos.cards
+        );
+        assert!(s_oos.crag_hint.is_some());
+
+        // Tier 2: kb_outline returns full PageIndex heading tree + outgoing/incoming links.
+        let adr89_doc = engine
+            .catalog
+            .get_document_by_path("wiki/adr-089-idempotency.md")
+            .unwrap()
+            .unwrap();
+        let outline = engine
+            .kb_outline(
+                &OutlineRequest {
+                    target: adr89_doc.doc_id.clone(),
+                    session_id: Some("sess-p2".into()),
+                },
+                CallerContext::McpAgent,
+            )
+            .unwrap();
+        assert_eq!(outline.path, "wiki/adr-089-idempotency.md");
+        assert!(outline.headings.len() >= 3);
+        assert!(
+            outline
+                .outgoing_links
+                .iter()
+                .any(|l| l.target_path.as_deref() == Some("wiki/std-retry-policy.md"))
+        );
+
+        // Tier 3: kb_read section_id + include_parent expands small child to parent (<= 1500 tok),
+        // preserves intact fenced code blocks & tables, and supports visual_page!
+        let child_h = outline
+            .headings
+            .iter()
+            .find(|h| h.title.contains("Small Child Section"))
+            .expect("child heading present");
+        let read_parent = engine
+            .kb_read(&ReadRequest {
+                target: adr89_doc.doc_id.clone(),
+                view: ReadView::Snippet,
+                view_override: Some("section".into()),
+                section_id: Some(child_h.section_id.clone()),
+                include_parent: true,
+                session_id: Some("sess-p2".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(read_parent.expanded_to_parent, Some(true));
+        assert!(
+            read_parent
+                .content
+                .as_str()
+                .unwrap()
+                .contains("## Implementation")
+        );
+
+        // Verify include_parent does NOT expand when parent exceeds 1,500 tokens!
+        let large_filler = "distributed consensus quorum replication architecture protocol ".repeat(350);
+        std::fs::write(
+            dir.path().join("wiki/large-parent-spec.md"),
+            format!(
+                "---\ntitle: Large Parent Spec\ntype: spec\nstatus: active\n---\n# Big Parent\n{large_filler}\n\n## Compact Child\nExact child payload under large parent.\n"
+            ),
+        )
+        .unwrap();
+        engine.reindex_all().await.unwrap();
+        let big_outline = engine
+            .kb_outline(
+                &OutlineRequest {
+                    target: "wiki/large-parent-spec.md".into(),
+                    session_id: Some("sess-p2".into()),
+                },
+                CallerContext::McpAgent,
+            )
+            .unwrap();
+        let compact_child = big_outline
+            .headings
+            .iter()
+            .find(|h| h.title.contains("Compact Child"))
+            .expect("compact child heading present");
+        let read_no_expand = engine
+            .kb_read(&ReadRequest {
+                target: "wiki/large-parent-spec.md".into(),
+                view: ReadView::Section,
+                section_id: Some(compact_child.section_id.clone()),
+                include_parent: true,
+                session_id: Some("sess-p2".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(read_no_expand.expanded_to_parent, Some(false));
+        assert!(
+            read_no_expand
+                .content
+                .as_str()
+                .unwrap()
+                .contains("Exact child payload under large parent.")
+        );
+        assert!(
+            !read_no_expand
+                .content
+                .as_str()
+                .unwrap()
+                .contains("# Big Parent")
+        );
+
+        let read_visual = engine
+            .kb_read(&ReadRequest {
+                target: "wiki/adr-089-idempotency.md".into(),
+                view_override: Some("visual_page".into()),
+                page_num: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(read_visual.view, "visual_page");
+        assert!(read_visual.content["total_visual_pages"].as_u64().unwrap() >= 2);
+
+        // Tier 4: kb_traverse walks deterministic typed links by doc_id and live-filters privacy.
+        let trav = engine
+            .kb_traverse_with_session(
+                &TraverseRequest {
+                    seed_ids: vec![adr89_doc.doc_id.clone()],
+                    direction: "out".into(),
+                    edge_types: vec!["depends_on".into(), "wikilink".into()],
+                    hops: 1,
+                    as_of: None,
+                },
+                CallerContext::McpAgent,
+                Some("sess-p2"),
+            )
+            .unwrap();
+        assert!(
+            trav.nodes
+                .iter()
+                .any(|n| n.path.as_deref() == Some("wiki/std-retry-policy.md"))
+        );
+
+        // Write-Back: kb_propose(action="propose_supersession") + Phase 2 flat YAML fields.
+        let prop = engine
+            .kb_propose_with_session(
+                &ProposeRequest {
+                    action: "propose_supersession".into(),
+                    path: "adr-099-retry-v2.md".into(),
+                    title: Some("ADR-099 Retry v2".into()),
+                    content: Some("# Proposal\nReplace ADR-089 with adaptive token buckets.\n".into()),
+                    supersedes: Some(vec!["[[adr-089-idempotency]]".into()]),
+                    authority_tier: Some("decision_record".into()),
+                    postmortem_of: Some(vec!["[[inc-2026-04]]".into()]),
+                    cites: Some(vec!["[[std-retry-policy]]".into()]),
+                    implements_policy: Some(vec!["[[sec-001]]".into()]),
+                    applies_to: Some(vec!["crates/kb-engine/**".into()]),
+                    ..Default::default()
+                },
+                true,
+                Some("sess-p2"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prop.path, "proposed/adr-099-retry-v2.md");
+        let prop_disk =
+            std::fs::read_to_string(dir.path().join("proposed/adr-099-retry-v2.md")).unwrap();
+        assert!(prop_disk.contains("authority_tier: decision_record"));
+        assert!(prop_disk.contains("postmortem_of:"));
+        assert!(prop_disk.contains("implements_policy:"));
+        assert!(prop_disk.contains("applies_to:"));
+
+        // Admin: doc_gaps & eval_summary reflect recorded mcp_trajectories across all 5 tools!
+        let gaps = engine
+            .kb_admin(&AdminRequest {
+                action: "doc_gaps".into(),
+                window_days: Some(30),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(gaps["total_searches"].as_u64().unwrap() >= 2);
+        assert!(gaps["total_opens"].as_u64().unwrap() >= 2);
+        assert!(gaps["total_weak_or_zero_hit_queries"].as_u64().unwrap() >= 1);
+
+        let eval_sum = engine
+            .kb_admin(&AdminRequest {
+                action: "eval_summary".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(eval_sum["catalog_stats"].is_object());
+        assert!(eval_sum["telemetry_summary"]["total_searches_30d"].as_u64().unwrap() >= 2);
+
+        let events = engine.catalog.list_recent_trajectories(50).unwrap();
+        let tool_names: std::collections::HashSet<&str> =
+            events.iter().map(|e| e.tool_name.as_str()).collect();
+        for expected in [
+            "kb_search",
+            "kb_outline",
+            "kb_read",
+            "kb_traverse",
+            "kb_propose",
+        ] {
+            assert!(
+                tool_names.contains(expected),
+                "missing trajectory record for `{expected}`, saw {tool_names:?}"
+            );
+        }
     }
 }

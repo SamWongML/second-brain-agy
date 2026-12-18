@@ -14,7 +14,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use kb_core::{CallerContext, KbConfig, KbError, KbResult};
-use kb_engine::{AdminRequest, BrainEngine, JobRecord, JobState, QueryRequest, ReadRequest};
+use kb_engine::{
+    AdminRequest, BrainEngine, JobRecord, JobState, OutlineRequest, QueryRequest, ReadRequest,
+    SearchRequest, TraverseRequest,
+};
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CancelTaskParams, DetailedTask,
     DiscoverResult, GetTaskParams, GetTaskResult, Implementation, InitializeRequestParams,
@@ -51,9 +54,9 @@ pub const PROTOCOL_2025_11_25: &str = "2025-11-25";
 /// Second Brain MCP Server implementing official [`rmcp::ServerHandler`].
 ///
 /// - Advertises `tools`, `resources`, and SEP-2663 `io.modelcontextprotocol/tasks` capabilities.
-/// - Validates all 6 tool schemas at construction via [`crate::schema_flat`] (**0 union keywords**).
-/// - Strictly enforces `CallerContext::McpAgent` on `kb_query` and `is_mcp_agent = true` on
-///   `kb_write` / `kb_ingest` / `kb_read` / `resources/read`.
+/// - Validates all 7 Phase 2 tool schemas at construction via [`crate::schema_flat`] (**0 union keywords**).
+/// - Strictly enforces `CallerContext::McpAgent` on `kb_search`/`kb_outline`/`kb_traverse` and
+///   `is_mcp_agent = true` on `kb_propose` / `kb_ingest` / `kb_read` / `resources/read`.
 #[derive(Clone)]
 pub struct KbMcpServer {
     engine: Arc<BrainEngine>,
@@ -61,7 +64,7 @@ pub struct KbMcpServer {
 }
 
 impl KbMcpServer {
-    /// Construct a [`KbMcpServer`], building and asserting union-free schemas for all 6 MCP tools.
+    /// Construct a [`KbMcpServer`], building and asserting union-free schemas for all 7 MCP tools.
     pub fn try_new(engine: Arc<BrainEngine>) -> KbResult<Self> {
         let tools = build_mcp_tools()?;
         Ok(Self {
@@ -105,7 +108,7 @@ impl ServerHandler for KbMcpServer {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "Second Brain KB: use kb_query for <=2-hop hybrid+PPR retrieval, kb_read for kb:// URIs + BLAKE3 CAS hashes, kb_graph for frontier expansion, kb_write for CAS-guarded edits, kb_ingest for external/local sources, and kb_admin for health/spend/reindex.",
+                "Second Brain KB (4-Tier Progressive Disclosure): read kb://standards/hot-core for Tier-0 pinned invariants & KB TOC, use kb_search for Tier-1 compact decision cards (<=1,100 tokens), kb_outline for Tier-2 PageIndex heading trees & links, kb_read for Tier-3 exact intact sections/visual pages + BLAKE3 CAS hashes, kb_traverse for Tier-4 typed link walks, kb_propose for CAS-guarded edits/proposals, kb_ingest for external/local sources, and kb_admin for health/spend/doc_gaps/eval_summary/reindex.",
             )
     }
 
@@ -158,7 +161,8 @@ impl ServerHandler for KbMcpServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        dispatch_tool_call(&self.engine, request, context.ct).await
+        let session_id = extract_session_id(&context);
+        dispatch_tool_call(&self.engine, request, context.ct, &session_id).await
     }
 
     async fn list_resources(
@@ -212,6 +216,30 @@ impl ServerHandler for KbMcpServer {
         };
         Ok(())
     }
+}
+
+fn extract_session_id(context: &RequestContext<RoleServer>) -> String {
+    if let Some(parts) = context.extensions.get::<http::request::Parts>()
+        && let Some(sid) = parts
+            .headers
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return sid.to_string();
+    }
+    if let Some(sid) = context
+        .meta
+        .get("sessionId")
+        .or_else(|| context.meta.get("session_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return sid.to_string();
+    }
+    "default".to_string()
 }
 
 fn job_record_to_detailed_task(rec: &JobRecord) -> DetailedTask {
@@ -289,8 +317,16 @@ pub struct HealthEndpointResponse {
 #[serde(tag = "command", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum DaemonProxyRequest {
-    Query(QueryRequest),
+    Search(SearchRequest),
+    Outline(OutlineRequest),
     Read(ReadRequest),
+    Traverse(TraverseRequest),
+    HotCore,
+    Gaps {
+        #[serde(default)]
+        window_days: Option<u32>,
+    },
+    Query(QueryRequest),
     Status,
     Spend,
     Conflicts {
@@ -382,21 +418,47 @@ async fn daemon_proxy_handler(
     }
 
     let outcome: KbResult<Value> = match req {
+        DaemonProxyRequest::Search(s) => state
+            .engine
+            .kb_search(&s, CallerContext::LocalCli)
+            .await
+            .and_then(|r| serde_json::to_value(r).map_err(|e| KbError::Internal(e.to_string()))),
+        DaemonProxyRequest::Outline(o) => state
+            .engine
+            .kb_outline(&o, CallerContext::LocalCli)
+            .and_then(|r| serde_json::to_value(r).map_err(|e| KbError::Internal(e.to_string()))),
+        DaemonProxyRequest::Read(r) => state.engine.kb_read_local(&r).and_then(|resp| {
+            serde_json::to_value(resp).map_err(|e| KbError::Internal(e.to_string()))
+        }),
+        DaemonProxyRequest::Traverse(t) => state
+            .engine
+            .kb_traverse(&t, CallerContext::LocalCli)
+            .and_then(|r| serde_json::to_value(r).map_err(|e| KbError::Internal(e.to_string()))),
+        DaemonProxyRequest::HotCore => state
+            .engine
+            .compile_hot_core(CallerContext::LocalCli)
+            .and_then(|r| serde_json::to_value(r).map_err(|e| KbError::Internal(e.to_string()))),
+        DaemonProxyRequest::Gaps { window_days } => {
+            state
+                .engine
+                .kb_admin(&AdminRequest {
+                    action: "doc_gaps".to_string(),
+                    window_days,
+                    ..Default::default()
+                })
+                .await
+        }
         DaemonProxyRequest::Query(q) => state
             .engine
             .kb_query(&q, CallerContext::LocalCli)
             .await
             .and_then(|r| serde_json::to_value(r).map_err(|e| KbError::Internal(e.to_string()))),
-        DaemonProxyRequest::Read(r) => state.engine.kb_read_local(&r).and_then(|resp| {
-            serde_json::to_value(resp).map_err(|e| KbError::Internal(e.to_string()))
-        }),
         DaemonProxyRequest::Status => {
             state
                 .engine
                 .kb_admin(&AdminRequest {
                     action: "status".to_string(),
-                    job_id: None,
-                    as_of: None,
+                    ..Default::default()
                 })
                 .await
         }
@@ -405,8 +467,7 @@ async fn daemon_proxy_handler(
                 .engine
                 .kb_admin(&AdminRequest {
                     action: "spend".to_string(),
-                    job_id: None,
-                    as_of: None,
+                    ..Default::default()
                 })
                 .await
         }
@@ -415,8 +476,8 @@ async fn daemon_proxy_handler(
                 .engine
                 .kb_admin(&AdminRequest {
                     action: "conflicts".to_string(),
-                    job_id: None,
                     as_of,
+                    ..Default::default()
                 })
                 .await
         }
@@ -547,7 +608,7 @@ pub fn build_http_router(
     config: &HttpServerConfig,
     daemon_token: Arc<String>,
 ) -> KbResult<Router> {
-    // Validate and pre-build all 6 union-free tool schemas at router construction!
+    // Validate and pre-build all 7 union-free tool schemas at router construction!
     let base_server = KbMcpServer::try_new(engine.clone())?;
 
     let mut rmcp_cfg = StreamableHttpServerConfig::default()

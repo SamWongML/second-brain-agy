@@ -1,29 +1,56 @@
 //! MCP `kb://` resource handlers with fail-closed percent-encoding traversal & `local_only` privacy guards.
 //!
 //! Supported URIs:
+//! - `kb://standards/hot-core` — Tier-0 prompt-cacheable CAG Hot-Core manifest (with BLAKE3 ETag `_meta`)
 //! - `kb://status` — daemon health, index stats, and graph counts
 //! - `kb://doc/{path}` — full vault Markdown document + BLAKE3 CAS hash
-//! - `kb://toc/{path}` — PageIndex L1 heading outline
-//! - `kb://outline/{path}` — PageIndex L1 heading outline (v2 canonical alias)
+//! - `kb://outline/{path}` — Tier-2 PageIndex heading tree, metadata, and typed link summary
+//! - `kb://toc/{path}` — PageIndex L1 heading outline (legacy alias)
 //! - `kb://links/{path}` — 1-hop typed link neighborhood (wikilinks, supersedes, depends_on, claims)
 //! - `kb://claims/{path}` — extracted & canonical graph claims for a document
 
-use kb_core::{KbError, KbResult, ReadView, normalize_vault_path, validate_mcp_read_path};
-use kb_engine::{BrainEngine, GraphRequest, ReadRequest, ReadResponse};
+use kb_core::{
+    CallerContext, KbError, KbResult, ReadView, normalize_vault_path, validate_mcp_read_path,
+};
+use kb_engine::{
+    BrainEngine, HOT_CORE_URI, OutlineRequest, ReadRequest, ReadResponse, TraverseRequest,
+};
 use percent_encoding::percent_decode_str;
 use rmcp::ErrorData;
 use rmcp::model::{
-    CacheScope, ErrorCode, ListResourceTemplatesResult, ListResourcesResult, ReadResourceResult,
-    Resource, ResourceContents, ResourceTemplate, ResultType,
+    CacheScope, ErrorCode, JsonObject, ListResourceTemplatesResult, ListResourcesResult,
+    MetaObject, ReadResourceResult, Resource, ResourceContents, ResourceTemplate, ResultType,
 };
 use serde_json::{Value, json};
 
-/// List concrete MCP-visible vault resources (`kb://status` + non-`local_only`, non-`proposed/` docs).
+/// List concrete MCP-visible vault resources (`kb://standards/hot-core`, `kb://status`, and
+/// non-`local_only`, non-`proposed/` docs).
 pub fn list_resources(engine: &BrainEngine) -> Result<ListResourcesResult, ErrorData> {
     let items = engine.list_resources().map_err(kb_error_to_mcp_error)?;
+    let hot_core_meta = engine.compile_hot_core(CallerContext::McpAgent).ok().map(|hot| {
+        let mut map = JsonObject::new();
+        map.insert("etag".to_string(), json!(hot.etag));
+        map.insert("token_count".to_string(), json!(hot.token_count));
+        map.insert("max_tokens".to_string(), json!(hot.max_tokens));
+        map.insert("truncated".to_string(), json!(hot.truncated));
+        map.insert("included_docs".to_string(), json!(hot.included_docs));
+        MetaObject(map)
+    });
+
     let resources = items
         .into_iter()
-        .map(|(uri, name, mime)| Resource::new(uri, name).with_mime_type(mime))
+        .map(|(uri, name, mime)| {
+            let mut r = Resource::new(uri.clone(), name).with_mime_type(mime);
+            if uri == HOT_CORE_URI {
+                r = r.with_description(
+                    "Tier-0 prompt-cacheable CAG manifest of pinned/canonical org invariants and KB Table of Contents (stable BLAKE3 ETag in _meta)",
+                );
+                if let Some(ref meta) = hot_core_meta {
+                    r = r.with_meta(meta.clone());
+                }
+            }
+            r
+        })
         .collect();
     Ok(ListResourcesResult {
         result_type: Some(ResultType::COMPLETE),
@@ -41,11 +68,13 @@ pub fn list_resource_templates(engine: &BrainEngine) -> ListResourceTemplatesRes
         ResourceTemplate::new("kb://doc/{path}", "Vault Document")
             .with_description("Read full Markdown content and BLAKE3 CAS hash")
             .with_mime_type("text/markdown"),
-        ResourceTemplate::new("kb://toc/{path}", "Document L1 Outline (Legacy Alias)")
-            .with_description("Read PageIndex L1 heading outline for a document")
-            .with_mime_type("application/json"),
         ResourceTemplate::new("kb://outline/{path}", "Document PageIndex Outline")
-            .with_description("Read PageIndex L1 heading tree and line ranges for a document")
+            .with_description(
+                "Read Tier-2 PageIndex heading tree, frontmatter metadata, and incoming/outgoing typed link summary",
+            )
+            .with_mime_type("application/json"),
+        ResourceTemplate::new("kb://toc/{path}", "Document L1 Outline (Legacy Alias)")
+            .with_description("Read PageIndex L1 heading outline for a document (legacy alias)")
             .with_mime_type("application/json"),
         ResourceTemplate::new("kb://links/{path}", "Document Typed Link Graph")
             .with_description(
@@ -141,23 +170,25 @@ pub fn read_document_links_mcp(engine: &BrainEngine, norm_path: &str) -> KbResul
     let meta_read = engine.kb_read(&ReadRequest {
         target: format!("kb://doc/{norm_path}"),
         view: ReadView::Frontmatter,
-        section: None,
-        line_start: None,
-        line_end: None,
+        ..Default::default()
     })?;
 
-    let graph = engine.kb_graph(&GraphRequest {
-        seed_ids: vec![format!("doc:{}", meta_read.path)],
-        direction: "both".to_string(),
-        edge_types: Vec::new(),
-        hops: 1,
-        as_of: None,
-    })?;
+    let graph = engine.kb_traverse(
+        &TraverseRequest {
+            seed_ids: vec![format!("doc:{}", meta_read.path)],
+            direction: "both".to_string(),
+            edge_types: Vec::new(),
+            hops: 1,
+            as_of: None,
+        },
+        CallerContext::McpAgent,
+    )?;
 
     let content = serde_json::to_value(&graph)
         .map_err(|e| KbError::Internal(format!("failed to serialize link graph: {e}")))?;
 
     Ok(ReadResponse {
+        doc_id: meta_read.doc_id,
         path: meta_read.path.clone(),
         uri: format!("kb://links/{}", meta_read.path),
         view: "links".to_string(),
@@ -165,6 +196,10 @@ pub fn read_document_links_mcp(engine: &BrainEngine, norm_path: &str) -> KbResul
         content,
         line_start: None,
         line_end: None,
+        section_id: None,
+        breadcrumb: None,
+        expanded_to_parent: None,
+        token_count: None,
     })
 }
 
@@ -178,28 +213,60 @@ pub fn read_resource(engine: &BrainEngine, uri: &str) -> Result<ReadResourceResu
         ));
     }
 
+    if trimmed == HOT_CORE_URI {
+        let hot = engine
+            .compile_hot_core(CallerContext::McpAgent)
+            .map_err(kb_error_to_mcp_error)?;
+        let mut meta = JsonObject::new();
+        meta.insert("etag".to_string(), json!(hot.etag));
+        meta.insert("token_count".to_string(), json!(hot.token_count));
+        meta.insert("max_tokens".to_string(), json!(hot.max_tokens));
+        meta.insert("truncated".to_string(), json!(hot.truncated));
+        meta.insert("included_docs".to_string(), json!(hot.included_docs));
+        meta.insert(
+            "taxonomy".to_string(),
+            serde_json::to_value(&hot.taxonomy).unwrap_or(Value::Null),
+        );
+        let content = ResourceContents::text(hot.markdown, HOT_CORE_URI)
+            .with_mime_type("text/markdown")
+            .with_meta(MetaObject(meta));
+        return Ok(ReadResourceResult::new(vec![content])
+            .with_ttl_ms(engine.config.server.resource_ttl_ms)
+            .with_cache_scope(CacheScope::Private));
+    }
+
     let resp = read_kb_uri_mcp(engine, trimmed).map_err(kb_error_to_mcp_error)?;
+    let mut meta = JsonObject::new();
+    meta.insert("etag".to_string(), json!(resp.hash));
     let text = serde_json::to_string(&resp).map_err(|e| {
         ErrorData::internal_error(format!("failed to serialize resource payload: {e}"), None)
     })?;
 
-    let content = ResourceContents::text(text, trimmed).with_mime_type("application/json");
+    let content = ResourceContents::text(text, trimmed)
+        .with_mime_type("application/json")
+        .with_meta(MetaObject(meta));
     Ok(ReadResourceResult::new(vec![content])
         .with_ttl_ms(engine.config.server.resource_ttl_ms)
         .with_cache_scope(CacheScope::Private))
 }
 
-/// Resolve any supported `kb://` URI (`status`, `doc`, `toc`, `outline`, `links`, `claims`)
-/// under fail-closed MCP read rules. Shared by `resources/read` and `kb_read`.
+/// Resolve any supported `kb://` URI (`standards/hot-core`, `status`, `doc`, `outline`, `toc`,
+/// `links`, `claims`) under fail-closed MCP read rules. Shared by `resources/read` and `kb_read`.
 pub fn read_kb_uri_mcp(engine: &BrainEngine, uri: &str) -> KbResult<ReadResponse> {
     let trimmed = uri.trim();
+    if trimmed == HOT_CORE_URI {
+        return engine.kb_read(&ReadRequest {
+            target: HOT_CORE_URI.to_string(),
+            view: ReadView::Full,
+            ..Default::default()
+        });
+    }
+
     if trimmed == "kb://status" {
         return engine.kb_read(&ReadRequest {
             target: "kb://status".to_string(),
             view: ReadView::Full,
-            section: None,
-            line_start: None,
-            line_end: None,
+            ..Default::default()
         });
     }
 
@@ -208,9 +275,7 @@ pub fn read_kb_uri_mcp(engine: &BrainEngine, uri: &str) -> KbResult<ReadResponse
         return engine.kb_read(&ReadRequest {
             target: format!("kb://doc/{norm}"),
             view: ReadView::Full,
-            section: None,
-            line_start: None,
-            line_end: None,
+            ..Default::default()
         });
     }
 
@@ -219,24 +284,35 @@ pub fn read_kb_uri_mcp(engine: &BrainEngine, uri: &str) -> KbResult<ReadResponse
         return engine.kb_read(&ReadRequest {
             target: format!("kb://toc/{norm}"),
             view: ReadView::Toc,
-            section: None,
-            line_start: None,
-            line_end: None,
+            ..Default::default()
         });
     }
 
     if let Some(tail) = trimmed.strip_prefix("kb://outline/") {
         let norm = decode_and_validate_mcp_resource_path(engine, tail)?;
-        let mut resp = engine.kb_read(&ReadRequest {
-            target: format!("kb://toc/{norm}"),
-            view: ReadView::Toc,
-            section: None,
+        let outline = engine.kb_outline(
+            &OutlineRequest {
+                target: norm.clone(),
+                session_id: None,
+            },
+            CallerContext::McpAgent,
+        )?;
+        let content = serde_json::to_value(&outline)
+            .map_err(|e| KbError::Internal(format!("failed to serialize outline: {e}")))?;
+        return Ok(ReadResponse {
+            doc_id: Some(outline.doc_id),
+            path: outline.path.clone(),
+            uri: format!("kb://outline/{}", outline.path),
+            view: "outline".to_string(),
+            hash: outline.blake3_hash,
+            content,
             line_start: None,
             line_end: None,
-        })?;
-        resp.uri = format!("kb://outline/{}", resp.path);
-        resp.view = "outline".to_string();
-        return Ok(resp);
+            section_id: None,
+            breadcrumb: None,
+            expanded_to_parent: None,
+            token_count: Some(outline.token_count),
+        });
     }
 
     if let Some(tail) = trimmed.strip_prefix("kb://links/") {
@@ -249,9 +325,7 @@ pub fn read_kb_uri_mcp(engine: &BrainEngine, uri: &str) -> KbResult<ReadResponse
         return engine.kb_read(&ReadRequest {
             target: format!("kb://claims/{norm}"),
             view: ReadView::Claims,
-            section: None,
-            line_start: None,
-            line_end: None,
+            ..Default::default()
         });
     }
 

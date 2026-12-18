@@ -14,8 +14,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use kb_core::ReadView;
-use kb_engine::{BrainEngine, QueryRequest, ReadRequest};
+use kb_core::{ReadView, estimate_tokens};
+use kb_engine::{
+    BrainEngine, HOT_CORE_URI, OutlineRequest, QueryRequest, ReadRequest, SearchRequest,
+    TraverseRequest,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -151,9 +154,9 @@ fn parse_json_or_sse(headers: &reqwest::header::HeaderMap, body: &str) -> Value 
 
 #[tokio::test]
 async fn test_1_union_free_schema_gate_unit_and_live_http() {
-    // 1a. Unit check across all 6 tool definitions
+    // 1a. Unit check across all 7 Phase 2 tool definitions
     let unit_tools = all_tool_definitions();
-    assert_eq!(unit_tools.len(), 6);
+    assert_eq!(unit_tools.len(), 7);
     let names: Vec<&str> = unit_tools
         .iter()
         .map(|t| t["name"].as_str().unwrap())
@@ -161,10 +164,11 @@ async fn test_1_union_free_schema_gate_unit_and_live_http() {
     assert_eq!(
         names,
         vec![
-            "kb_query",
+            "kb_search",
+            "kb_outline",
             "kb_read",
-            "kb_graph",
-            "kb_write",
+            "kb_traverse",
+            "kb_propose",
             "kb_ingest",
             "kb_admin"
         ]
@@ -182,7 +186,7 @@ async fn test_1_union_free_schema_gate_unit_and_live_http() {
         assert!(tool["inputSchema"].get("definitions").is_none());
     }
 
-    // Verify zero removed code-intel tokens & presence of taxonomy + Phase 1 params
+    // Verify zero removed code-intel tokens & presence of Phase 2 4-tier params
     let serialized = serde_json::to_string(&unit_tools).unwrap();
     for removed in ["lsp_hints", "repo_snapshot", "\"repo\""] {
         assert!(
@@ -190,39 +194,45 @@ async fn test_1_union_free_schema_gate_unit_and_live_http() {
             "removed code-intel token `{removed}` must not exist in MCP schemas"
         );
     }
-    let kb_query_props = unit_tools[0]["inputSchema"]["properties"]
+    let kb_search_props = unit_tools[0]["inputSchema"]["properties"]
         .as_object()
         .unwrap();
     for field in [
         "query",
+        "subqueries",
         "domain",
         "scope",
         "library",
         "version_range",
         "version",
-        "expand_top",
-        "authority_min",
         "doc_types",
+        "authority_min",
+        "tags",
+        "as_of",
         "include_deprecated",
+        "include_proposed",
+        "include_visual",
+        "limit",
+        "expand_top",
     ] {
         assert!(
-            kb_query_props.contains_key(field),
-            "kb_query missing expected property `{field}`"
+            kb_search_props.contains_key(field),
+            "kb_search missing expected property `{field}`"
         );
     }
     assert!(
-        kb_query_props["include_deprecated"]["description"]
+        kb_search_props["include_deprecated"]["description"]
             .as_str()
             .unwrap_or_default()
             .contains("default false"),
         "include_deprecated schema description must document default false: {:?}",
-        kb_query_props["include_deprecated"]
+        kb_search_props["include_deprecated"]
     );
 
     // 1b. Live HTTP `tools/list` check over `rmcp 3.13.0` Streamable HTTP
     let fx = setup_live_fixture().await;
     let mcp_server = KbMcpServer::try_new(fx.engine.clone()).unwrap();
-    assert_eq!(mcp_server.tools().len(), 6);
+    assert_eq!(mcp_server.tools().len(), 7);
 
     let (status, _headers, body) = post_mcp_2026(
         &fx.client,
@@ -244,7 +254,7 @@ async fn test_1_union_free_schema_gate_unit_and_live_http() {
     );
 
     let live_tools = body["result"]["tools"].as_array().unwrap();
-    assert_eq!(live_tools.len(), 6);
+    assert_eq!(live_tools.len(), 7);
     for tool in live_tools {
         let schema = &tool["inputSchema"];
         let violations = find_forbidden_schema_keywords(schema);
@@ -304,22 +314,21 @@ async fn test_2_streamable_http_accept_negotiation_and_dual_era_flows() {
             .is_object()
     );
 
-    // Verify `expand_top: 0` compacts L2 content on live `kb_query`
+    // Verify `expand_top: 0` returns compact cards (<= 1,100 tokens, no expanded_section) on live `kb_search`
     let (q_status, _, q_body) = post_mcp_2026(
         &fx.client,
         &url,
         "tools/call",
-        Some("kb_query"),
+        Some("kb_search"),
         json!({
             "jsonrpc": "2.0",
             "id": 11,
             "method": "tools/call",
             "params": {
                 "_meta": meta_2026(false),
-                "name": "kb_query",
+                "name": "kb_search",
                 "arguments": {
                     "query": "MCP_PUBLIC_MARKER_003",
-                    "mode": "lexical",
                     "expand_top": 0
                 }
             }
@@ -329,30 +338,34 @@ async fn test_2_streamable_http_accept_negotiation_and_dual_era_flows() {
     assert_eq!(
         q_status,
         reqwest::StatusCode::OK,
-        "kb_query failed: {q_body}"
+        "kb_search failed: {q_body}"
     );
     assert_eq!(q_body["result"]["isError"], false);
-    let q_inner: Value =
-        serde_json::from_str(q_body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    let hits = q_inner["hits"].as_array().unwrap();
-    assert!(!hits.is_empty());
-    assert_eq!(hits[0]["path"], "wiki/public-note.md");
-    assert_eq!(hits[0]["disclosure_level"], "L0");
-    assert_eq!(hits[0]["content"], "");
+    let q_text = q_body["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        estimate_tokens(q_text) <= 1_100,
+        "compact kb_search exceeded 1,100 tokens: {}",
+        estimate_tokens(q_text)
+    );
+    let q_inner: Value = serde_json::from_str(q_text).unwrap();
+    let cards = q_inner["cards"].as_array().unwrap();
+    assert!(!cards.is_empty());
+    assert_eq!(cards[0]["path"], "wiki/public-note.md");
+    assert!(cards[0].get("expanded_section").is_none());
 
-    // Verify `kb_write` on `pinned: true` fails closed with POLICY_PINNED_NOTE
+    // Verify `kb_propose` on `pinned: true` fails closed with POLICY_PINNED_NOTE
     let (w_status, _, w_body) = post_mcp_2026(
         &fx.client,
         &url,
         "tools/call",
-        Some("kb_write"),
+        Some("kb_propose"),
         json!({
             "jsonrpc": "2.0",
             "id": 12,
             "method": "tools/call",
             "params": {
                 "_meta": meta_2026(false),
-                "name": "kb_write",
+                "name": "kb_propose",
                 "arguments": {
                     "action": "append",
                     "path": "wiki/public-note.md",
@@ -437,7 +450,7 @@ async fn test_2_streamable_http_accept_negotiation_and_dual_era_flows() {
         .unwrap();
     assert_eq!(notif_resp.status(), reqwest::StatusCode::ACCEPTED);
 
-    // Follow-up `tools/list` on legacy session succeeds & returns 6 union-free tools
+    // Follow-up `tools/list` on legacy session succeeds & returns 7 union-free tools
     let list_resp = fx
         .client
         .post(&url)
@@ -458,7 +471,7 @@ async fn test_2_streamable_http_accept_negotiation_and_dual_era_flows() {
     let list_headers = list_resp.headers().clone();
     let list_text = list_resp.text().await.unwrap();
     let list_val = parse_json_or_sse(&list_headers, &list_text);
-    assert_eq!(list_val["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(list_val["result"]["tools"].as_array().unwrap().len(), 7);
 
     // Terminate legacy session via DELETE /mcp
     let del_resp = fx
@@ -631,7 +644,7 @@ async fn test_4_mcp_privacy_closure_over_rmcp_http() {
     let fx = setup_live_fixture().await;
     let url = fx.server.mcp_url();
 
-    // 4a. `kb_query` targeting secrets/** canary (even with `local_only: true`!) MUST return 0 secret hits
+    // 4a. `kb_search` targeting secrets/** canary MUST return 0 secret hits
     for canary in [
         "MCP_FORBIDDEN_SECRET_CANARY_001",
         "FRONTMATTER_LOCAL_ONLY_CANARY_002",
@@ -640,18 +653,16 @@ async fn test_4_mcp_privacy_closure_over_rmcp_http() {
             &fx.client,
             &url,
             "tools/call",
-            Some("kb_query"),
+            Some("kb_search"),
             json!({
                 "jsonrpc": "2.0",
                 "id": 40,
                 "method": "tools/call",
                 "params": {
                     "_meta": meta_2026(false),
-                    "name": "kb_query",
+                    "name": "kb_search",
                     "arguments": {
-                        "query": canary,
-                        "mode": "lexical",
-                        "local_only": true
+                        "query": canary
                     }
                 }
             }),
@@ -661,7 +672,7 @@ async fn test_4_mcp_privacy_closure_over_rmcp_http() {
         let full_text = serde_json::to_string(&body).unwrap();
         assert!(
             !full_text.contains(canary),
-            "MCP kb_query leaked `{canary}`: {full_text}"
+            "MCP kb_search leaked `{canary}`: {full_text}"
         );
         assert!(!full_text.contains("secrets/private-creds.md"));
         assert!(!full_text.contains("wiki/frontmatter-secret.md"));
@@ -899,8 +910,34 @@ async fn test_5_sep_2663_tasks_and_kb_resources_with_traversal_blocks() {
         );
     }
 
-    // 5c. `resources/read` succeeds for kb://status, kb://doc/..., kb://toc/..., kb://outline/..., kb://links/...
+    // 5c. `resources/list` exposes `kb://standards/hot-core` with BLAKE3 ETag metadata, and
+    //     `resources/read` succeeds for hot-core, status, doc, toc, outline, links
+    let (lr_status, _, lr_body) = post_mcp_2026(
+        &fx.client,
+        &url,
+        "resources/list",
+        None,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 555,
+            "method": "resources/list",
+            "params": { "_meta": meta_2026(false) }
+        }),
+    )
+    .await;
+    assert_eq!(lr_status, reqwest::StatusCode::OK);
+    let listed_resources = lr_body["result"]["resources"].as_array().unwrap();
+    let hot_entry = listed_resources
+        .iter()
+        .find(|r| r["uri"].as_str() == Some(HOT_CORE_URI))
+        .expect("resources/list must include kb://standards/hot-core");
+    let listed_etag = hot_entry["_meta"]["etag"]
+        .as_str()
+        .expect("hot-core resource must advertise BLAKE3 etag in _meta");
+    assert_eq!(listed_etag.len(), 64);
+
     for (uri, expected_snippet) in [
+        (HOT_CORE_URI, "Public Note"),
         ("kb://status", "vault_root"),
         ("kb://doc/wiki/public-note.md", "Second Brain hello world."),
         ("kb://toc/wiki/public-note.md", "Overview"),
@@ -930,6 +967,17 @@ async fn test_5_sep_2663_tasks_and_kb_resources_with_traversal_blocks() {
         );
         assert_eq!(r_body["result"]["cacheScope"], "private");
         let text = r_body["result"]["contents"][0]["text"].as_str().unwrap();
+        if uri == HOT_CORE_URI {
+            assert_eq!(
+                r_body["result"]["contents"][0]["_meta"]["etag"].as_str(),
+                Some(listed_etag),
+                "hot-core ETag must match between resources/list and resources/read"
+            );
+            assert_eq!(
+                r_body["result"]["contents"][0]["mimeType"].as_str(),
+                Some("text/markdown")
+            );
+        }
         assert!(
             text.contains(expected_snippet),
             "resource `{uri}` missing `{expected_snippet}`: {text}"
@@ -1102,9 +1150,7 @@ async fn test_6_loopback_health_and_token_authenticated_daemon_proxy() {
         .json(&DaemonProxyRequest::Read(ReadRequest {
             target: "secrets/private-creds.md".to_string(),
             view: ReadView::Full,
-            section: None,
-            line_start: None,
-            line_end: None,
+            ..Default::default()
         }))
         .send()
         .await
@@ -1119,8 +1165,27 @@ async fn test_6_loopback_health_and_token_authenticated_daemon_proxy() {
             .contains("MCP_FORBIDDEN_SECRET_CANARY_001")
     );
 
-    // Status, Spend, Conflicts all return ok: true
+    // Search, Outline, Traverse, HotCore, Gaps, Status, Spend, Conflicts all return ok: true
     for req in [
+        DaemonProxyRequest::Search(SearchRequest {
+            query: "MCP_PUBLIC_MARKER_003".to_string(),
+            ..Default::default()
+        }),
+        DaemonProxyRequest::Outline(OutlineRequest {
+            target: "wiki/public-note.md".to_string(),
+            session_id: None,
+        }),
+        DaemonProxyRequest::Traverse(TraverseRequest {
+            seed_ids: vec!["doc:wiki/public-note.md".to_string()],
+            direction: "out".to_string(),
+            edge_types: Vec::new(),
+            hops: 1,
+            as_of: None,
+        }),
+        DaemonProxyRequest::HotCore,
+        DaemonProxyRequest::Gaps {
+            window_days: Some(30),
+        },
         DaemonProxyRequest::Status,
         DaemonProxyRequest::Spend,
         DaemonProxyRequest::Conflicts { as_of: None },
@@ -1151,23 +1216,111 @@ async fn test_6_loopback_health_and_token_authenticated_daemon_proxy() {
 }
 
 #[tokio::test]
-async fn test_7_live_http_kb_graph_and_kb_ingest_mcp_guards() {
+async fn test_7_live_http_kb_traverse_kb_outline_kb_propose_trajectories_and_ingest() {
     let fx = setup_live_fixture().await;
     let url = fx.server.mcp_url();
 
-    // kb_graph expands public wikilink while excluding local_only neighbor
+    // 7a. kb_search -> kb_outline -> kb_read(section_id) -> kb_traverse -> kb_propose
+    let (s_status, _, s_body) = post_mcp_2026(
+        &fx.client,
+        &url,
+        "tools/call",
+        Some("kb_search"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 68,
+            "method": "tools/call",
+            "params": {
+                "_meta": meta_2026(false),
+                "name": "kb_search",
+                "arguments": {
+                    "query": "MCP_PUBLIC_MARKER_003"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s_status, reqwest::StatusCode::OK);
+    assert_eq!(s_body["result"]["isError"], false);
+
+    let (o_status, _, o_body) = post_mcp_2026(
+        &fx.client,
+        &url,
+        "tools/call",
+        Some("kb_outline"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 69,
+            "method": "tools/call",
+            "params": {
+                "_meta": meta_2026(false),
+                "name": "kb_outline",
+                "arguments": {
+                    "target": "wiki/public-note.md"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(o_status, reqwest::StatusCode::OK);
+    assert_eq!(o_body["result"]["isError"], false);
+    let o_text = o_body["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(o_text.contains("Overview") && o_text.contains("wiki/target-adr.md"));
+    assert!(
+        !o_text.contains("private-creds"),
+        "kb_outline leaked local_only outgoing link: {o_text}"
+    );
+    let o_json: Value = serde_json::from_str(o_text).unwrap();
+    let details_sec = o_json["headings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["title"].as_str() == Some("Details"))
+        .expect("Details heading present")["section_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (r_status, _, r_body) = post_mcp_2026(
+        &fx.client,
+        &url,
+        "tools/call",
+        Some("kb_read"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 691,
+            "method": "tools/call",
+            "params": {
+                "_meta": meta_2026(false),
+                "name": "kb_read",
+                "arguments": {
+                    "target": "wiki/public-note.md",
+                    "view": "section",
+                    "section_id": details_sec,
+                    "include_parent": true
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(r_status, reqwest::StatusCode::OK);
+    assert_eq!(r_body["result"]["isError"], false);
+    let r_text = r_body["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(r_text.contains("Second Brain hello world."));
+
+    // kb_traverse expands public wikilink while excluding local_only neighbor
     let (g_status, _, g_body) = post_mcp_2026(
         &fx.client,
         &url,
         "tools/call",
-        Some("kb_graph"),
+        Some("kb_traverse"),
         json!({
             "jsonrpc": "2.0",
             "id": 70,
             "method": "tools/call",
             "params": {
                 "_meta": meta_2026(false),
-                "name": "kb_graph",
+                "name": "kb_traverse",
                 "arguments": {
                     "seed_ids": ["doc:wiki/public-note.md"],
                     "direction": "out",
@@ -1185,6 +1338,79 @@ async fn test_7_live_http_kb_graph_and_kb_ingest_mcp_guards() {
         !g_text.contains("private-creds"),
         "leaked local_only node: {g_text}"
     );
+
+    // kb_propose(propose_supersession) stages proposal under proposed/ & records trajectory
+    let (p_status, _, p_body) = post_mcp_2026(
+        &fx.client,
+        &url,
+        "tools/call",
+        Some("kb_propose"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 701,
+            "method": "tools/call",
+            "params": {
+                "_meta": meta_2026(false),
+                "name": "kb_propose",
+                "arguments": {
+                    "action": "propose_supersession",
+                    "path": "adr-target-v2.md",
+                    "title": "Target ADR v2",
+                    "content": "# Supersedes\nUpgrade rmcp transport.\n",
+                    "supersedes": ["[[target-adr]]"],
+                    "authority_tier": "decision_record"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(p_status, reqwest::StatusCode::OK);
+    assert_eq!(
+        p_body["result"]["isError"], false,
+        "kb_propose failed: {p_body}"
+    );
+
+    // Verify all 5 MCP tools recorded into mcp_trajectories and kb_admin(doc_gaps, eval_summary) work!
+    let events = fx.engine.catalog.list_recent_trajectories(50).unwrap();
+    let seen: std::collections::HashSet<&str> =
+        events.iter().map(|e| e.tool_name.as_str()).collect();
+    for expected in [
+        "kb_search",
+        "kb_outline",
+        "kb_read",
+        "kb_traverse",
+        "kb_propose",
+    ] {
+        assert!(
+            seen.contains(expected),
+            "MCP call `{expected}` missing from mcp_trajectories: {seen:?}"
+        );
+    }
+
+    for admin_action in ["doc_gaps", "eval_summary"] {
+        let (a_status, _, a_body) = post_mcp_2026(
+            &fx.client,
+            &url,
+            "tools/call",
+            Some("kb_admin"),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 702,
+                "method": "tools/call",
+                "params": {
+                    "_meta": meta_2026(false),
+                    "name": "kb_admin",
+                    "arguments": { "action": admin_action }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(a_status, reqwest::StatusCode::OK);
+        assert_eq!(
+            a_body["result"]["isError"], false,
+            "kb_admin({admin_action}) failed: {a_body}"
+        );
+    }
 
     // kb_ingest over MCP always runs with is_mcp_agent = true (forces untrusted_external provenance!)
     let (i_status, _, i_body) = post_mcp_2026(
@@ -1228,17 +1454,18 @@ async fn test_7_live_http_kb_graph_and_kb_ingest_mcp_guards() {
 }
 
 // =============================================================================
-// Test 8 & 9: `kb_query` `include_deprecated` Default (`false`) & Filter Pass-Through
+// Test 8 & 9: `kb_search` `include_deprecated` Default (`false`) & Filter Pass-Through
 // =============================================================================
 
 #[test]
-fn test_8_kb_query_args_mapping_wires_doc_types_authority_min_and_deprecated_default() {
-    let default_args: crate::tools::KbQueryArgs =
+fn test_8_kb_search_args_mapping_wires_doc_types_authority_min_and_deprecated_default() {
+    let default_args: crate::tools::KbSearchArgs =
         serde_json::from_value(json!({ "query": "architecture" })).unwrap();
-    let (default_req, include_deprecated, expand_top) =
-        crate::tools::build_query_request(default_args).unwrap();
-    assert!(!include_deprecated);
-    assert_eq!(expand_top, None);
+    let default_req = crate::tools::build_search_request(default_args, "s1").unwrap();
+    assert!(!default_req.include_deprecated);
+    assert!(!default_req.include_proposed);
+    assert_eq!(default_req.limit, 8);
+    assert_eq!(default_req.expand_top, 0);
     assert!(default_req.doc_types.is_empty());
     assert_eq!(default_req.authority_min, None);
 
@@ -1250,17 +1477,21 @@ fn test_8_kb_query_args_mapping_wires_doc_types_authority_min_and_deprecated_def
         "decision_record",
         "canonical_standard",
     ] {
-        let filtered_args: crate::tools::KbQueryArgs = serde_json::from_value(json!({
+        let filtered_args: crate::tools::KbSearchArgs = serde_json::from_value(json!({
             "query": "architecture",
             "doc_types": ["adr", "guideline"],
             "authority_min": tier,
             "include_deprecated": true,
+            "include_visual": true,
+            "limit": 12,
             "expand_top": 1
         }))
         .unwrap();
-        let (req, inc_dep, exp_top) = crate::tools::build_query_request(filtered_args).unwrap();
-        assert!(inc_dep);
-        assert_eq!(exp_top, Some(1));
+        let req = crate::tools::build_search_request(filtered_args, "s1").unwrap();
+        assert!(req.include_deprecated);
+        assert_eq!(req.include_visual, Some(true));
+        assert_eq!(req.limit, 12);
+        assert_eq!(req.expand_top, 1);
         assert_eq!(
             req.doc_types,
             vec!["adr".to_string(), "guideline".to_string()]
@@ -1269,7 +1500,7 @@ fn test_8_kb_query_args_mapping_wires_doc_types_authority_min_and_deprecated_def
     }
 }
 
-async fn call_kb_query_hit_paths(
+async fn call_kb_search_card_paths(
     client: &reqwest::Client,
     url: &str,
     id: u64,
@@ -1279,27 +1510,27 @@ async fn call_kb_query_hit_paths(
         client,
         url,
         "tools/call",
-        Some("kb_query"),
+        Some("kb_search"),
         json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": "tools/call",
             "params": {
                 "_meta": meta_2026(false),
-                "name": "kb_query",
+                "name": "kb_search",
                 "arguments": arguments
             }
         }),
     )
     .await;
-    assert_eq!(status, reqwest::StatusCode::OK, "kb_query failed: {body}");
+    assert_eq!(status, reqwest::StatusCode::OK, "kb_search failed: {body}");
     assert_eq!(
         body["result"]["isError"], false,
-        "kb_query returned tool error: {body}"
+        "kb_search returned tool error: {body}"
     );
     let inner: Value =
         serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    inner["hits"]
+    inner["cards"]
         .as_array()
         .unwrap()
         .iter()
@@ -1308,7 +1539,7 @@ async fn call_kb_query_hit_paths(
 }
 
 #[tokio::test]
-async fn test_9_kb_query_excludes_deprecated_by_default_and_enforces_filters() {
+async fn test_9_kb_search_excludes_deprecated_by_default_and_enforces_filters() {
     let dir = TempDir::new().unwrap();
     let mut cfg = BrainEngine::init_vault(dir.path()).unwrap();
     cfg.cloud.enabled = false;
@@ -1355,47 +1586,45 @@ async fn test_9_kb_query_excludes_deprecated_by_default_and_enforces_filters() {
     let url = server.mcp_url();
 
     // 9a. Default (omitted `include_deprecated`) MUST exclude deprecated & superseded docs.
-    let default_paths = call_kb_query_hit_paths(
+    let default_paths = call_kb_search_card_paths(
         &client,
         &url,
         90,
         json!({
             "query": "MCP_FILTER_CANARY_009",
-            "mode": "lexical",
-            "limit": 20
+            "limit": 15
         }),
     )
     .await;
     assert!(
         default_paths.contains(&"wiki/filter-active-adr.md".to_string()),
-        "default query missing active ADR: {default_paths:?}"
+        "default search missing active ADR: {default_paths:?}"
     );
     assert!(
         default_paths.contains(&"wiki/filter-active-note.md".to_string()),
-        "default query missing active note: {default_paths:?}"
+        "default search missing active note: {default_paths:?}"
     );
     assert!(
         default_paths.contains(&"wiki/filter-active-standard.md".to_string()),
-        "default query missing active standard: {default_paths:?}"
+        "default search missing active standard: {default_paths:?}"
     );
     assert!(
         !default_paths.contains(&"wiki/filter-deprecated-adr.md".to_string()),
-        "default query must exclude deprecated docs: {default_paths:?}"
+        "default search must exclude deprecated docs: {default_paths:?}"
     );
     assert!(
         !default_paths.contains(&"wiki/filter-superseded-note.md".to_string()),
-        "default query must exclude superseded docs: {default_paths:?}"
+        "default search must exclude superseded docs: {default_paths:?}"
     );
 
     // 9b. Explicit `include_deprecated: true` MUST include deprecated & superseded docs.
-    let with_deprecated = call_kb_query_hit_paths(
+    let with_deprecated = call_kb_search_card_paths(
         &client,
         &url,
         91,
         json!({
             "query": "MCP_FILTER_CANARY_009",
-            "mode": "lexical",
-            "limit": 20,
+            "limit": 15,
             "include_deprecated": true
         }),
     )
@@ -1410,14 +1639,13 @@ async fn test_9_kb_query_excludes_deprecated_by_default_and_enforces_filters() {
     );
 
     // 9c. `doc_types: ["adr"]` passes through to `kb-engine` and filters strictly to ADRs.
-    let adr_only = call_kb_query_hit_paths(
+    let adr_only = call_kb_search_card_paths(
         &client,
         &url,
         92,
         json!({
             "query": "MCP_FILTER_CANARY_009",
-            "mode": "lexical",
-            "limit": 20,
+            "limit": 15,
             "doc_types": ["adr"]
         }),
     )
@@ -1434,14 +1662,13 @@ async fn test_9_kb_query_excludes_deprecated_by_default_and_enforces_filters() {
     );
 
     // 9d. `doc_types: ["adr", "guideline"]` returns both requested types and excludes `note`.
-    let adr_and_guideline = call_kb_query_hit_paths(
+    let adr_and_guideline = call_kb_search_card_paths(
         &client,
         &url,
         93,
         json!({
             "query": "MCP_FILTER_CANARY_009",
-            "mode": "lexical",
-            "limit": 20,
+            "limit": 15,
             "doc_types": ["adr", "guideline"]
         }),
     )
@@ -1457,14 +1684,13 @@ async fn test_9_kb_query_excludes_deprecated_by_default_and_enforces_filters() {
     );
 
     // 9e. `authority_min: "decision_record"` excludes `scratch` notes while retaining ADR + guideline.
-    let decision_and_up = call_kb_query_hit_paths(
+    let decision_and_up = call_kb_search_card_paths(
         &client,
         &url,
         94,
         json!({
             "query": "MCP_FILTER_CANARY_009",
-            "mode": "lexical",
-            "limit": 20,
+            "limit": 15,
             "authority_min": "decision_record"
         }),
     )
@@ -1480,14 +1706,13 @@ async fn test_9_kb_query_excludes_deprecated_by_default_and_enforces_filters() {
     );
 
     // 9f. `authority_min: "canonical_standard"` retains ONLY canonical standards.
-    let canonical_only = call_kb_query_hit_paths(
+    let canonical_only = call_kb_search_card_paths(
         &client,
         &url,
         95,
         json!({
             "query": "MCP_FILTER_CANARY_009",
-            "mode": "lexical",
-            "limit": 20,
+            "limit": 15,
             "authority_min": "canonical_standard"
         }),
     )

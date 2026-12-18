@@ -272,8 +272,8 @@ mod tests {
             "method": "tools/call",
             "params": {
                 "_meta": meta_2026,
-                "name": "kb_query",
-                "arguments": { "query": "rmcp stdio transport", "mode": "lexical" }
+                "name": "kb_search",
+                "arguments": { "query": "rmcp stdio transport" }
             }
         });
         let call_secret = json!({
@@ -282,8 +282,8 @@ mod tests {
             "method": "tools/call",
             "params": {
                 "_meta": meta_2026,
-                "name": "kb_query",
-                "arguments": { "query": "STDIO_FORBIDDEN_CANARY_999", "mode": "lexical", "local_only": true }
+                "name": "kb_search",
+                "arguments": { "query": "STDIO_FORBIDDEN_CANARY_999" }
             }
         });
 
@@ -326,7 +326,7 @@ mod tests {
 
         let r2 = by_id(2);
         let tools = r2["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 7);
         for tool in tools {
             assert!(
                 find_forbidden_schema_keywords(&tool["inputSchema"]).is_empty(),
@@ -366,7 +366,7 @@ mod tests {
             "method": "tools/call",
             "params": {
                 "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" },
-                "name": "kb_query"
+                "name": "kb_search"
             }
         });
         assert_eq!(
@@ -375,7 +375,7 @@ mod tests {
         );
         assert_eq!(
             extract_sep2243_name("tools/call", call.get("params")).as_deref(),
-            Some("kb_query")
+            Some("kb_search")
         );
 
         let task_get = json!({ "taskId": "job_123" });
@@ -460,8 +460,8 @@ mod tests {
                     "id": 3,
                     "method": "tools/call",
                     "params": {
-                        "name": "kb_query",
-                        "arguments": { "query": "rmcp stdio transport", "mode": "lexical" }
+                        "name": "kb_search",
+                        "arguments": { "query": "rmcp stdio transport" }
                     }
                 })
             )
@@ -507,7 +507,7 @@ mod tests {
 
         let tools_resp = rpc_replies.iter().find(|v| v["id"] == 2).unwrap();
         let tools = tools_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 7);
         for tool in tools {
             assert!(
                 find_forbidden_schema_keywords(&tool["inputSchema"]).is_empty(),

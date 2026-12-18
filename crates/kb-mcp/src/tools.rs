@@ -1,15 +1,18 @@
-//! Official `rmcp 3.x` MCP tool definitions and execution dispatch for all 6 KB tools
-//! (`kb_query`, `kb_read`, `kb_graph`, `kb_write`, `kb_ingest`, `kb_admin`).
+//! Official `rmcp 3.x` Phase 2 4-Tier Progressive Disclosure MCP tool definitions and dispatch
+//! for all 7 KB tools (`kb_search`, `kb_outline`, `kb_read`, `kb_traverse`, `kb_propose`,
+//! `kb_ingest`, `kb_admin`).
 //!
 //! Every tool input schema is generated via `schemars` and flattened through
 //! [`crate::schema_flat::flat_input_schema_for`] to guarantee **ZERO** `anyOf`/`oneOf`/`allOf`
 //! combinators and `"additionalProperties": false`.
 
 use std::sync::Arc;
+use std::time::Instant;
 
-use kb_core::{CallerContext, KbError, KbResult, QueryMode, ReadView};
+use kb_core::{CallerContext, KbError, KbResult, ReadView, estimate_tokens};
 use kb_engine::{
-    AdminRequest, BrainEngine, GraphRequest, IngestRequest, QueryRequest, ReadRequest, WriteRequest,
+    AdminRequest, BrainEngine, HOT_CORE_URI, IngestRequest, OutlineRequest, ProposeRequest,
+    ReadRequest, SearchRequest, TraverseRequest,
 };
 use rmcp::ErrorData;
 use rmcp::model::{
@@ -20,35 +23,14 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
-use crate::resources::{
-    decode_and_validate_mcp_resource_path, read_document_links_mcp, read_kb_uri_mcp,
-};
+use crate::resources::{decode_and_validate_mcp_resource_path, read_kb_uri_mcp};
 use crate::schema_flat::{assert_union_free_schema, flat_input_schema_for};
 
 // =============================================================================
 // Typed Flat Tool Input Schemas (Generated via `schemars` -> Flattened Union-Free)
 // =============================================================================
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum KbQueryModeArg {
-    Auto,
-    Lexical,
-    Hybrid,
-    Tree,
-}
-
-impl From<KbQueryModeArg> for QueryMode {
-    fn from(value: KbQueryModeArg) -> Self {
-        match value {
-            KbQueryModeArg::Auto => QueryMode::Auto,
-            KbQueryModeArg::Lexical => QueryMode::Lexical,
-            KbQueryModeArg::Hybrid => QueryMode::Hybrid,
-            KbQueryModeArg::Tree => QueryMode::Tree,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -90,87 +72,86 @@ impl KbAuthorityTierArg {
     }
 }
 
+/// Tier 1: Compact Decision Cards (`kb_search`) — ~70–100 tokens/card, <= 1,100 tokens total when `expand_top == 0`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct KbQueryArgs {
-    /// Primary search query, exact path, or `[[wikilink]]`.
+pub struct KbSearchArgs {
+    /// Natural-language R&D query, exact error code, ADR ID, or `[[wikilink]]`.
     pub query: String,
-    /// Optional decomposed subqueries (max 4, replaces deprecated MCP Sampling).
+    /// Optional decomposed subqueries (max 4).
     #[schemars(length(max = 4))]
     pub subqueries: Option<Vec<String>>,
-    /// Retrieval mode (default: auto).
-    pub mode: Option<KbQueryModeArg>,
-    /// Server-side graph hop ceiling (0..2, default 2).
-    #[schemars(range(min = 0, max = 2))]
-    pub max_hops: Option<usize>,
-    /// Maximum hits to return (1..20, default 8).
-    #[schemars(range(min = 1, max = 20))]
-    pub limit: Option<usize>,
-    /// Progressive L0/L1/L2 token budget (256..32000, default 2500).
-    #[schemars(range(min = 256, max = 32000))]
-    pub token_budget: Option<usize>,
-    /// Optional trust tier filter.
-    pub trust_filter: Option<KbTrustTierArg>,
-    /// Optional ISO-8601 date (`YYYY-MM-DD`) for bi-temporal filtering.
-    pub as_of: Option<String>,
-    /// Optional taxonomy domain filter (e.g. `distributed-systems`, `security`).
+    /// Filter by engineering/business domain (e.g. `payments`, `security`).
     pub domain: Option<String>,
-    /// Optional taxonomy scope filter (e.g. `platform`, `backend`, `team`).
+    /// Filter by project/org scope.
     pub scope: Option<String>,
-    /// Optional library or framework name filter (e.g. `rmcp`, `lancedb`).
+    /// Filter by library/framework name (e.g. `rmcp`, `nextjs`, `lancedb`).
     pub library: Option<String>,
-    /// Optional version range filter (e.g. `>=3.0,<4.0`).
-    pub version_range: Option<String>,
-    /// Optional Phase 1 target semver (e.g. `3.13.0`); mapped to version matching when `version_range` is absent.
+    /// Target semver (matched against doc `version_range`, e.g. `3.8.0`).
     pub version: Option<String>,
-    /// Optional Phase 1 minimum authority tier filter.
-    pub authority_min: Option<KbAuthorityTierArg>,
-    /// Optional Phase 1 document type filter (`adr`, `rfc`, `guideline`, `spec`, `postmortem`, `runbook`, `reference`, `note`).
+    /// Optional semver range filter (e.g. `>=3.0.0, <4.0.0`).
+    pub version_range: Option<String>,
+    /// Document types (`adr`, `rfc`, `guideline`, `spec`, `postmortem`, `runbook`, `reference`, `note`).
     pub doc_types: Option<Vec<String>>,
-    /// Optional required tag list.
+    /// Minimum authority tier filter.
+    pub authority_min: Option<KbAuthorityTierArg>,
+    /// Required tag list.
     pub tags: Option<Vec<String>>,
-    /// Include staged `proposed/` notes (default false).
-    pub include_proposed: Option<bool>,
-    /// Include deprecated or superseded notes with warning banners (default false).
+    /// ISO-8601 date (`YYYY-MM-DD`) for bi-temporal snapshot (`[valid_from, valid_until)`).
+    pub as_of: Option<String>,
+    /// Include deprecated/superseded docs with warning banners (default false).
     pub include_deprecated: Option<bool>,
-    /// Force local-only retrieval with zero cloud egress (default false; MCP callers still NEVER receive `local_only` private documents).
-    pub local_only: Option<bool>,
-    /// Optional Phase 1 progressive disclosure cap: inline L2 section text only for top `0..=2` hits (compact L0 cards for the rest).
+    /// Include HITL staged proposals under `proposed/` (default false).
+    pub include_proposed: Option<bool>,
+    /// Include architecture diagrams & PDF visual pages (default auto).
+    pub include_visual: Option<bool>,
+    /// Max compact decision cards to return (1..15, default 8).
+    #[schemars(range(min = 1, max = 15))]
+    pub limit: Option<usize>,
+    /// Optional: inline intact section for top 0..2 hits (default 0 to prevent context rot).
     #[schemars(range(min = 0, max = 2))]
     pub expand_top: Option<usize>,
+}
+
+/// Tier 2: Full PageIndex Heading Tree & Typed Link Summary (`kb_outline`).
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KbOutlineArgs {
+    /// Document identifier (`doc_id`), vault-relative path, or `kb://` URI.
+    pub target: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum KbReadViewArg {
-    Snippet,
     Section,
     Lines,
-    Toc,
-    Outline,
-    Full,
     Frontmatter,
-    Claims,
-    Links,
+    Full,
+    VisualPage,
 }
 
+/// Tier 3: Exact Intact Section / Visual Page Reader (`kb_read`).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct KbReadArgs {
-    /// Vault-relative path or `kb://` URI (`kb://doc/...`, `kb://toc/...`, `kb://outline/...`, `kb://links/...`, `kb://claims/...`, `kb://status`).
+    /// Document identifier (`doc_id`), vault-relative path, or `kb://` URI (`kb://standards/hot-core`, `kb://doc/...`, `kb://outline/...`, `kb://toc/...`, `kb://links/...`, `kb://claims/...`, `kb://status`).
     pub target: String,
-    /// View projection (default: snippet).
+    /// View mode (default: `section`).
     pub view: Option<KbReadViewArg>,
-    /// Disambiguated section heading path (e.g. `'## Parent > ### Child'`).
-    pub section: Option<String>,
-    /// Optional Phase 1 alias for `section`.
+    /// Exact `section_id` or heading breadcrumb from `kb_search`/`kb_outline`.
     pub section_id: Option<String>,
-    /// 1-based start line for snippet/lines view.
+    /// Expand to parent heading ONLY if combined tokens <= 1500 (default false).
+    pub include_parent: Option<bool>,
+    /// 1-based start line for `lines` view.
     #[schemars(range(min = 1))]
     pub line_start: Option<usize>,
-    /// 1-based inclusive end line for snippet/lines view.
+    /// 1-based inclusive end line for `lines` view.
     #[schemars(range(min = 1))]
     pub line_end: Option<usize>,
+    /// 1-based visual page / diagram index for `view = "visual_page"`.
+    #[schemars(range(min = 1))]
+    pub page_num: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
@@ -191,34 +172,36 @@ impl KbGraphDirectionArg {
     }
 }
 
+/// Tier 4: Deterministic 1–2 Hop Typed Link, Citation & Supersession Graph Walk (`kb_traverse`).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct KbGraphArgs {
-    /// Up to 5 seed node keys or vault paths.
+pub struct KbTraverseArgs {
+    /// Between 1 and 5 seed `doc_id`s, node keys (`doc:<path>`), or vault paths.
     #[schemars(length(min = 1, max = 5))]
     pub seed_ids: Vec<String>,
-    /// Traversal direction (default: both).
+    /// Traversal direction (default: `both`).
     pub direction: Option<KbGraphDirectionArg>,
-    /// Optional edge kind filter (`wikilink`, `markdown_link`, `supersedes`, `depends_on`, `cites`, `postmortem_of`, `implements_policy`, `contradicts`, `git_cochange`, `synonymy`, `extracted_claim`).
+    /// Optional typed edge filter (`wikilink`, `markdown_link`, `supersedes`, `depends_on`, `cites`, `postmortem_of`, `implements_policy`, `contradicts`, `git_cochange`).
     pub edge_types: Option<Vec<String>>,
     /// Hop depth (1 or 2, default 1).
     #[schemars(range(min = 1, max = 2))]
     pub hops: Option<usize>,
-    /// Optional ISO-8601 date for bi-temporal edge masking.
+    /// Optional ISO-8601 date (`YYYY-MM-DD`) for bi-temporal edge masking.
     pub as_of: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum KbWriteActionArg {
+pub enum KbProposeActionArg {
     Create,
     PatchSection,
     Append,
     SetFrontmatter,
     StageProposal,
+    ProposeSupersession,
 }
 
-impl KbWriteActionArg {
+impl KbProposeActionArg {
     fn as_str(self) -> &'static str {
         match self {
             Self::Create => "create",
@@ -226,6 +209,7 @@ impl KbWriteActionArg {
             Self::Append => "append",
             Self::SetFrontmatter => "set_frontmatter",
             Self::StageProposal => "stage_proposal",
+            Self::ProposeSupersession => "propose_supersession",
         }
     }
 }
@@ -300,18 +284,19 @@ impl KbPrivacyArg {
     }
 }
 
+/// Write-Back (`kb_propose`): CAS-guarded Obsidian-safe edits and HITL proposals with flat YAML metadata.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct KbWriteArgs {
-    /// Write action.
-    pub action: KbWriteActionArg,
+pub struct KbProposeArgs {
+    /// Write or proposal action.
+    pub action: KbProposeActionArg,
     /// Vault-relative Markdown path.
     pub path: String,
     /// Markdown body or section replacement text.
     pub content: Option<String>,
     /// Target heading path (or `'kb:auto'`) for `patch_section`.
     pub section: Option<String>,
-    /// Expected BLAKE3 hash from `kb_read` for optimistic concurrency (CAS).
+    /// Expected BLAKE3 hash from `kb_read`/`kb_outline` for optimistic concurrency (CAS).
     pub if_match_hash: Option<String>,
     /// Frontmatter keys to remove in `set_frontmatter`.
     pub unset_fields: Option<Vec<String>>,
@@ -322,6 +307,10 @@ pub struct KbWriteArgs {
     pub doc_type: Option<KbDocTypeArg>,
     /// Flat YAML lifecycle status.
     pub status: Option<KbDocStatusArg>,
+    /// Flat YAML authority tier.
+    pub authority_tier: Option<KbAuthorityTierArg>,
+    /// Optional target doc_id/path superseding this note.
+    pub superseded_by: Option<String>,
     /// Flat YAML trust tier (elevation blocked via MCP).
     pub trust_tier: Option<KbTrustTierArg>,
     /// Flat YAML pinned checkbox (setting `true` blocked via MCP).
@@ -334,10 +323,20 @@ pub struct KbWriteArgs {
     pub valid_from: Option<String>,
     /// ISO-8601 `valid_until` date.
     pub valid_until: Option<String>,
-    /// Wikilink targets superseded by this note.
+    /// Wikilink targets superseded by this note (required for `propose_supersession`).
     pub supersedes: Option<Vec<String>>,
     /// Wikilink dependencies.
     pub depends_on: Option<Vec<String>>,
+    /// Live repository path globs or component references this document applies to.
+    pub applies_to: Option<Vec<String>>,
+    /// Incident or system references this postmortem documents.
+    pub postmortem_of: Option<Vec<String>>,
+    /// Explicit citation targets (`cites` edges).
+    pub cites: Option<Vec<String>>,
+    /// Policy documents implemented by this note (`implements_policy` edges).
+    pub implements_policy: Option<Vec<String>>,
+    /// Contradicted documents (`contradicts` edges).
+    pub contradicts: Option<Vec<String>>,
     /// Flat YAML taxonomy domain.
     pub domain: Option<String>,
     /// Flat YAML taxonomy scope.
@@ -353,6 +352,7 @@ pub struct KbWriteArgs {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum KbIngestSourceKindArg {
+    LocalMarkdown,
     LocalFile,
     WebClip,
     PdfText,
@@ -365,6 +365,7 @@ pub enum KbIngestSourceKindArg {
 impl KbIngestSourceKindArg {
     fn as_str(self) -> &'static str {
         match self {
+            Self::LocalMarkdown => "local_markdown",
             Self::LocalFile => "local_file",
             Self::WebClip => "web_clip",
             Self::PdfText => "pdf_text",
@@ -416,6 +417,8 @@ pub enum KbAdminActionArg {
     Reindex,
     Compact,
     ClearBillingPaused,
+    DocGaps,
+    EvalSummary,
 }
 
 impl KbAdminActionArg {
@@ -429,6 +432,8 @@ impl KbAdminActionArg {
             Self::Reindex => "reindex",
             Self::Compact => "compact",
             Self::ClearBillingPaused => "clear_billing_paused",
+            Self::DocGaps => "doc_gaps",
+            Self::EvalSummary => "eval_summary",
         }
     }
 }
@@ -442,56 +447,71 @@ pub struct KbAdminArgs {
     pub job_id: Option<String>,
     /// Optional ISO-8601 date for `action = "conflicts"`.
     pub as_of: Option<String>,
+    /// Optional lookback window in days for `action = "doc_gaps"` (default 30).
+    #[schemars(range(min = 1, max = 365))]
+    pub window_days: Option<u32>,
 }
 
 // =============================================================================
 // Tool Catalog Construction (Startup-Verified Union-Free)
 // =============================================================================
 
-/// Build all 6 MCP `rmcp::model::Tool` definitions from `schemars` + `schema_flat.rs`,
-/// verifying at startup that **0** forbidden union keywords (`anyOf`, `oneOf`, `allOf`) exist.
+/// Build all 7 Phase 2 MCP `rmcp::model::Tool` definitions from `schemars` + `schema_flat.rs`,
+/// verifying at startup that **0** forbidden union keywords (`anyOf`, `oneOf`, `allOf`) exist
+/// and `"additionalProperties": false` is enforced on every tool.
 pub fn build_mcp_tools() -> KbResult<Vec<Tool>> {
     let tools = vec![
         Tool::new(
-            "kb_query",
-            "Unified hybrid + <=2-hop CSR PPR + PageIndex L1 tree knowledge query returning L0/L1/L2 hits, temporal conflicts, and compact frontier handles (ppr_next, l1_toc). Enforces CallerContext::McpAgent fail-closed privacy.",
-            flat_input_schema_for::<KbQueryArgs>()?,
+            "kb_search",
+            "Tier-1 compact decision card search (~70-100 tokens/card, <=1,100 tokens total when expand_top=0) with CRAG confidence gate, bi-temporal filtering, semver matching, and fail-closed MCP live privacy.",
+            flat_input_schema_for::<KbSearchArgs>()?,
         )
         .with_annotations(
-            ToolAnnotations::with_title("Query Knowledge Base")
+            ToolAnnotations::with_title("Search Knowledge Base (Tier 1)")
+                .read_only(true)
+                .idempotent(true)
+                .open_world(false),
+        ),
+        Tool::new(
+            "kb_outline",
+            "Tier-2 document inspector returning full PageIndex heading tree (section_id, line ranges, token counts), frontmatter metadata, and live privacy-filtered incoming/outgoing typed link summary.",
+            flat_input_schema_for::<KbOutlineArgs>()?,
+        )
+        .with_annotations(
+            ToolAnnotations::with_title("Inspect Document Outline (Tier 2)")
                 .read_only(true)
                 .idempotent(true)
                 .open_world(false),
         ),
         Tool::new(
             "kb_read",
-            "Read a vault path or kb:// URI (snippet, section, lines, toc, outline, full, frontmatter, claims, links). Always returns the document's BLAKE3 hash for CAS-guarded writes.",
+            "Tier-3 exact intact Markdown section / visual page / line range reader (preserves atomic fenced code blocks & tables, supports include_parent <= 1500 tokens, and returns BLAKE3 CAS hash).",
             flat_input_schema_for::<KbReadArgs>()?,
         )
         .with_annotations(
-            ToolAnnotations::with_title("Read Vault Document")
+            ToolAnnotations::with_title("Read Vault Section or Resource (Tier 3)")
                 .read_only(true)
                 .idempotent(true)
                 .open_world(false),
         ),
         Tool::new(
-            "kb_graph",
-            "Expand 1-2 structural hops from frontier seed_ids[] (max 5) across wikilinks, markdown links, supersedes/depends_on, citations, claims, synonymy, and optional Git co-change.",
-            flat_input_schema_for::<KbGraphArgs>()?,
+            "kb_traverse",
+            "Tier-4 deterministic 1-2 hop typed link, citation, and supersession graph walk from seed_ids (1..5), strictly live privacy-filtered for MCP agents.",
+            flat_input_schema_for::<KbTraverseArgs>()?,
         )
         .with_annotations(
-            ToolAnnotations::with_title("Traverse Knowledge Graph")
+            ToolAnnotations::with_title("Traverse Typed Knowledge Graph (Tier 4)")
                 .read_only(true)
                 .idempotent(true)
                 .open_world(false),
         ),
         Tool::new(
-            "kb_write",
-            "CAS-guarded Obsidian-safe write with flat YAML frontmatter. Refuses pinned: true notes, trust elevation, and proposed/ self-promotion via MCP.",
-            flat_input_schema_for::<KbWriteArgs>()?,
+            "kb_propose",
+            "CAS-guarded Obsidian-safe write & HITL proposal tool with flat YAML taxonomy/typed-link metadata (create, patch_section, append, set_frontmatter, stage_proposal, propose_supersession). Refuses pinned: true edits and trust elevation via MCP.",
+            flat_input_schema_for::<KbProposeArgs>()?,
         )
         .with_annotations(
-            ToolAnnotations::with_title("Write Vault Note (CAS)")
+            ToolAnnotations::with_title("Propose or Write Vault Note (CAS)")
                 .read_only(false)
                 .destructive(false)
                 .idempotent(false)
@@ -499,7 +519,7 @@ pub fn build_mcp_tools() -> KbResult<Vec<Tool>> {
         ),
         Tool::new(
             "kb_ingest",
-            "Ingest a local file, PDF/office document, web clip/URL, or llms.txt into raw/ with fail-closed untrusted_external provenance.",
+            "Ingest a local Markdown/file, PDF/office document, web clip/URL, or llms.txt into raw/ with fail-closed untrusted_external provenance.",
             flat_input_schema_for::<KbIngestArgs>()?,
         )
         .with_annotations(
@@ -511,7 +531,7 @@ pub fn build_mcp_tools() -> KbResult<Vec<Tool>> {
         ),
         Tool::new(
             "kb_admin",
-            "Daemon health, spend ledger, temporal conflicts, policy verification, and background reindex/compact jobs (returns pollable job_id). Never deletes user Markdown.",
+            "Daemon health, spend ledger, temporal conflicts, policy verification, behavioral doc_gaps analytics, eval_summary, and background reindex/compact jobs (returns pollable SEP-2663 job_id). Never deletes user Markdown.",
             flat_input_schema_for::<KbAdminArgs>()?,
         )
         .with_annotations(
@@ -536,7 +556,7 @@ pub fn build_mcp_tools() -> KbResult<Vec<Tool>> {
     Ok(tools)
 }
 
-/// Export all 6 verified union-free tool definitions as JSON values (useful for CI/eval audits).
+/// Export all 7 verified union-free tool definitions as JSON values (useful for CI/eval audits).
 pub fn all_tool_definitions() -> Vec<Value> {
     build_mcp_tools()
         .expect("compiled KB MCP tool schemas must always flatten cleanly")
@@ -546,14 +566,16 @@ pub fn all_tool_definitions() -> Vec<Value> {
 }
 
 // =============================================================================
-// Tool Execution Dispatch (Fail-Closed MCP Privacy & Policy Enforcement)
+// Tool Execution Dispatch (Fail-Closed MCP Privacy, OTel Spans & Trajectories)
 // =============================================================================
 
-/// Execute an MCP `tools/call` invocation against [`BrainEngine`] with cooperative cancellation.
+/// Execute an MCP `tools/call` invocation against [`BrainEngine`] with cooperative cancellation,
+/// session attribution, and structured OpenTelemetry span attributes.
 pub async fn dispatch_tool_call(
     engine: &Arc<BrainEngine>,
     request: CallToolRequestParams,
     cancel: CancellationToken,
+    session_id: &str,
 ) -> Result<CallToolResponse, ErrorData> {
     let tool_name = request.name.as_ref();
     let args_value = Value::Object(request.arguments.unwrap_or_default());
@@ -561,7 +583,13 @@ pub async fn dispatch_tool_call(
     // Unknown tool names are protocol-level invalid_params (cannot be routed).
     if !matches!(
         tool_name,
-        "kb_query" | "kb_read" | "kb_graph" | "kb_write" | "kb_ingest" | "kb_admin"
+        "kb_search"
+            | "kb_outline"
+            | "kb_read"
+            | "kb_traverse"
+            | "kb_propose"
+            | "kb_ingest"
+            | "kb_admin"
     ) {
         return Err(ErrorData::invalid_params(
             format!("unknown tool `{tool_name}`"),
@@ -569,10 +597,28 @@ pub async fn dispatch_tool_call(
         ));
     }
 
-    let exec_fut = execute_known_tool(engine, tool_name, args_value);
+    let start = Instant::now();
+    let sid = if session_id.trim().is_empty() {
+        "default"
+    } else {
+        session_id.trim()
+    };
+    let span = tracing::info_span!(
+        "mcp.tool_call",
+        "kb.tool" = tool_name,
+        "kb.session_id" = sid,
+        "kb.crag_verdict" = tracing::field::Empty,
+        "kb.tokens_returned" = tracing::field::Empty,
+        "kb.latency_ms" = tracing::field::Empty,
+        "kb.degraded_reason" = tracing::field::Empty,
+    );
+
+    let exec_fut = execute_known_tool(engine, tool_name, args_value, sid).instrument(span.clone());
 
     let outcome = tokio::select! {
         _ = cancel.cancelled() => {
+            span.record("kb.degraded_reason", "client_cancelled");
+            span.record("kb.latency_ms", start.elapsed().as_millis() as u64);
             return Err(ErrorData::new(
                 ErrorCode(-32000),
                 "tool call cancelled on client disconnect",
@@ -582,9 +628,20 @@ pub async fn dispatch_tool_call(
         res = exec_fut => res,
     };
 
+    let latency_ms = start.elapsed().as_millis() as u64;
+    span.record("kb.latency_ms", latency_ms);
+
     match outcome {
         Ok(val) => {
             let compact = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
+            let tokens_returned = estimate_tokens(&compact) as u64;
+            span.record("kb.tokens_returned", tokens_returned);
+            if let Some(verdict) = val.get("crag_verdict").and_then(Value::as_str) {
+                span.record("kb.crag_verdict", verdict);
+            }
+            if let Some(degraded) = val.get("degraded_reason").and_then(Value::as_str) {
+                span.record("kb.degraded_reason", degraded);
+            }
             let mut result = CallToolResult::success(vec![ContentBlock::text(compact)]);
             if val.is_object() {
                 result.structured_content = Some(val);
@@ -592,6 +649,7 @@ pub async fn dispatch_tool_call(
             Ok(result.into())
         }
         Err(e) => {
+            span.record("kb.degraded_reason", e.code());
             let err_payload = json!({
                 "error_code": e.code(),
                 "message": e.to_string(),
@@ -603,28 +661,32 @@ pub async fn dispatch_tool_call(
     }
 }
 
-pub(crate) fn build_query_request(
-    parsed: KbQueryArgs,
-) -> KbResult<(QueryRequest, bool, Option<usize>)> {
-    if let Some(expand_top) = parsed.expand_top
-        && expand_top > 2
-    {
+pub(crate) fn build_search_request(
+    parsed: KbSearchArgs,
+    session_id: &str,
+) -> KbResult<SearchRequest> {
+    let limit = parsed.limit.unwrap_or(8);
+    if !(1..=15).contains(&limit) {
+        return Err(KbError::BadRequest(
+            "`limit` must be between 1 and 15".into(),
+        ));
+    }
+    let expand_top = parsed.expand_top.unwrap_or(0);
+    if expand_top > 2 {
         return Err(KbError::BadRequest(
             "`expand_top` must be between 0 and 2".into(),
         ));
     }
-    let include_deprecated = parsed.include_deprecated.unwrap_or(false);
-    let expand_top = parsed.expand_top;
+    let subqueries = parsed.subqueries.unwrap_or_default();
+    if subqueries.len() > 4 {
+        return Err(KbError::BadRequest(
+            "`subqueries` may contain at most 4 items".into(),
+        ));
+    }
     let version_range = parsed.version_range.or(parsed.version);
-    let req = QueryRequest {
+    Ok(SearchRequest {
         query: parsed.query,
-        subqueries: parsed.subqueries.unwrap_or_default(),
-        mode: parsed.mode.map(Into::into).unwrap_or(QueryMode::Auto),
-        max_hops: parsed.max_hops.unwrap_or(2),
-        limit: parsed.limit.unwrap_or(8),
-        token_budget: parsed.token_budget.unwrap_or(2500),
-        trust_filter: parsed.trust_filter.map(|t| t.as_str().to_string()),
-        as_of: parsed.as_of,
+        subqueries,
         domain: parsed.domain,
         scope: parsed.scope,
         library: parsed.library,
@@ -632,44 +694,48 @@ pub(crate) fn build_query_request(
         doc_types: parsed.doc_types.unwrap_or_default(),
         authority_min: parsed.authority_min.map(|a| a.as_str().to_string()),
         tags: parsed.tags.unwrap_or_default(),
+        as_of: parsed.as_of,
+        include_deprecated: parsed.include_deprecated.unwrap_or(false),
         include_proposed: parsed.include_proposed.unwrap_or(false),
-        local_only: parsed.local_only.unwrap_or(false),
-    };
-    Ok((req, include_deprecated, expand_top))
+        include_visual: parsed.include_visual,
+        limit,
+        expand_top,
+        session_id: Some(session_id.to_string()),
+        ..Default::default()
+    })
 }
 
 async fn execute_known_tool(
     engine: &Arc<BrainEngine>,
     tool_name: &str,
     args: Value,
+    session_id: &str,
 ) -> KbResult<Value> {
     match tool_name {
-        "kb_query" => {
-            let parsed: KbQueryArgs =
+        "kb_search" => {
+            let parsed: KbSearchArgs =
                 serde_json::from_value(args).map_err(|e| KbError::BadRequest(e.to_string()))?;
-            let (req, include_deprecated, expand_top) = build_query_request(parsed)?;
+            let req = build_search_request(parsed, session_id)?;
             // STRICT FAIL-CLOSED PRIVACY: MCP tool calls ALWAYS execute under `CallerContext::McpAgent`!
-            let mut resp = engine.kb_query(&req, CallerContext::McpAgent).await?;
+            let resp = engine.kb_search(&req, CallerContext::McpAgent).await?;
+            serde_json::to_value(resp).map_err(|e| KbError::Internal(e.to_string()))
+        }
 
-            if !include_deprecated {
-                resp.hits
-                    .retain(|h| h.status != "deprecated" && h.status != "superseded");
-            }
-            if let Some(expand_top) = expand_top {
-                for (idx, hit) in resp.hits.iter_mut().enumerate() {
-                    if idx >= expand_top && hit.disclosure_level == "L2" {
-                        hit.disclosure_level = "L0".to_string();
-                        hit.content.clear();
-                    }
-                }
-            }
+        "kb_outline" => {
+            let parsed: KbOutlineArgs =
+                serde_json::from_value(args).map_err(|e| KbError::BadRequest(e.to_string()))?;
+            let validated_target = validate_mcp_target_uri(engine, &parsed.target)?;
+            let req = OutlineRequest {
+                target: validated_target,
+                session_id: Some(session_id.to_string()),
+            };
+            let resp = engine.kb_outline(&req, CallerContext::McpAgent)?;
             serde_json::to_value(resp).map_err(|e| KbError::Internal(e.to_string()))
         }
 
         "kb_read" => {
             let parsed: KbReadArgs =
                 serde_json::from_value(args).map_err(|e| KbError::BadRequest(e.to_string()))?;
-            let section = parsed.section.or(parsed.section_id);
             let target_trimmed = parsed.target.trim();
 
             if target_trimmed.starts_with("kb://outline/")
@@ -679,64 +745,39 @@ async fn execute_known_tool(
                 return serde_json::to_value(resp).map_err(|e| KbError::Internal(e.to_string()));
             }
 
-            // Apply strict UTF-8 + double-percent-encoding traversal & privacy checks on all
+            // Apply strict UTF-8 + double-percent-encoding traversal & live privacy checks on all
             // `kb://` URIs passed to `kb_read` (parity with `resources/read`).
-            let validated_target = if target_trimmed == "kb://status" {
-                target_trimmed.to_string()
-            } else if let Some(tail) = target_trimmed.strip_prefix("kb://doc/") {
-                let norm = decode_and_validate_mcp_resource_path(engine, tail)?;
-                format!("kb://doc/{norm}")
-            } else if let Some(tail) = target_trimmed.strip_prefix("kb://toc/") {
-                let norm = decode_and_validate_mcp_resource_path(engine, tail)?;
-                format!("kb://toc/{norm}")
-            } else if let Some(tail) = target_trimmed.strip_prefix("kb://claims/") {
-                let norm = decode_and_validate_mcp_resource_path(engine, tail)?;
-                format!("kb://claims/{norm}")
-            } else if target_trimmed.starts_with("kb://") {
-                return Err(KbError::BadRequest(format!(
-                    "unsupported kb:// URI `{target_trimmed}`"
-                )));
-            } else {
-                parsed.target
-            };
+            let validated_target = validate_mcp_target_uri(engine, target_trimmed)?;
 
-            if matches!(parsed.view, Some(KbReadViewArg::Links)) {
-                let raw_tail = validated_target
-                    .strip_prefix("kb://doc/")
-                    .or_else(|| validated_target.strip_prefix("kb://links/"))
-                    .unwrap_or(&validated_target);
-                let norm = decode_and_validate_mcp_resource_path(engine, raw_tail)?;
-                let resp = read_document_links_mcp(engine, &norm)?;
-                return serde_json::to_value(resp).map_err(|e| KbError::Internal(e.to_string()));
-            }
-
-            let view = match parsed.view.unwrap_or(KbReadViewArg::Snippet) {
-                KbReadViewArg::Snippet | KbReadViewArg::Section | KbReadViewArg::Lines => {
-                    ReadView::Snippet
-                }
-                KbReadViewArg::Toc | KbReadViewArg::Outline => ReadView::Toc,
-                KbReadViewArg::Full => ReadView::Full,
+            let view = match parsed.view.unwrap_or(KbReadViewArg::Section) {
+                KbReadViewArg::Section => ReadView::Section,
+                KbReadViewArg::Lines => ReadView::Lines,
                 KbReadViewArg::Frontmatter => ReadView::Frontmatter,
-                KbReadViewArg::Claims => ReadView::Claims,
-                KbReadViewArg::Links => unreachable!("handled above"),
+                KbReadViewArg::Full => ReadView::Full,
+                KbReadViewArg::VisualPage => ReadView::VisualPage,
             };
 
             let req = ReadRequest {
                 target: validated_target,
                 view,
-                section,
+                view_override: None,
+                section: None,
+                section_id: parsed.section_id,
+                include_parent: parsed.include_parent.unwrap_or(false),
                 line_start: parsed.line_start,
                 line_end: parsed.line_end,
+                page_num: parsed.page_num,
+                session_id: Some(session_id.to_string()),
             };
             // Fail-closed MCP read (`is_mcp_agent = true`)
             let resp = engine.kb_read(&req)?;
             serde_json::to_value(resp).map_err(|e| KbError::Internal(e.to_string()))
         }
 
-        "kb_graph" => {
-            let parsed: KbGraphArgs =
+        "kb_traverse" => {
+            let parsed: KbTraverseArgs =
                 serde_json::from_value(args).map_err(|e| KbError::BadRequest(e.to_string()))?;
-            let req = GraphRequest {
+            let req = TraverseRequest {
                 seed_ids: parsed.seed_ids,
                 direction: parsed
                     .direction
@@ -747,14 +788,18 @@ async fn execute_known_tool(
                 hops: parsed.hops.unwrap_or(1),
                 as_of: parsed.as_of,
             };
-            let resp = engine.kb_graph(&req)?;
+            let resp = engine.kb_traverse_with_session(
+                &req,
+                CallerContext::McpAgent,
+                Some(session_id),
+            )?;
             serde_json::to_value(resp).map_err(|e| KbError::Internal(e.to_string()))
         }
 
-        "kb_write" => {
-            let parsed: KbWriteArgs =
+        "kb_propose" => {
+            let parsed: KbProposeArgs =
                 serde_json::from_value(args).map_err(|e| KbError::BadRequest(e.to_string()))?;
-            let req = WriteRequest {
+            let req = ProposeRequest {
                 action: parsed.action.as_str().to_string(),
                 path: parsed.path,
                 content: parsed.content,
@@ -764,6 +809,8 @@ async fn execute_known_tool(
                 title: parsed.title,
                 doc_type: parsed.doc_type.map(|t| t.as_str().to_string()),
                 status: parsed.status.map(|s| s.as_str().to_string()),
+                authority_tier: parsed.authority_tier.map(|a| a.as_str().to_string()),
+                superseded_by: parsed.superseded_by,
                 trust_tier: parsed.trust_tier.map(|t| t.as_str().to_string()),
                 pinned: parsed.pinned,
                 privacy: parsed.privacy.map(|p| p.as_str().to_string()),
@@ -772,6 +819,11 @@ async fn execute_known_tool(
                 valid_until: parsed.valid_until,
                 supersedes: parsed.supersedes,
                 depends_on: parsed.depends_on,
+                applies_to: parsed.applies_to,
+                postmortem_of: parsed.postmortem_of,
+                cites: parsed.cites,
+                implements_policy: parsed.implements_policy,
+                contradicts: parsed.contradicts,
                 domain: parsed.domain,
                 scope: parsed.scope,
                 library: parsed.library,
@@ -779,7 +831,9 @@ async fn execute_known_tool(
                 source_url: parsed.source_url,
             };
             // STRICT FAIL-CLOSED POLICY: MCP writes ALWAYS pass `is_mcp_agent = true`!
-            let resp = engine.kb_write(&req, true).await?;
+            let resp = engine
+                .kb_propose_with_session(&req, true, Some(session_id))
+                .await?;
             serde_json::to_value(resp).map_err(|e| KbError::Internal(e.to_string()))
         }
 
@@ -800,7 +854,7 @@ async fn execute_known_tool(
                 library: parsed.library,
                 version_range: parsed.version_range,
             };
-            // STRICT FAIL-CLOSED POLICY: MCP ingest ALWAYS passes `is_mcp_agent = true`!
+            // STRICT FAIL-CLOSED POLICY: MCP ingests ALWAYS pass `is_mcp_agent = true`!
             let resp = engine.kb_ingest(&req, true).await?;
             serde_json::to_value(resp).map_err(|e| KbError::Internal(e.to_string()))
         }
@@ -812,10 +866,47 @@ async fn execute_known_tool(
                 action: parsed.action.as_str().to_string(),
                 job_id: parsed.job_id,
                 as_of: parsed.as_of,
+                window_days: parsed.window_days,
             };
             engine.kb_admin(&req).await
         }
 
         other => Err(KbError::BadRequest(format!("unknown tool `{other}`"))),
     }
+}
+
+/// Validate percent-encoded `kb://` URIs passed to `kb_read` / `kb_outline` with strict parity
+/// against `resources/read`. Non-`kb://` targets (`doc_id` or plain vault path) pass through to
+/// `BrainEngine`'s canonical path + live privacy checks.
+fn validate_mcp_target_uri(engine: &BrainEngine, target: &str) -> KbResult<String> {
+    let trimmed = target.trim();
+    if trimmed == "kb://status" || trimmed == HOT_CORE_URI {
+        return Ok(trimmed.to_string());
+    }
+    if let Some(tail) = trimmed.strip_prefix("kb://doc/") {
+        let norm = decode_and_validate_mcp_resource_path(engine, tail)?;
+        return Ok(format!("kb://doc/{norm}"));
+    }
+    if let Some(tail) = trimmed.strip_prefix("kb://toc/") {
+        let norm = decode_and_validate_mcp_resource_path(engine, tail)?;
+        return Ok(format!("kb://toc/{norm}"));
+    }
+    if let Some(tail) = trimmed.strip_prefix("kb://outline/") {
+        let norm = decode_and_validate_mcp_resource_path(engine, tail)?;
+        return Ok(format!("kb://outline/{norm}"));
+    }
+    if let Some(tail) = trimmed.strip_prefix("kb://claims/") {
+        let norm = decode_and_validate_mcp_resource_path(engine, tail)?;
+        return Ok(format!("kb://claims/{norm}"));
+    }
+    if let Some(tail) = trimmed.strip_prefix("kb://links/") {
+        let norm = decode_and_validate_mcp_resource_path(engine, tail)?;
+        return Ok(format!("kb://links/{norm}"));
+    }
+    if trimmed.starts_with("kb://") {
+        return Err(KbError::BadRequest(format!(
+            "unsupported kb:// URI `{trimmed}`"
+        )));
+    }
+    Ok(trimmed.to_string())
 }
