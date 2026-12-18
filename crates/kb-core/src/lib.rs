@@ -16,10 +16,12 @@ pub use chunker::{
     ChunkContext, ChunkerConfig, MarkdownChunk, chunk_markdown_ast, format_chunk_breadcrumb,
 };
 pub use config::{
-    CloudConfig, CragConfig, EmbedderConfig, FusionMode, InferenceConfig, InferenceTier, KbConfig,
-    LicensePolicy, LocalRerankerConfig, LocalRerankerProvider, MIN_LANCE_COMPACTION_RETENTION_SECS,
-    PolicyConfig, PolicyVerificationReport, RankingConfig, ServerConfig, SidecarConfig,
-    StorageBackend, StorageConfig, TierAConfig, TierBConfig, TierCConfig, VoyageProfile,
+    CloudConfig, CragConfig, DEFAULT_HOT_CORE_MAX_TOKENS, DEFAULT_OTEL_SERVICE_NAME,
+    DEFAULT_REQUERY_WINDOW_SECS, EmbedderConfig, FusionMode, HARD_CAP_HOT_CORE_MAX_TOKENS,
+    InferenceConfig, InferenceTier, KbConfig, LicensePolicy, LocalRerankerConfig,
+    LocalRerankerProvider, MIN_LANCE_COMPACTION_RETENTION_SECS, OtelConfig, PolicyConfig,
+    PolicyVerificationReport, RankingConfig, ServerConfig, SidecarConfig, StorageBackend,
+    StorageConfig, TelemetryConfig, TierAConfig, TierBConfig, TierCConfig, VoyageProfile,
     WriterConfig, derive_embedding_space_id, is_banned_fp16_model, is_valid_embedding_space_id,
     is_valid_keychain_service_name, lance_vec_table_name, lookup_macos_keychain_secret,
     resolve_cloud_api_key, resolve_cloud_api_key_fast, resolve_voyage_api_key,
@@ -31,8 +33,9 @@ pub use frontmatter::{
     split_frontmatter,
 };
 pub use markdown::{
-    AUTO_FENCE_END, AUTO_FENCE_START, ParsedMarkdown, extract_section, parse_atx_heading,
-    parse_markdown, patch_auto_fence, patch_section, rewrite_wikilinks_safe,
+    AUTO_FENCE_END, AUTO_FENCE_START, ParsedMarkdown, extract_markdown_links, extract_section,
+    parse_atx_heading, parse_markdown, patch_auto_fence, patch_section,
+    resolve_relative_vault_link, rewrite_wikilinks_safe,
 };
 pub use privacy::{
     DEFAULT_LOCAL_ONLY_IGNORE_CONTENT, DEFAULT_LOCAL_ONLY_PATTERNS, LocalOnlyPrivacyFence,

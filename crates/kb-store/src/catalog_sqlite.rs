@@ -12,7 +12,7 @@
 //! - Materialized `temporal_conflicts_cache` + atomic in-memory `CatalogStats` counters eliminate
 //!   all v1 O(N) per-query pre-flight scans and 9-COUNT `stats()` overhead.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -20,12 +20,13 @@ use std::time::Duration;
 use chrono::Utc;
 use kb_core::taxonomy::{normalize_taxonomy_slug, version_range_bounds};
 use kb_core::{
-    AuthorityTier, CachedTemporalConflict, DocStatus, DocumentRecord, KbError, KbResult,
-    LanceOutboxEntry, LocalOnlyPrivacyFence, OutboxOp, OutboxTableKind, PrivacyLevel,
-    StorageConfig, TemporalConflictKind, TrustTier, blake3_hex, pretokenize_identifiers,
-    resolve_vault_path,
+    AuthorityTier, CachedTemporalConflict, DEFAULT_REQUERY_WINDOW_SECS, DocStatus, DocumentRecord,
+    KbError, KbResult, LanceOutboxEntry, LocalOnlyPrivacyFence, OutboxOp, OutboxTableKind,
+    PrivacyLevel, StorageConfig, TemporalConflictKind, TrustTier, blake3_hex,
+    pretokenize_identifiers, resolve_vault_path,
 };
 use parking_lot::Mutex;
+use percent_encoding::percent_decode_str;
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
@@ -37,6 +38,15 @@ use crate::store::PrivacySweepStats;
 
 /// Current catalog control-plane schema version stored in `PRAGMA user_version`.
 pub const CATALOG_SCHEMA_VERSION: i64 = 2;
+
+/// Minimum top-3 impressions required before a document can be flagged as a low-conversion card.
+pub const LOW_CONVERSION_MIN_IMPRESSIONS: usize = 5;
+
+/// Card-to-read conversion rate threshold below which high-impression docs are flagged (`< 5%`).
+pub const LOW_CONVERSION_MAX_RATE: f64 = 0.05;
+
+/// Minimum token/bigram Jaccard similarity required to merge weak queries into the same gap cluster.
+pub const GAP_CLUSTER_MIN_JACCARD: f64 = 0.30;
 
 /// Canonical document row stored in `.kb/catalog.db`'s `documents` table (§2.3A).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,6 +269,83 @@ pub struct CatalogStats {
     pub conflict_count: usize,
     pub read_pool_size: u32,
 }
+
+/// Outgoing and incoming typed links incident on a single document (`O(deg)` indexed lookups).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DocLinksSummary {
+    pub doc_id: String,
+    pub rel_path: String,
+    pub outgoing: Vec<CatalogLink>,
+    pub incoming: Vec<CatalogLink>,
+}
+
+/// Distinct version ranges and active document counts for an indexed library.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryVersionSummary {
+    pub library: String,
+    pub version_ranges: Vec<String>,
+    pub doc_count: usize,
+}
+
+/// Deterministic taxonomy overview of active, non-private, non-proposed catalog documents
+/// powering `kb://standards/hot-core`'s `llms.txt`-style KB Table of Contents.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogTaxonomySummary {
+    pub total_active_docs: usize,
+    pub domains: BTreeMap<String, usize>,
+    pub libraries: Vec<LibraryVersionSummary>,
+    pub doc_counts_by_type: BTreeMap<String, usize>,
+}
+
+/// Per-document top-3 card impression vs `kb_read`/`kb_outline` open conversion statistics.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DocConversionMetric {
+    pub doc_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rel_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub top3_impressions: usize,
+    pub opens: usize,
+    pub conversion_rate: f64,
+    pub low_conversion_flagged: bool,
+}
+
+/// Deterministic cluster of recurring zero-hit or weak (`crag_verdict IN ('low', 'none')`) queries
+/// representing an item in the ranked Missing Documentation Backlog.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DocGapCluster {
+    pub cluster_id: String,
+    pub representative_query: String,
+    pub keywords: Vec<String>,
+    pub query_count: usize,
+    pub low_crag_count: usize,
+    pub zero_hit_count: usize,
+    pub sample_queries: Vec<String>,
+    pub last_seen_epoch: i64,
+}
+
+/// Implicit MCP behavioral telemetry & missing-documentation gap report produced by
+/// [`CatalogSqliteStore::analyze_mcp_trajectories`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DocGapReport {
+    pub window_days: u32,
+    pub requery_window_secs: u64,
+    pub total_events: usize,
+    pub total_searches: usize,
+    pub total_opens: usize,
+    pub requery_count: usize,
+    pub requery_reformulation_rate: f64,
+    pub avg_search_latency_ms: f64,
+    pub avg_search_tokens_returned: f64,
+    pub doc_conversions: Vec<DocConversionMetric>,
+    pub low_conversion_docs: Vec<DocConversionMetric>,
+    pub total_weak_or_zero_hit_queries: usize,
+    pub missing_doc_clusters: Vec<DocGapCluster>,
+}
+
+/// Alias for [`DocGapReport`] when referenced as behavioral trajectory analytics.
+pub type TrajectoryAnalyticsReport = DocGapReport;
 
 #[derive(Debug, Default)]
 struct AtomicCatalogCounters {
@@ -517,6 +604,10 @@ impl CatalogSqliteStore {
              );
              CREATE INDEX IF NOT EXISTS idx_docs_taxonomy
                  ON documents(status, privacy, domain, library);
+             CREATE INDEX IF NOT EXISTS idx_docs_rel_path_lower
+                 ON documents(LOWER(rel_path));
+             CREATE INDEX IF NOT EXISTS idx_docs_hot_core
+                 ON documents(status, privacy, pinned, authority_tier);
              CREATE INDEX IF NOT EXISTS idx_docs_supersedes
                  ON documents(status)
                  WHERE supersedes_json != '[]' OR superseded_by IS NOT NULL;
@@ -625,6 +716,10 @@ impl CatalogSqliteStore {
              );
              CREATE INDEX IF NOT EXISTS idx_trajectories_session
                  ON mcp_trajectories(session_id, ts_epoch);
+             CREATE INDEX IF NOT EXISTS idx_trajectories_ts
+                 ON mcp_trajectories(ts_epoch);
+             CREATE INDEX IF NOT EXISTS idx_trajectories_tool_ts
+                 ON mcp_trajectories(tool_name, ts_epoch);
 
              PRAGMA user_version = 2;",
         )
@@ -963,6 +1058,456 @@ impl CatalogSqliteStore {
         Ok(out)
     }
 
+    /// O(1) primary-key lookup of a single heading section by exact `section_id`.
+    pub fn get_heading_by_id(&self, section_id: &str) -> KbResult<Option<CatalogHeading>> {
+        let trimmed = section_id.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.reader()?;
+        conn.query_row(
+            "SELECT section_id, doc_id, parent_section_id, level, title, breadcrumb,
+                    line_start, line_end, byte_start, byte_end, token_count
+             FROM headings WHERE section_id = ?1",
+            params![trimmed],
+            row_to_catalog_heading,
+        )
+        .optional()
+        .map_err(|e| KbError::Storage(e.to_string()))
+    }
+
+    /// Resolve a heading within `doc_id` by exact `section_id`, fragment slug (`#slug` or `slug`),
+    /// disambiguated breadcrumb (`# Overview > ## Retry Policy` or `Overview > Retry Policy`), or
+    /// plain heading title (case-insensitive). Scoped strictly to `doc_id` (`O(headings_in_doc)`).
+    pub fn find_heading_by_id_or_breadcrumb(
+        &self,
+        doc_id: &str,
+        selector: &str,
+    ) -> KbResult<Option<CatalogHeading>> {
+        let sel = selector.trim();
+        if doc_id.trim().is_empty() || sel.is_empty() {
+            return Ok(None);
+        }
+
+        // Fast O(1) PK path for exact `section_id` or `<doc_id>#<slug>`.
+        if let Some(h) = self.get_heading_by_id(sel)?
+            && h.doc_id == doc_id
+        {
+            return Ok(Some(h));
+        }
+        let prefixed = format!("{doc_id}#{}", sel.trim_start_matches('#'));
+        if let Some(h) = self.get_heading_by_id(&prefixed)?
+            && h.doc_id == doc_id
+        {
+            return Ok(Some(h));
+        }
+
+        let headings = self.list_doc_headings(doc_id)?;
+        if headings.is_empty() {
+            return Ok(None);
+        }
+
+        // 1. Case-insensitive section_id match
+        if let Some(h) = headings.iter().find(|h| {
+            h.section_id.eq_ignore_ascii_case(sel) || h.section_id.eq_ignore_ascii_case(&prefixed)
+        }) {
+            return Ok(Some(h.clone()));
+        }
+
+        // 2. Exact case-insensitive breadcrumb match
+        if let Some(h) = headings
+            .iter()
+            .find(|h| h.breadcrumb.eq_ignore_ascii_case(sel))
+        {
+            return Ok(Some(h.clone()));
+        }
+
+        // 3. Normalized breadcrumb match (strips leading `#` per `>` segment)
+        let norm_sel_bc = normalize_breadcrumb_selector(sel);
+        if !norm_sel_bc.is_empty()
+            && let Some(h) = headings
+                .iter()
+                .find(|h| normalize_breadcrumb_selector(&h.breadcrumb) == norm_sel_bc)
+        {
+            return Ok(Some(h.clone()));
+        }
+
+        // 4. Case-insensitive plain heading title match
+        let plain_title = sel.trim_start_matches('#').trim();
+        if !plain_title.is_empty()
+            && let Some(h) = headings
+                .iter()
+                .find(|h| h.title.eq_ignore_ascii_case(plain_title))
+        {
+            return Ok(Some(h.clone()));
+        }
+
+        // 5. Case-insensitive fragment slug match (`doc_id#<slug>`)
+        let frag = sel.trim_start_matches('#').trim();
+        let frag_slug = slugify_selector(frag);
+        if !frag.is_empty()
+            && let Some(h) = headings.iter().find(|h| {
+                h.section_id
+                    .split_once('#')
+                    .map(|(_, s)| s.eq_ignore_ascii_case(frag) || s.eq_ignore_ascii_case(&frag_slug))
+                    .unwrap_or(false)
+            })
+        {
+            return Ok(Some(h.clone()));
+        }
+
+        Ok(None)
+    }
+
+    /// O(1) primary-key join returning the parent heading of `section_id`, if any.
+    pub fn get_parent_heading(&self, section_id: &str) -> KbResult<Option<CatalogHeading>> {
+        let trimmed = section_id.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.reader()?;
+        conn.query_row(
+            "SELECT p.section_id, p.doc_id, p.parent_section_id, p.level, p.title, p.breadcrumb,
+                    p.line_start, p.line_end, p.byte_start, p.byte_end, p.token_count
+             FROM headings c
+             JOIN headings p ON p.section_id = c.parent_section_id
+             WHERE c.section_id = ?1",
+            params![trimmed],
+            row_to_catalog_heading,
+        )
+        .optional()
+        .map_err(|e| KbError::Storage(e.to_string()))
+    }
+
+    /// Resolve a document target specified as `doc_id`, vault-relative `rel_path`, `kb://` URI
+    /// (`kb://doc/...`, `kb://outline/...`, `kb://toc/...`, `kb://links/...`, `kb://claims/...`),
+    /// `doc:<path>` key, `[[wikilink]]`, or bare filename stem using indexed O(1)/O(log N) lookups.
+    pub fn resolve_doc_id_or_path(&self, target: &str) -> KbResult<Option<CatalogDocument>> {
+        let conn = self.reader()?;
+        resolve_doc_target_on_conn(&conn, target)
+    }
+
+    /// O(deg) lookup of outgoing and incoming typed links incident on `doc_id`
+    /// (uses `idx_links_src` and `idx_links_dst` with zero full-table scans).
+    pub fn list_doc_links_for_traverse(&self, doc_id: &str) -> KbResult<DocLinksSummary> {
+        self.list_doc_links_for_traverse_filtered(doc_id, false)
+    }
+
+    /// O(deg) lookup of outgoing and incoming typed links incident on `doc_id`, optionally
+    /// excluding `local_only` documents and links from `local_only` sources fail-closed.
+    pub fn list_doc_links_for_traverse_filtered(
+        &self,
+        doc_id: &str,
+        exclude_local_only: bool,
+    ) -> KbResult<DocLinksSummary> {
+        let Some(doc) = self.get_document_by_id(doc_id)? else {
+            return Ok(DocLinksSummary {
+                doc_id: doc_id.to_string(),
+                rel_path: String::new(),
+                outgoing: Vec::new(),
+                incoming: Vec::new(),
+            });
+        };
+        if exclude_local_only && doc.privacy == PrivacyLevel::LocalOnly {
+            return Ok(DocLinksSummary {
+                doc_id: doc.doc_id,
+                rel_path: String::new(),
+                outgoing: Vec::new(),
+                incoming: Vec::new(),
+            });
+        }
+
+        let conn = self.reader()?;
+        let out_sql = if exclude_local_only {
+            "SELECT link_id, source_doc_id, target_key, edge_kind, weight, evidence_span,
+                    valid_from_epoch, valid_until_epoch, source_privacy, created_at
+             FROM links
+             WHERE source_doc_id = ?1 AND source_privacy != 'local_only'
+             ORDER BY edge_kind ASC, target_key ASC, link_id ASC"
+        } else {
+            "SELECT link_id, source_doc_id, target_key, edge_kind, weight, evidence_span,
+                    valid_from_epoch, valid_until_epoch, source_privacy, created_at
+             FROM links
+             WHERE source_doc_id = ?1
+             ORDER BY edge_kind ASC, target_key ASC, link_id ASC"
+        };
+        let mut outgoing = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(out_sql)
+                .map_err(|e| KbError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![doc.doc_id], row_to_catalog_link)
+                .map_err(|e| KbError::Storage(e.to_string()))?;
+            for r in rows {
+                outgoing.push(r.map_err(|e| KbError::Storage(e.to_string()))?);
+            }
+        }
+
+        let candidate_keys = build_doc_target_keys(&doc);
+        let mut incoming = Vec::new();
+        let mut seen_in: HashSet<String> = HashSet::new();
+        for group in candidate_keys.chunks(500) {
+            let placeholders = vec!["?"; group.len()].join(", ");
+            let mut in_sql = format!(
+                "SELECT link_id, source_doc_id, target_key, edge_kind, weight, evidence_span,
+                        valid_from_epoch, valid_until_epoch, source_privacy, created_at
+                 FROM links
+                 WHERE target_key IN ({placeholders}) AND source_doc_id != ?{}",
+                group.len() + 1
+            );
+            if exclude_local_only {
+                in_sql.push_str(" AND source_privacy != 'local_only'");
+            }
+            in_sql.push_str(" ORDER BY edge_kind ASC, source_doc_id ASC, link_id ASC");
+
+            let mut bound: Vec<String> = Vec::with_capacity(group.len() + 1);
+            bound.extend(group.iter().cloned());
+            bound.push(doc.doc_id.clone());
+
+            let mut stmt = conn
+                .prepare(&in_sql)
+                .map_err(|e| KbError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params_from_iter(bound.iter()), row_to_catalog_link)
+                .map_err(|e| KbError::Storage(e.to_string()))?;
+            for r in rows {
+                let link = r.map_err(|e| KbError::Storage(e.to_string()))?;
+                if seen_in.insert(link.link_id.clone()) {
+                    incoming.push(link);
+                }
+            }
+        }
+
+        Ok(DocLinksSummary {
+            doc_id: doc.doc_id,
+            rel_path: doc.rel_path,
+            outgoing,
+            incoming,
+        })
+    }
+
+    /// Return all active, non-`local_only`, non-`proposed/` documents eligible for the
+    /// `kb://standards/hot-core` CAG constitution (`pinned = 1 OR authority_tier = 'canonical_standard'`),
+    /// ordered deterministically by semantic `authority_tier DESC, pinned DESC, rel_path ASC`.
+    pub fn list_hot_core_candidates(&self) -> KbResult<Vec<CatalogDocument>> {
+        let conn = self.reader()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT doc_id, rel_path, title, doc_type, authority_tier, status, superseded_by,
+                        trust_tier, privacy, pinned, domain, scope, library, version_range,
+                        version_min_num, version_max_num, tags_json, applies_to_json, supersedes_json,
+                        source_url, valid_from_epoch, valid_until_epoch, ingested_at_epoch,
+                        content_hash, chunk_merkle_root, token_count, l0_abstract, updated_at
+                 FROM documents
+                 WHERE status = 'active'
+                   AND privacy != 'local_only'
+                   AND LOWER(rel_path) NOT LIKE 'proposed/%'
+                   AND (pinned = 1 OR authority_tier = 'canonical_standard')
+                 ORDER BY
+                   CASE authority_tier
+                     WHEN 'canonical_standard' THEN 5
+                     WHEN 'decision_record' THEN 4
+                     WHEN 'architecture_spec' THEN 3
+                     WHEN 'operational_memory' THEN 2
+                     WHEN 'external_doc' THEN 1
+                     ELSE 0
+                   END DESC,
+                   pinned DESC,
+                   rel_path ASC",
+            )
+            .map_err(|e| KbError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], row_to_catalog_doc)
+            .map_err(|e| KbError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| KbError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    /// Return a deterministic taxonomy summary (domains, libraries with distinct sorted
+    /// `version_range`s, doc counts by `doc_type`, total active docs) excluding `local_only`
+    /// and `proposed/` documents.
+    pub fn catalog_taxonomy_summary(&self) -> KbResult<CatalogTaxonomySummary> {
+        self.catalog_taxonomy_summary_filtered(|_| true)
+    }
+
+    /// Return a deterministic taxonomy summary with an additional live path predicate
+    /// (e.g. `|p| !privacy_fence.is_local_only(p)`) to guarantee zero live-edit privacy leakage.
+    pub fn catalog_taxonomy_summary_filtered<F>(
+        &self,
+        allow_rel_path: F,
+    ) -> KbResult<CatalogTaxonomySummary>
+    where
+        F: Fn(&str) -> bool,
+    {
+        let conn = self.reader()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT rel_path, doc_type, domain, library, version_range
+                 FROM documents
+                 WHERE status = 'active'
+                   AND privacy != 'local_only'
+                   AND LOWER(rel_path) NOT LIKE 'proposed/%'
+                 ORDER BY rel_path ASC",
+            )
+            .map_err(|e| KbError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            })
+            .map_err(|e| KbError::Storage(e.to_string()))?;
+
+        let mut total_active_docs = 0usize;
+        let mut domains: BTreeMap<String, usize> = BTreeMap::new();
+        let mut doc_counts_by_type: BTreeMap<String, usize> = BTreeMap::new();
+        let mut lib_acc: BTreeMap<String, (BTreeSet<String>, usize)> = BTreeMap::new();
+
+        for row in rows {
+            let (rel_path, doc_type, domain, library, version_range) =
+                row.map_err(|e| KbError::Storage(e.to_string()))?;
+            if !allow_rel_path(&rel_path) {
+                continue;
+            }
+            total_active_docs += 1;
+
+            let clean_type = doc_type.trim().to_ascii_lowercase();
+            let type_key = if clean_type.is_empty() {
+                "note".to_string()
+            } else {
+                clean_type
+            };
+            *doc_counts_by_type.entry(type_key).or_insert(0) += 1;
+
+            if let Some(dom) = domain
+                && let Some(slug) = normalize_taxonomy_slug(&dom)
+            {
+                *domains.entry(slug).or_insert(0) += 1;
+            }
+
+            if let Some(lib) = library
+                && let Some(slug) = normalize_taxonomy_slug(&lib)
+            {
+                let entry = lib_acc.entry(slug).or_default();
+                entry.1 += 1;
+                if let Some(vr) = version_range {
+                    let clean_vr = vr.trim();
+                    if !clean_vr.is_empty() {
+                        entry.0.insert(clean_vr.to_string());
+                    }
+                }
+            }
+        }
+
+        let libraries = lib_acc
+            .into_iter()
+            .map(|(library, (ranges, doc_count))| LibraryVersionSummary {
+                library,
+                version_ranges: ranges.into_iter().collect(),
+                doc_count,
+            })
+            .collect();
+
+        Ok(CatalogTaxonomySummary {
+            total_active_docs,
+            domains,
+            libraries,
+            doc_counts_by_type,
+        })
+    }
+
+    /// Update `superseded_by` on `target_doc_id` and incrementally refresh `temporal_conflicts_cache`.
+    pub fn set_document_superseded_by(
+        &self,
+        target_doc_id: &str,
+        superseded_by: Option<&str>,
+    ) -> KbResult<bool> {
+        let mut conn = self.writer.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| KbError::Storage(e.to_string()))?;
+        let now = Utc::now().timestamp();
+        let clean = superseded_by
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let updated = tx
+            .execute(
+                "UPDATE documents SET superseded_by = ?1, updated_at = ?2 WHERE doc_id = ?3",
+                params![clean, now, target_doc_id],
+            )
+            .map_err(|e| KbError::Storage(e.to_string()))?;
+        let mut conflict_delta: isize = 0;
+        if updated > 0
+            && let Some(doc) = load_doc_by_id_on_conn(&tx, target_doc_id)?
+        {
+            let (delta, _) = refresh_conflicts_for_doc_in_tx(&tx, &doc, now)?;
+            conflict_delta += delta;
+        }
+        tx.commit().map_err(|e| KbError::Storage(e.to_string()))?;
+        AtomicCatalogCounters::apply_delta(&self.counters.conflict_count, conflict_delta);
+        Ok(updated > 0)
+    }
+
+    /// Reconcile reverse `superseded_by` links across all active documents declaring `supersedes`
+    /// (respecting privacy boundaries so `local_only` docs never leak paths onto `standard` docs)
+    /// and keep `temporal_conflicts_cache` synchronized. Returns the count of updated targets.
+    pub fn reconcile_supersession_links(&self) -> KbResult<usize> {
+        let mut conn = self.writer.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| KbError::Storage(e.to_string()))?;
+        let now = Utc::now().timestamp();
+
+        let superseders: Vec<CatalogDocument> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT doc_id, rel_path, title, doc_type, authority_tier, status, superseded_by,
+                            trust_tier, privacy, pinned, domain, scope, library, version_range,
+                            version_min_num, version_max_num, tags_json, applies_to_json, supersedes_json,
+                            source_url, valid_from_epoch, valid_until_epoch, ingested_at_epoch,
+                            content_hash, chunk_merkle_root, token_count, l0_abstract, updated_at
+                     FROM documents
+                     WHERE status != 'proposed'
+                       AND supersedes_json != '[]'
+                       AND LOWER(rel_path) NOT LIKE 'proposed/%'
+                     ORDER BY
+                       CASE status WHEN 'active' THEN 0 ELSE 1 END ASC,
+                       rel_path ASC",
+                )
+                .map_err(|e| KbError::Storage(e.to_string()))?;
+            stmt.query_map([], row_to_catalog_doc)
+                .map_err(|e| KbError::Storage(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KbError::Storage(e.to_string()))?
+        };
+
+        let mut updated_count = 0usize;
+        let mut conflict_delta: isize = 0;
+
+        for newer in &superseders {
+            let (changed_ids, c_delta) =
+                apply_reverse_supersession_for_doc_in_tx(&tx, newer, now)?;
+            updated_count += changed_ids.len();
+            conflict_delta += c_delta;
+            let (self_delta, _) = refresh_conflicts_for_doc_in_tx(&tx, newer, now)?;
+            conflict_delta += self_delta;
+        }
+
+        tx.commit().map_err(|e| KbError::Storage(e.to_string()))?;
+        AtomicCatalogCounters::apply_delta(&self.counters.conflict_count, conflict_delta);
+        Ok(updated_count)
+    }
+
     /// Concurrent read listing of outgoing deterministic links for a document.
     pub fn list_doc_links(&self, doc_id: &str) -> KbResult<Vec<CatalogLink>> {
         let conn = self.reader()?;
@@ -1119,6 +1664,17 @@ impl CatalogSqliteStore {
 
         if prev_doc.is_none() {
             doc_delta += 1;
+        }
+
+        // If this document didn't explicitly declare `superseded_by`, inherit reverse supersession
+        // from any already-indexed active, privacy-compatible document that supersedes it.
+        if doc
+            .superseded_by
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+            && let Some(active_superseder) = find_active_superseder_in_tx(&tx, &doc)?
+        {
+            doc.superseded_by = Some(active_superseder);
         }
 
         tx.execute(
@@ -1418,6 +1974,26 @@ impl CatalogSqliteStore {
             )
             .map_err(|e| KbError::Storage(e.to_string()))?;
             link_delta += 1;
+        }
+
+        // Propagate reverse `superseded_by` links when a non-proposed doc declares `supersedes`,
+        // and clean up stale reverse pointers if `supersedes` was edited or doc became `proposed`.
+        if let Some(ref old) = prev_doc
+            && !old.supersedes.is_empty()
+            && (doc.status == DocStatus::Proposed || old.supersedes != doc.supersedes)
+        {
+            tx.execute(
+                "UPDATE documents SET superseded_by = NULL, updated_at = ?1 WHERE superseded_by = ?2",
+                params![now, old.rel_path],
+            )
+            .map_err(|e| KbError::Storage(e.to_string()))?;
+        }
+        if doc.status != DocStatus::Proposed
+            && !doc.supersedes.is_empty()
+            && !doc.rel_path.to_ascii_lowercase().starts_with("proposed/")
+        {
+            let (_, rev_c_delta) = apply_reverse_supersession_for_doc_in_tx(&tx, &doc, now)?;
+            conflict_delta += rev_c_delta;
         }
 
         // Incrementally refresh materialized temporal_conflicts_cache for this doc.
@@ -2150,6 +2726,245 @@ impl CatalogSqliteStore {
         Ok(out)
     }
 
+    /// Analyze implicit MCP behavioral trajectories over the trailing `window_days` (or all time
+    /// when `window_days == 0`) using the default `DEFAULT_REQUERY_WINDOW_SECS` (15s).
+    pub fn analyze_mcp_trajectories_default(&self, window_days: u32) -> KbResult<DocGapReport> {
+        self.analyze_mcp_trajectories(window_days, DEFAULT_REQUERY_WINDOW_SECS)
+    }
+
+    /// Analyze implicit MCP behavioral trajectories over the trailing `window_days` (or all time
+    /// when `window_days == 0`), computing:
+    /// - Re-query reformulation rate (`kb_search` followed within `requery_window_secs` by another
+    ///   `kb_search` in the same `session_id` with 0 intervening `kb_read`/`kb_outline` calls)
+    /// - Card-to-read conversion rate per document (flagging high-impression top-3 docs with
+    ///   `< 5%` `kb_read`/`kb_outline` opens; redacting/excluding `local_only` docs fail-closed)
+    /// - Deterministic token/bigram Jaccard clustering of zero-hit / `crag_verdict IN ('low','none')`
+    ///   queries (with `query_hash` fallback when `query_norm_redacted` is absent) producing a
+    ///   ranked Missing Documentation Backlog (`missing_doc_clusters`).
+    pub fn analyze_mcp_trajectories(
+        &self,
+        window_days: u32,
+        requery_window_secs: u64,
+    ) -> KbResult<DocGapReport> {
+        let effective_requery_secs = if requery_window_secs == 0 {
+            DEFAULT_REQUERY_WINDOW_SECS
+        } else {
+            requery_window_secs
+        };
+        let cutoff_epoch = if window_days == 0 {
+            i64::MIN
+        } else {
+            Utc::now()
+                .timestamp()
+                .saturating_sub(i64::from(window_days).saturating_mul(86_400))
+        };
+
+        let events: Vec<McpTrajectoryEvent> = {
+            let conn = self.reader()?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT event_id, session_id, ts_epoch, tool_name, query_hash, query_norm_redacted,
+                            crag_verdict, top_doc_ids_json, opened_doc_id, opened_section_id,
+                            latency_ms, tokens_returned, degraded_reason
+                     FROM mcp_trajectories
+                     WHERE ts_epoch >= ?1
+                     ORDER BY session_id ASC, ts_epoch ASC, event_id ASC",
+                )
+                .map_err(|e| KbError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![cutoff_epoch], |r| {
+                    let top_json: Option<String> = r.get(7)?;
+                    let top_doc_ids = top_json
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+                        .unwrap_or_default();
+                    Ok(McpTrajectoryEvent {
+                        event_id: Some(r.get(0)?),
+                        session_id: r.get(1)?,
+                        ts_epoch: r.get(2)?,
+                        tool_name: r.get(3)?,
+                        query_hash: r.get(4)?,
+                        query_norm_redacted: r.get(5)?,
+                        crag_verdict: r.get(6)?,
+                        top_doc_ids,
+                        opened_doc_id: r.get(8)?,
+                        opened_section_id: r.get(9)?,
+                        latency_ms: r.get::<_, i64>(10)?.max(0) as u64,
+                        tokens_returned: r.get::<_, i64>(11)?.max(0) as usize,
+                        degraded_reason: r.get(12)?,
+                    })
+                })
+                .map_err(|e| KbError::Storage(e.to_string()))?;
+            let mut list = Vec::new();
+            for r in rows {
+                list.push(r.map_err(|e| KbError::Storage(e.to_string()))?);
+            }
+            list
+        };
+
+        let total_events = events.len();
+        let mut total_searches = 0usize;
+        let mut total_opens = 0usize;
+        let mut requery_count = 0usize;
+        let mut search_latency_sum: u128 = 0;
+        let mut search_tokens_sum: u128 = 0;
+
+        // Track last search timestamp per session (cleared on any kb_read / kb_outline).
+        let mut last_search_ts_by_session: HashMap<&str, i64> = HashMap::new();
+        let mut top3_impressions: HashMap<String, usize> = HashMap::new();
+        let mut doc_opens: HashMap<String, usize> = HashMap::new();
+        let mut weak_queries: Vec<WeakQuerySample> = Vec::new();
+
+        for ev in &events {
+            let tool = ev.tool_name.trim().to_ascii_lowercase();
+            let is_search = tool == "kb_search" || tool == "kb_query";
+            let is_open = tool == "kb_read" || tool == "kb_outline";
+
+            if is_search {
+                total_searches += 1;
+                search_latency_sum += u128::from(ev.latency_ms);
+                search_tokens_sum += ev.tokens_returned as u128;
+
+                if let Some(&prev_ts) = last_search_ts_by_session.get(ev.session_id.as_str())
+                    && ev.ts_epoch >= prev_ts
+                    && (ev.ts_epoch - prev_ts) as u64 <= effective_requery_secs
+                {
+                    requery_count += 1;
+                }
+                last_search_ts_by_session.insert(ev.session_id.as_str(), ev.ts_epoch);
+
+                // Count top-3 card impressions (deduplicated within a single search response).
+                let mut seen_in_search: HashSet<&str> = HashSet::new();
+                for doc_id in ev.top_doc_ids.iter().take(3) {
+                    let clean = doc_id.trim();
+                    if !clean.is_empty() && seen_in_search.insert(clean) {
+                        *top3_impressions.entry(clean.to_string()).or_insert(0) += 1;
+                    }
+                }
+
+                // Collect zero-hit or low/none CRAG queries for missing-doc backlog clustering.
+                let is_zero_hit = ev.top_doc_ids.is_empty();
+                let is_low_crag = ev
+                    .crag_verdict
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|v| v.eq_ignore_ascii_case("low") || v.eq_ignore_ascii_case("none"));
+                if is_zero_hit || is_low_crag {
+                    let raw_label = ev
+                        .query_norm_redacted
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| (s.to_string(), false))
+                        .or_else(|| {
+                            ev.query_hash
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|h| (format!("query_hash:{h}"), true))
+                        });
+                    if let Some((label, is_hash_fallback)) = raw_label {
+                        weak_queries.push(WeakQuerySample {
+                            label,
+                            is_hash_fallback,
+                            is_zero_hit,
+                            is_low_crag,
+                            ts_epoch: ev.ts_epoch,
+                        });
+                    }
+                }
+            } else if is_open {
+                total_opens += 1;
+                last_search_ts_by_session.remove(ev.session_id.as_str());
+                if let Some(ref opened) = ev.opened_doc_id {
+                    let clean = opened.trim();
+                    if !clean.is_empty() {
+                        *doc_opens.entry(clean.to_string()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
+        // Hydrate impressed document metadata in one O(1) batch query and enforce privacy fail-closed.
+        let impressed_ids: Vec<String> = top3_impressions.keys().cloned().collect();
+        let docs_by_id = self.get_documents_by_ids(&impressed_ids)?;
+        let mut doc_conversions: Vec<DocConversionMetric> = Vec::new();
+        for (doc_id, impressions) in top3_impressions {
+            let doc_meta = docs_by_id.get(&doc_id);
+            if doc_meta.is_some_and(|d| d.privacy == PrivacyLevel::LocalOnly) {
+                continue;
+            }
+            let mut opens = doc_opens.get(&doc_id).copied().unwrap_or(0);
+            if let Some(doc) = doc_meta
+                && doc.rel_path != doc_id
+            {
+                opens += doc_opens.get(&doc.rel_path).copied().unwrap_or(0);
+            }
+            let conversion_rate = opens as f64 / impressions as f64;
+            let low_conversion_flagged =
+                impressions >= LOW_CONVERSION_MIN_IMPRESSIONS && conversion_rate < LOW_CONVERSION_MAX_RATE;
+            doc_conversions.push(DocConversionMetric {
+                doc_id,
+                rel_path: doc_meta.map(|d| d.rel_path.clone()),
+                title: doc_meta.map(|d| d.title.clone()),
+                top3_impressions: impressions,
+                opens,
+                conversion_rate,
+                low_conversion_flagged,
+            });
+        }
+        doc_conversions.sort_by(|a, b| {
+            b.top3_impressions
+                .cmp(&a.top3_impressions)
+                .then_with(|| {
+                    a.conversion_rate
+                        .partial_cmp(&b.conversion_rate)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| a.doc_id.cmp(&b.doc_id))
+        });
+        let low_conversion_docs: Vec<DocConversionMetric> = doc_conversions
+            .iter()
+            .filter(|m| m.low_conversion_flagged)
+            .cloned()
+            .collect();
+
+        let total_weak_or_zero_hit_queries = weak_queries.len();
+        let missing_doc_clusters = cluster_weak_queries(weak_queries);
+
+        let requery_reformulation_rate = if total_searches > 0 {
+            requery_count as f64 / total_searches as f64
+        } else {
+            0.0
+        };
+        let avg_search_latency_ms = if total_searches > 0 {
+            search_latency_sum as f64 / total_searches as f64
+        } else {
+            0.0
+        };
+        let avg_search_tokens_returned = if total_searches > 0 {
+            search_tokens_sum as f64 / total_searches as f64
+        } else {
+            0.0
+        };
+
+        Ok(DocGapReport {
+            window_days,
+            requery_window_secs: effective_requery_secs,
+            total_events,
+            total_searches,
+            total_opens,
+            requery_count,
+            requery_reformulation_rate,
+            avg_search_latency_ms,
+            avg_search_tokens_returned,
+            doc_conversions,
+            low_conversion_docs,
+            total_weak_or_zero_hit_queries,
+            missing_doc_clusters,
+        })
+    }
+
     /// Run passive WAL checkpoint and SQLite query planner optimize.
     pub fn checkpoint_and_optimize(&self) -> KbResult<()> {
         let conn = self.writer.lock();
@@ -2172,16 +2987,15 @@ struct DeleteTxSummary {
 }
 
 fn delete_doc_in_tx(conn: &Connection, doc_id: &str, now: i64) -> KbResult<DeleteTxSummary> {
-    let exists: bool = conn
+    let deleted_rel_path: Option<String> = conn
         .query_row(
-            "SELECT 1 FROM documents WHERE doc_id = ?1",
+            "SELECT rel_path FROM documents WHERE doc_id = ?1",
             params![doc_id],
-            |_| Ok(true),
+            |r| r.get(0),
         )
         .optional()
-        .map_err(|e| KbError::Storage(e.to_string()))?
-        .unwrap_or(false);
-    if !exists {
+        .map_err(|e| KbError::Storage(e.to_string()))?;
+    let Some(deleted_rel_path) = deleted_rel_path else {
         return Ok(DeleteTxSummary {
             deleted: false,
             chunks_deleted: 0,
@@ -2190,7 +3004,7 @@ fn delete_doc_in_tx(conn: &Connection, doc_id: &str, now: i64) -> KbResult<Delet
             conflicts_deleted: 0,
             outbox_enqueued: 0,
         });
-    }
+    };
 
     let chunks_deleted: usize = conn
         .query_row(
@@ -2312,6 +3126,11 @@ fn delete_doc_in_tx(conn: &Connection, doc_id: &str, now: i64) -> KbResult<Delet
 
     conn.execute("DELETE FROM documents WHERE doc_id = ?1", params![doc_id])
         .map_err(|e| KbError::Storage(e.to_string()))?;
+    conn.execute(
+        "UPDATE documents SET superseded_by = NULL WHERE superseded_by = ?1",
+        params![deleted_rel_path],
+    )
+    .map_err(|e| KbError::Storage(e.to_string()))?;
 
     Ok(DeleteTxSummary {
         deleted: true,
@@ -2533,59 +3352,639 @@ fn insert_conflict_if_absent(
     Ok(rows)
 }
 
-fn doc_references_target(source: &CatalogDocument, target: &CatalogDocument) -> bool {
-    let target_stem = target
-        .rel_path
+fn normalize_doc_ref_token(raw: &str) -> String {
+    let stripped = raw
+        .trim()
+        .trim_start_matches("[[")
+        .trim_end_matches("]]")
+        .split('|')
+        .next()
+        .unwrap_or("")
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .replace('\\', "/");
+    stripped
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn doc_matches_normalized_ref(norm_ref: &str, target: &CatalogDocument) -> bool {
+    if norm_ref.is_empty() {
+        return false;
+    }
+    let target_path_lc = target.rel_path.to_ascii_lowercase();
+    let target_path_no_ext = target_path_lc
+        .strip_suffix(".markdown")
+        .or_else(|| target_path_lc.strip_suffix(".md"))
+        .unwrap_or(&target_path_lc);
+    let target_filename = target_path_lc
         .rsplit('/')
         .next()
-        .unwrap_or(&target.rel_path)
-        .trim_end_matches(".md")
-        .to_ascii_lowercase();
-    let target_path_lc = target.rel_path.to_ascii_lowercase();
-    let target_title_lc = target.title.to_ascii_lowercase();
-    let target_id_lc = target.doc_id.to_ascii_lowercase();
+        .unwrap_or(&target_path_lc);
+    let target_stem = target_filename
+        .strip_suffix(".markdown")
+        .or_else(|| target_filename.strip_suffix(".md"))
+        .unwrap_or(target_filename);
 
-    let matches_ref = |raw: &str| {
-        let norm = raw
-            .trim()
-            .trim_start_matches("[[")
-            .trim_end_matches("]]")
-            .trim()
-            .to_ascii_lowercase();
-        !norm.is_empty()
-            && (norm == target_id_lc
-                || norm == target_path_lc
-                || norm == target_stem
-                || norm == target_title_lc)
-    };
+    norm_ref == target.doc_id.to_ascii_lowercase()
+        || norm_ref == target_path_lc
+        || norm_ref == target_path_no_ext
+        || norm_ref == target_filename
+        || norm_ref == target_stem
+        || (!target.title.is_empty() && norm_ref == target.title.to_ascii_lowercase())
+}
 
-    if source.supersedes.iter().any(|s| matches_ref(s)) {
+fn doc_references_target(source: &CatalogDocument, target: &CatalogDocument) -> bool {
+    if source
+        .supersedes
+        .iter()
+        .any(|s| doc_matches_normalized_ref(&normalize_doc_ref_token(s), target))
+    {
         return true;
     }
     if let Some(ref sup_by) = target.superseded_by {
-        let source_stem = source
-            .rel_path
-            .rsplit('/')
-            .next()
-            .unwrap_or(&source.rel_path)
-            .trim_end_matches(".md")
-            .to_ascii_lowercase();
-        let norm = sup_by
-            .trim()
-            .trim_start_matches("[[")
-            .trim_end_matches("]]")
-            .trim()
-            .to_ascii_lowercase();
-        if !norm.is_empty()
-            && (norm == source.doc_id.to_ascii_lowercase()
-                || norm == source.rel_path.to_ascii_lowercase()
-                || norm == source_stem
-                || norm == source.title.to_ascii_lowercase())
-        {
+        let norm = normalize_doc_ref_token(sup_by);
+        if doc_matches_normalized_ref(&norm, source) {
             return true;
         }
     }
     false
+}
+
+fn load_doc_by_id_on_conn(conn: &Connection, doc_id: &str) -> KbResult<Option<CatalogDocument>> {
+    conn.query_row(
+        "SELECT doc_id, rel_path, title, doc_type, authority_tier, status, superseded_by,
+                trust_tier, privacy, pinned, domain, scope, library, version_range,
+                version_min_num, version_max_num, tags_json, applies_to_json, supersedes_json,
+                source_url, valid_from_epoch, valid_until_epoch, ingested_at_epoch,
+                content_hash, chunk_merkle_root, token_count, l0_abstract, updated_at
+         FROM documents WHERE doc_id = ?1",
+        params![doc_id],
+        row_to_catalog_doc,
+    )
+    .optional()
+    .map_err(|e| KbError::Storage(e.to_string()))
+}
+
+fn clean_doc_lookup_target(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    for prefix in [
+        "kb://doc/",
+        "kb://outline/",
+        "kb://toc/",
+        "kb://links/",
+        "kb://claims/",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = percent_decode_str(rest).decode_utf8_lossy().into_owned();
+            break;
+        }
+    }
+    if let Some(rest) = s.strip_prefix("doc:") {
+        s = rest.to_string();
+    }
+    let stripped = s
+        .trim()
+        .trim_start_matches("[[")
+        .trim_end_matches("]]")
+        .split('|')
+        .next()
+        .unwrap_or("")
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .replace('\\', "/");
+    stripped
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn resolve_doc_target_on_conn(conn: &Connection, target: &str) -> KbResult<Option<CatalogDocument>> {
+    let clean = clean_doc_lookup_target(target);
+    if clean.is_empty() {
+        return Ok(None);
+    }
+
+    // 1. O(1) PK lookup by `doc_id`
+    if let Some(doc) = load_doc_by_id_on_conn(conn, &clean)? {
+        return Ok(Some(doc));
+    }
+
+    // 2. O(1) UNIQUE lookup by exact `rel_path`
+    if let Some(doc) = conn
+        .query_row(
+            "SELECT doc_id, rel_path, title, doc_type, authority_tier, status, superseded_by,
+                    trust_tier, privacy, pinned, domain, scope, library, version_range,
+                    version_min_num, version_max_num, tags_json, applies_to_json, supersedes_json,
+                    source_url, valid_from_epoch, valid_until_epoch, ingested_at_epoch,
+                    content_hash, chunk_merkle_root, token_count, l0_abstract, updated_at
+             FROM documents WHERE rel_path = ?1",
+            params![clean],
+            row_to_catalog_doc,
+        )
+        .optional()
+        .map_err(|e| KbError::Storage(e.to_string()))?
+    {
+        return Ok(Some(doc));
+    }
+
+    let lower = clean.to_ascii_lowercase();
+    let has_md_ext = lower.ends_with(".md") || lower.ends_with(".markdown");
+
+    // 3. O(1) UNIQUE lookup by `<rel_path>.md`
+    if !has_md_ext {
+        let with_md = format!("{clean}.md");
+        if let Some(doc) = conn
+            .query_row(
+                "SELECT doc_id, rel_path, title, doc_type, authority_tier, status, superseded_by,
+                        trust_tier, privacy, pinned, domain, scope, library, version_range,
+                        version_min_num, version_max_num, tags_json, applies_to_json, supersedes_json,
+                        source_url, valid_from_epoch, valid_until_epoch, ingested_at_epoch,
+                        content_hash, chunk_merkle_root, token_count, l0_abstract, updated_at
+                 FROM documents WHERE rel_path = ?1",
+                params![with_md],
+                row_to_catalog_doc,
+            )
+            .optional()
+            .map_err(|e| KbError::Storage(e.to_string()))?
+        {
+            return Ok(Some(doc));
+        }
+    }
+
+    // 4. Indexed case-insensitive `rel_path` lookup (`idx_docs_rel_path_lower`)
+    let lower_with_md = if has_md_ext {
+        lower.clone()
+    } else {
+        format!("{lower}.md")
+    };
+    if let Some(doc) = conn
+        .query_row(
+            "SELECT doc_id, rel_path, title, doc_type, authority_tier, status, superseded_by,
+                    trust_tier, privacy, pinned, domain, scope, library, version_range,
+                    version_min_num, version_max_num, tags_json, applies_to_json, supersedes_json,
+                    source_url, valid_from_epoch, valid_until_epoch, ingested_at_epoch,
+                    content_hash, chunk_merkle_root, token_count, l0_abstract, updated_at
+             FROM documents
+             WHERE LOWER(rel_path) = ?1 OR LOWER(rel_path) = ?2
+             ORDER BY rel_path ASC
+             LIMIT 1",
+            params![lower, lower_with_md],
+            row_to_catalog_doc,
+        )
+        .optional()
+        .map_err(|e| KbError::Storage(e.to_string()))?
+    {
+        return Ok(Some(doc));
+    }
+
+    // 5. Bare filename / stem lookup (`adr-012` -> `wiki/adr-012.md`) via `idx_docs_rel_path_lower`
+    if !lower.contains('/') {
+        let suffix_exact = format!("%/{lower}");
+        let suffix_md = format!("%/{lower_with_md}");
+        if let Some(doc) = conn
+            .query_row(
+                "SELECT doc_id, rel_path, title, doc_type, authority_tier, status, superseded_by,
+                        trust_tier, privacy, pinned, domain, scope, library, version_range,
+                        version_min_num, version_max_num, tags_json, applies_to_json, supersedes_json,
+                        source_url, valid_from_epoch, valid_until_epoch, ingested_at_epoch,
+                        content_hash, chunk_merkle_root, token_count, l0_abstract, updated_at
+                 FROM documents
+                 WHERE LOWER(rel_path) LIKE ?1 OR LOWER(rel_path) LIKE ?2
+                 ORDER BY
+                   CASE WHEN LOWER(rel_path) LIKE 'proposed/%' THEN 1 ELSE 0 END ASC,
+                   CASE status WHEN 'active' THEN 0 ELSE 1 END ASC,
+                   rel_path ASC
+                 LIMIT 1",
+                params![suffix_exact, suffix_md],
+                row_to_catalog_doc,
+            )
+            .optional()
+            .map_err(|e| KbError::Storage(e.to_string()))?
+        {
+            return Ok(Some(doc));
+        }
+    }
+
+    Ok(None)
+}
+
+fn find_active_superseder_in_tx(
+    conn: &Connection,
+    doc: &CatalogDocument,
+) -> KbResult<Option<String>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT doc_id, rel_path, title, doc_type, authority_tier, status, superseded_by,
+                    trust_tier, privacy, pinned, domain, scope, library, version_range,
+                    version_min_num, version_max_num, tags_json, applies_to_json, supersedes_json,
+                    source_url, valid_from_epoch, valid_until_epoch, ingested_at_epoch,
+                    content_hash, chunk_merkle_root, token_count, l0_abstract, updated_at
+             FROM documents
+             WHERE status != 'proposed'
+               AND supersedes_json != '[]'
+               AND doc_id != ?1
+               AND LOWER(rel_path) NOT LIKE 'proposed/%'
+             ORDER BY
+               CASE status WHEN 'active' THEN 0 ELSE 1 END ASC,
+               rel_path ASC",
+        )
+        .map_err(|e| KbError::Storage(e.to_string()))?;
+    let rows = stmt
+        .query_map(params![doc.doc_id], row_to_catalog_doc)
+        .map_err(|e| KbError::Storage(e.to_string()))?;
+    for r in rows {
+        let peer = r.map_err(|e| KbError::Storage(e.to_string()))?;
+        // Fail-closed privacy boundary: a `local_only` doc must never stamp its path onto a `standard` doc.
+        if peer.privacy == PrivacyLevel::LocalOnly && doc.privacy != PrivacyLevel::LocalOnly {
+            continue;
+        }
+        if peer
+            .supersedes
+            .iter()
+            .any(|s| doc_matches_normalized_ref(&normalize_doc_ref_token(s), doc))
+        {
+            return Ok(Some(peer.rel_path));
+        }
+    }
+    Ok(None)
+}
+
+fn apply_reverse_supersession_for_doc_in_tx(
+    conn: &Connection,
+    newer: &CatalogDocument,
+    now: i64,
+) -> KbResult<(Vec<String>, isize)> {
+    let mut updated_ids = Vec::new();
+    let mut conflict_delta: isize = 0;
+
+    for raw_target in &newer.supersedes {
+        let Some(mut target_doc) = resolve_doc_target_on_conn(conn, raw_target)? else {
+            continue;
+        };
+        if target_doc.doc_id == newer.doc_id {
+            continue;
+        }
+        // Fail-closed privacy boundary: never leak a `local_only` superseder path onto a `standard` doc.
+        if newer.privacy == PrivacyLevel::LocalOnly && target_doc.privacy != PrivacyLevel::LocalOnly
+        {
+            continue;
+        }
+        if target_doc
+            .superseded_by
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            continue;
+        }
+
+        conn.execute(
+            "UPDATE documents SET superseded_by = ?1, updated_at = ?2 WHERE doc_id = ?3",
+            params![newer.rel_path, now, target_doc.doc_id],
+        )
+        .map_err(|e| KbError::Storage(e.to_string()))?;
+        target_doc.superseded_by = Some(newer.rel_path.clone());
+        let (delta, _) = refresh_conflicts_for_doc_in_tx(conn, &target_doc, now)?;
+        conflict_delta += delta;
+        updated_ids.push(target_doc.doc_id);
+    }
+
+    Ok((updated_ids, conflict_delta))
+}
+
+fn build_doc_target_keys(doc: &CatalogDocument) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut push_unique = |k: String| {
+        let t = k.trim();
+        if !t.is_empty() && !keys.iter().any(|existing| existing == t) {
+            keys.push(t.to_string());
+        }
+    };
+
+    push_unique(doc.doc_id.clone());
+    push_unique(doc.rel_path.clone());
+    let path_lc = doc.rel_path.to_ascii_lowercase();
+    push_unique(path_lc.clone());
+
+    if let Some(no_ext) = doc
+        .rel_path
+        .strip_suffix(".markdown")
+        .or_else(|| doc.rel_path.strip_suffix(".md"))
+    {
+        push_unique(no_ext.to_string());
+        push_unique(no_ext.to_ascii_lowercase());
+    }
+
+    if let Some(filename) = doc.rel_path.rsplit('/').next() {
+        push_unique(filename.to_string());
+        push_unique(filename.to_ascii_lowercase());
+        if let Some(stem) = filename
+            .strip_suffix(".markdown")
+            .or_else(|| filename.strip_suffix(".md"))
+        {
+            push_unique(stem.to_string());
+            push_unique(stem.to_ascii_lowercase());
+        }
+    }
+
+    if !doc.title.trim().is_empty() {
+        push_unique(doc.title.trim().to_string());
+    }
+
+    keys
+}
+
+fn normalize_breadcrumb_selector(raw: &str) -> String {
+    raw.split('>')
+        .map(|seg| {
+            seg.trim()
+                .trim_start_matches('#')
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase()
+        })
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" > ")
+}
+
+fn slugify_selector(raw: &str) -> String {
+    let mut slug = String::with_capacity(raw.len());
+    let mut last_dash = true;
+    for ch in raw.chars() {
+        let lc = ch.to_ascii_lowercase();
+        if lc.is_ascii_alphanumeric() {
+            slug.push(lc);
+            last_dash = false;
+        } else if !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    slug
+}
+
+struct WeakQuerySample {
+    label: String,
+    is_hash_fallback: bool,
+    is_zero_hit: bool,
+    is_low_crag: bool,
+    ts_epoch: i64,
+}
+
+struct WeakQueryGroup {
+    label: String,
+    is_hash_fallback: bool,
+    query_count: usize,
+    zero_hit_count: usize,
+    low_crag_count: usize,
+    last_seen_epoch: i64,
+    unigrams: Vec<String>,
+    features: HashSet<String>,
+}
+
+struct GapClusterAcc {
+    representative_query: String,
+    query_count: usize,
+    zero_hit_count: usize,
+    low_crag_count: usize,
+    last_seen_epoch: i64,
+    sample_queries: Vec<String>,
+    features: HashSet<String>,
+    unigram_freq: BTreeMap<String, usize>,
+}
+
+fn is_gap_stopword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "a" | "an"
+            | "and"
+            | "are"
+            | "as"
+            | "at"
+            | "be"
+            | "by"
+            | "do"
+            | "does"
+            | "for"
+            | "from"
+            | "how"
+            | "in"
+            | "is"
+            | "it"
+            | "of"
+            | "on"
+            | "or"
+            | "our"
+            | "should"
+            | "that"
+            | "the"
+            | "this"
+            | "to"
+            | "use"
+            | "we"
+            | "what"
+            | "when"
+            | "where"
+            | "which"
+            | "who"
+            | "why"
+            | "with"
+    )
+}
+
+fn extract_gap_features(label: &str, is_hash_fallback: bool) -> (Vec<String>, HashSet<String>) {
+    if is_hash_fallback {
+        let mut features = HashSet::with_capacity(1);
+        features.insert(label.to_string());
+        return (Vec::new(), features);
+    }
+
+    let raw_tokens: Vec<String> = label
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .map(|s| s.trim_matches(['_', '-']).to_ascii_lowercase())
+        .filter(|s| s.len() >= 2)
+        .collect();
+
+    let mut unigrams: Vec<String> = raw_tokens
+        .iter()
+        .filter(|t| !is_gap_stopword(t))
+        .cloned()
+        .collect();
+    if unigrams.is_empty() {
+        unigrams = raw_tokens;
+    }
+
+    let mut features: HashSet<String> = HashSet::with_capacity(unigrams.len() * 2);
+    for tok in &unigrams {
+        features.insert(tok.clone());
+    }
+    for pair in unigrams.windows(2) {
+        features.insert(format!("{}_{}", pair[0], pair[1]));
+    }
+    if features.is_empty() {
+        features.insert(label.to_ascii_lowercase());
+    }
+    (unigrams, features)
+}
+
+fn jaccard_similarity(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let (smaller, larger) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let inter = smaller.iter().filter(|tok| larger.contains(*tok)).count();
+    let union = a.len() + b.len() - inter;
+    if union == 0 {
+        0.0
+    } else {
+        inter as f64 / union as f64
+    }
+}
+
+fn cluster_weak_queries(samples: Vec<WeakQuerySample>) -> Vec<DocGapCluster> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+
+    // Group identical normalized queries/hashes first so highest-frequency queries seed clusters.
+    let mut grouped: BTreeMap<String, WeakQueryGroup> = BTreeMap::new();
+    for s in samples {
+        let key = if s.is_hash_fallback {
+            s.label.clone()
+        } else {
+            s.label
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase()
+        };
+        let entry = grouped.entry(key).or_insert_with(|| {
+            let (unigrams, features) = extract_gap_features(&s.label, s.is_hash_fallback);
+            WeakQueryGroup {
+                label: s.label.clone(),
+                is_hash_fallback: s.is_hash_fallback,
+                query_count: 0,
+                zero_hit_count: 0,
+                low_crag_count: 0,
+                last_seen_epoch: s.ts_epoch,
+                unigrams,
+                features,
+            }
+        });
+        entry.query_count += 1;
+        if s.is_zero_hit {
+            entry.zero_hit_count += 1;
+        }
+        if s.is_low_crag {
+            entry.low_crag_count += 1;
+        }
+        entry.last_seen_epoch = entry.last_seen_epoch.max(s.ts_epoch);
+    }
+
+    let mut groups: Vec<WeakQueryGroup> = grouped.into_values().collect();
+    groups.sort_by(|a, b| {
+        b.query_count
+            .cmp(&a.query_count)
+            .then_with(|| b.zero_hit_count.cmp(&a.zero_hit_count))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+
+    let mut clusters: Vec<GapClusterAcc> = Vec::new();
+    for g in groups {
+        let mut best_idx: Option<usize> = None;
+        let mut best_sim: f64 = 0.0;
+
+        if !g.is_hash_fallback {
+            for (idx, c) in clusters.iter().enumerate() {
+                if c.representative_query.starts_with("query_hash:") {
+                    continue;
+                }
+                let sim = jaccard_similarity(&g.features, &c.features);
+                if sim >= GAP_CLUSTER_MIN_JACCARD && sim > best_sim {
+                    best_sim = sim;
+                    best_idx = Some(idx);
+                }
+            }
+        }
+
+        if let Some(idx) = best_idx {
+            let c = &mut clusters[idx];
+            c.query_count += g.query_count;
+            c.zero_hit_count += g.zero_hit_count;
+            c.low_crag_count += g.low_crag_count;
+            c.last_seen_epoch = c.last_seen_epoch.max(g.last_seen_epoch);
+            if c.sample_queries.len() < 5 && !c.sample_queries.contains(&g.label) {
+                c.sample_queries.push(g.label);
+            }
+            c.features.extend(g.features);
+            for tok in g.unigrams {
+                *c.unigram_freq.entry(tok).or_insert(0) += g.query_count;
+            }
+        } else {
+            let mut unigram_freq = BTreeMap::new();
+            for tok in g.unigrams {
+                *unigram_freq.entry(tok).or_insert(0) += g.query_count;
+            }
+            clusters.push(GapClusterAcc {
+                representative_query: g.label.clone(),
+                query_count: g.query_count,
+                zero_hit_count: g.zero_hit_count,
+                low_crag_count: g.low_crag_count,
+                last_seen_epoch: g.last_seen_epoch,
+                sample_queries: vec![g.label],
+                features: g.features,
+                unigram_freq,
+            });
+        }
+    }
+
+    let mut ranked: Vec<DocGapCluster> = clusters
+        .into_iter()
+        .map(|c| {
+            let mut kw_pairs: Vec<(String, usize)> = c.unigram_freq.into_iter().collect();
+            kw_pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let keywords: Vec<String> = kw_pairs.into_iter().take(6).map(|(k, _)| k).collect();
+            let id_seed = if keywords.is_empty() {
+                c.representative_query.clone()
+            } else {
+                keywords.join("|")
+            };
+            let full_hash = blake3_hex(id_seed.as_bytes());
+            let cluster_id = format!("gap-{}", &full_hash[..12]);
+            DocGapCluster {
+                cluster_id,
+                representative_query: c.representative_query,
+                keywords,
+                query_count: c.query_count,
+                low_crag_count: c.low_crag_count,
+                zero_hit_count: c.zero_hit_count,
+                sample_queries: c.sample_queries,
+                last_seen_epoch: c.last_seen_epoch,
+            }
+        })
+        .collect();
+
+    ranked.sort_by(|a, b| {
+        b.query_count
+            .cmp(&a.query_count)
+            .then_with(|| b.zero_hit_count.cmp(&a.zero_hit_count))
+            .then_with(|| b.last_seen_epoch.cmp(&a.last_seen_epoch))
+            .then_with(|| a.representative_query.cmp(&b.representative_query))
+    });
+    ranked
 }
 
 fn same_optional_slug(a: Option<&str>, b: Option<&str>) -> bool {

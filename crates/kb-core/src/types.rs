@@ -454,6 +454,153 @@ impl PrivacyLevel {
     }
 }
 
+fn deserialize_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::{self, SeqAccess, Visitor};
+    use std::fmt;
+
+    struct StringOrVecVisitor;
+
+    impl<'de> Visitor<'de> for StringOrVecVisitor {
+        type Value = Vec<String>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a string or a sequence of strings")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(Vec::new())
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(Vec::new())
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![trimmed.to_string()])
+            }
+        }
+
+        fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            self.visit_str(&value)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut out = Vec::new();
+            while let Some(elem) = seq.next_element::<Option<String>>()? {
+                if let Some(s) = elem {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        out.push(trimmed.to_string());
+                    }
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_any(StringOrVecVisitor)
+}
+
+fn deserialize_opt_string_or_first<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::{self, SeqAccess, Visitor};
+    use std::fmt;
+
+    struct OptStringOrFirstVisitor;
+
+    impl<'de> Visitor<'de> for OptStringOrFirstVisitor {
+        type Value = Option<String>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("null, a string, or a sequence of strings")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+
+        fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            self.visit_str(&value)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut first = None;
+            while let Some(elem) = seq.next_element::<Option<String>>()? {
+                if first.is_none()
+                    && let Some(s) = elem
+                {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        first = Some(trimmed.to_string());
+                    }
+                }
+            }
+            Ok(first)
+        }
+    }
+
+    deserializer.deserialize_any(OptStringOrFirstVisitor)
+}
+
 /// Strictly flat Obsidian-native YAML frontmatter (100% compatible with Obsidian Properties UI).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Frontmatter {
@@ -462,23 +609,73 @@ pub struct Frontmatter {
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub doc_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub authority_tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_string_or_first",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub superseded_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trust_tier: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pinned: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub privacy: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_string_or_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub tags: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub valid_from: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub valid_until: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_string_or_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub supersedes: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_string_or_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub depends_on: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_string_or_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub applies_to: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_string_or_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub postmortem_of: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_string_or_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub cites: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_string_or_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub implements_policy: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_string_or_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub contradicts: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -548,8 +745,19 @@ impl Frontmatter {
     }
 
     pub fn effective_authority_tier(&self, rel_path: &str) -> AuthorityTier {
+        let trust = self.effective_trust(rel_path);
+        // Fail-closed prompt-injection guard: untrusted external content can never self-elevate.
+        if trust == TrustTier::UntrustedExternal {
+            return AuthorityTier::ExternalDoc;
+        }
+        if let Some(raw_tier) = self.authority_tier.as_deref() {
+            let trimmed = raw_tier.trim();
+            if !trimmed.is_empty() {
+                return AuthorityTier::parse(trimmed);
+            }
+        }
         let doc_type = self.doc_type.as_deref().unwrap_or("note");
-        AuthorityTier::infer(doc_type, self.effective_trust(rel_path), self.is_pinned())
+        AuthorityTier::infer(doc_type, trust, self.is_pinned())
     }
 
     /// Derive normalized document taxonomy and integer-packed semver bounds (when `version_range` parses cleanly).
@@ -745,10 +953,20 @@ pub struct AutoFenceSpan {
     pub line_end: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WikilinkRef {
     pub target: String,
     pub alias: Option<String>,
+    pub line: usize,
+}
+
+/// Standard Markdown relative vault link `[label](target.md#anchor)` extracted via `pulldown-cmark`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkdownLinkRef {
+    pub target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<String>,
+    pub label: String,
     pub line: usize,
 }
 
@@ -848,10 +1066,28 @@ pub enum QueryMode {
 pub enum ReadView {
     #[default]
     Snippet,
+    Section,
+    Lines,
     Toc,
     Full,
     Frontmatter,
     Claims,
+    VisualPage,
+}
+
+impl ReadView {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Snippet => "snippet",
+            Self::Section => "section",
+            Self::Lines => "lines",
+            Self::Toc => "toc",
+            Self::Full => "full",
+            Self::Frontmatter => "frontmatter",
+            Self::Claims => "claims",
+            Self::VisualPage => "visual_page",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1093,5 +1329,42 @@ mod tests {
             tax.version_bounds,
             Some(VersionBounds::new(3_000_000, 3_999_999))
         );
+    }
+
+    #[test]
+    fn phase2_frontmatter_authority_override_clamps_untrusted_and_read_view_serde() {
+        let trusted_override = Frontmatter {
+            doc_type: Some("note".into()),
+            authority_tier: Some("canonical_standard".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            trusted_override.effective_authority_tier("wiki/rule.md"),
+            AuthorityTier::CanonicalStandard
+        );
+
+        let untrusted_override = Frontmatter {
+            doc_type: Some("note".into()),
+            trust_tier: Some("untrusted_external".into()),
+            authority_tier: Some("canonical_standard".into()),
+            pinned: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(
+            untrusted_override.effective_authority_tier("raw/ext.md"),
+            AuthorityTier::ExternalDoc
+        );
+
+        for (view, expected) in [
+            (ReadView::Section, "\"section\""),
+            (ReadView::Lines, "\"lines\""),
+            (ReadView::VisualPage, "\"visual_page\""),
+            (ReadView::Snippet, "\"snippet\""),
+        ] {
+            let encoded = serde_json::to_string(&view).unwrap();
+            assert_eq!(encoded, expected);
+            let decoded: ReadView = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, view);
+        }
     }
 }

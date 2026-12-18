@@ -18,7 +18,10 @@ pub mod writer;
 pub use catalog_sqlite::{
     CATALOG_SCHEMA_VERSION, CatalogChunkManifest, CatalogDocument, CatalogDocumentBundle,
     CatalogHeading, CatalogLink, CatalogOutboxRow, CatalogSqliteStore, CatalogStats,
-    CatalogUpsertOutcome, McpTrajectoryEvent, StagedCatalogChunk,
+    CatalogTaxonomySummary, CatalogUpsertOutcome, DocConversionMetric, DocGapCluster, DocGapReport,
+    DocLinksSummary, GAP_CLUSTER_MIN_JACCARD, LOW_CONVERSION_MAX_RATE,
+    LOW_CONVERSION_MIN_IMPRESSIONS, LibraryVersionSummary, McpTrajectoryEvent, StagedCatalogChunk,
+    TrajectoryAnalyticsReport,
 };
 pub use git::{CochangeEdge, is_git_operation_locked, mine_git_cochange_edges, resolve_git_dir};
 pub use graph_csr::{

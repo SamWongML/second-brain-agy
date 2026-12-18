@@ -16,11 +16,75 @@ use crate::types::CragVerdict;
 /// never lose active table snapshots during idle optimization.
 pub const MIN_LANCE_COMPACTION_RETENTION_SECS: u64 = 600;
 
+/// Default token budget for the deterministic `kb://standards/hot-core` CAG constitution.
+pub const DEFAULT_HOT_CORE_MAX_TOKENS: usize = 8_192;
+
+/// Hard upper token cap for `kb://standards/hot-core` (prevents AGENTS.md context bloat).
+pub const HARD_CAP_HOT_CORE_MAX_TOKENS: usize = 12_000;
+
+/// Default window (in seconds) used to classify rapid consecutive `kb_search` calls with zero
+/// intervening `kb_read`/`kb_outline` opens as re-query reformulations.
+pub const DEFAULT_REQUERY_WINDOW_SECS: u64 = 15;
+
+/// Default OpenTelemetry service name emitted on structured spans.
+pub const DEFAULT_OTEL_SERVICE_NAME: &str = "second-brain-kb";
+
+/// OpenTelemetry & implicit MCP behavioral telemetry configuration (Phase 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelemetryConfig {
+    /// Optional OTLP HTTP/gRPC collector endpoint (e.g. Langfuse or Arize Phoenix).
+    /// When `None` (and `OTEL_EXPORTER_OTLP_ENDPOINT` is unset), OTel export is a zero-overhead no-op.
+    pub otlp_endpoint: Option<String>,
+    /// OpenTelemetry `service.name` resource attribute (default `"second-brain-kb"`).
+    pub service_name: String,
+    /// Opt-in recording of normalized redacted query strings in `mcp_trajectories` for gap clustering.
+    /// Defaults to `false` (fail-closed privacy: only `query_hash` is persisted unless opted in).
+    pub record_redacted_queries: bool,
+    /// Window in seconds for detecting rapid `kb_search` re-query reformulation loops (default `15`).
+    pub requery_window_secs: u64,
+}
+
+/// Alias for [`TelemetryConfig`] when referenced as OTel configuration.
+pub type OtelConfig = TelemetryConfig;
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            otlp_endpoint: None,
+            service_name: DEFAULT_OTEL_SERVICE_NAME.to_string(),
+            record_redacted_queries: false,
+            requery_window_secs: DEFAULT_REQUERY_WINDOW_SECS,
+        }
+    }
+}
+
+impl TelemetryConfig {
+    /// Resolve the active OTLP endpoint from explicit config first, falling back to the standard
+    /// `OTEL_EXPORTER_OTLP_ENDPOINT` environment variable.
+    pub fn effective_otlp_endpoint(&self) -> Option<String> {
+        if let Some(ref ep) = self.otlp_endpoint {
+            let trimmed = ep.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        if let Ok(env_ep) = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT") {
+            let trimmed = env_ep.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        None
+    }
+}
+
 /// Full configuration for the `kb` daemon, retrieval engine, models, and security policy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KbConfig {
     pub vault_root: PathBuf,
+    pub hot_core_max_tokens: usize,
     pub server: ServerConfig,
     pub embedder: EmbedderConfig,
     pub cloud: CloudConfig,
@@ -31,12 +95,14 @@ pub struct KbConfig {
     pub writer: WriterConfig,
     pub policy: PolicyConfig,
     pub storage: StorageConfig,
+    pub telemetry: TelemetryConfig,
 }
 
 impl Default for KbConfig {
     fn default() -> Self {
         Self {
             vault_root: PathBuf::from("."),
+            hot_core_max_tokens: DEFAULT_HOT_CORE_MAX_TOKENS,
             server: ServerConfig::default(),
             embedder: EmbedderConfig::default(),
             cloud: CloudConfig::default(),
@@ -47,6 +113,7 @@ impl Default for KbConfig {
             writer: WriterConfig::default(),
             policy: PolicyConfig::default(),
             storage: StorageConfig::default(),
+            telemetry: TelemetryConfig::default(),
         }
     }
 }
@@ -1160,6 +1227,16 @@ pub fn is_banned_fp16_model(model: &str) -> bool {
 }
 
 impl KbConfig {
+    /// Return the effective `kb://standards/hot-core` token budget clamped strictly to
+    /// `1..=HARD_CAP_HOT_CORE_MAX_TOKENS` (12,000).
+    pub fn effective_hot_core_max_tokens(&self) -> usize {
+        if self.hot_core_max_tokens == 0 {
+            DEFAULT_HOT_CORE_MAX_TOKENS
+        } else {
+            self.hot_core_max_tokens.min(HARD_CAP_HOT_CORE_MAX_TOKENS)
+        }
+    }
+
     pub fn kb_dir(&self) -> PathBuf {
         self.vault_root.join(".kb")
     }
@@ -1401,6 +1478,36 @@ impl KbConfig {
             errs.push(KbError::BadRequest(format!(
                 "invalid inference.embedding_space_id `{explicit_space}`: must match `^[a-z0-9][a-z0-9_]{{0,63}}$`"
             )));
+        }
+
+        // 10. Phase 2 hot-core CAG cap & telemetry / OTel safety invariants
+        if self.hot_core_max_tokens == 0 || self.hot_core_max_tokens > HARD_CAP_HOT_CORE_MAX_TOKENS
+        {
+            errs.push(KbError::BadRequest(format!(
+                "hot_core_max_tokens ({}) must be within 1..={HARD_CAP_HOT_CORE_MAX_TOKENS}",
+                self.hot_core_max_tokens
+            )));
+        }
+        if self.telemetry.service_name.trim().is_empty() {
+            errs.push(KbError::BadRequest(
+                "telemetry.service_name must not be empty".to_string(),
+            ));
+        }
+        if self.telemetry.requery_window_secs == 0 {
+            errs.push(KbError::BadRequest(
+                "telemetry.requery_window_secs must be >= 1".to_string(),
+            ));
+        }
+        if let Some(ref ep) = self.telemetry.otlp_endpoint {
+            let trimmed = ep.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with("http://")
+                && !trimmed.starts_with("https://")
+            {
+                errs.push(KbError::BadRequest(format!(
+                    "telemetry.otlp_endpoint `{trimmed}` must start with `http://` or `https://`"
+                )));
+            }
         }
 
         errs
@@ -2122,5 +2229,55 @@ idle_compaction_secs = 45
         assert_eq!(ranking.classify_crag(0.25), CragVerdict::Low);
         assert_eq!(ranking.classify_crag(0.249), CragVerdict::None);
         assert_eq!(ranking.classify_crag(f32::NAN), CragVerdict::None);
+    }
+
+    #[test]
+    fn phase2_hot_core_and_telemetry_config_defaults_and_hard_cap_validation() {
+        let cfg = KbConfig::default();
+        assert_eq!(cfg.hot_core_max_tokens, 8_192);
+        assert_eq!(cfg.effective_hot_core_max_tokens(), 8_192);
+        assert_eq!(cfg.telemetry.otlp_endpoint, None);
+        assert_eq!(cfg.telemetry.service_name, "second-brain-kb");
+        assert!(!cfg.telemetry.record_redacted_queries);
+        assert_eq!(cfg.telemetry.requery_window_secs, 15);
+        assert!(cfg.validate_policy().is_ok());
+
+        // Type alias compatibility
+        let otel_cfg: OtelConfig = cfg.telemetry.clone();
+        assert_eq!(otel_cfg.service_name, "second-brain-kb");
+
+        // Hard cap 12,000 enforcement
+        let over = KbConfig {
+            hot_core_max_tokens: 12_001,
+            ..Default::default()
+        };
+        assert!(over.validate_policy().is_err());
+        assert_eq!(over.effective_hot_core_max_tokens(), 12_000);
+
+        let zero = KbConfig {
+            hot_core_max_tokens: 0,
+            ..Default::default()
+        };
+        assert!(zero.validate_policy().is_err());
+        assert_eq!(zero.effective_hot_core_max_tokens(), 8_192);
+
+        // OTLP endpoint scheme validation
+        let mut bad_otel = KbConfig::default();
+        bad_otel.telemetry.otlp_endpoint = Some("ftp://collector:4318".into());
+        assert!(bad_otel.validate_policy().is_err());
+
+        let mut good_otel = KbConfig::default();
+        good_otel.telemetry.otlp_endpoint = Some("http://127.0.0.1:4318/v1/traces".into());
+        assert!(good_otel.validate_policy().is_ok());
+        assert_eq!(
+            good_otel.telemetry.effective_otlp_endpoint().as_deref(),
+            Some("http://127.0.0.1:4318/v1/traces")
+        );
+
+        // TOML roundtrip
+        let toml_raw = toml::to_string_pretty(&good_otel).unwrap();
+        let parsed: KbConfig = toml::from_str(&toml_raw).unwrap();
+        assert_eq!(parsed.hot_core_max_tokens, 8_192);
+        assert_eq!(parsed.telemetry, good_otel.telemetry);
     }
 }

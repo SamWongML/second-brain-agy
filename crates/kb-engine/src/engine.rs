@@ -788,7 +788,7 @@ impl BrainEngine {
                     None,
                 )
             }
-            ReadView::Snippet => {
+            ReadView::Snippet | ReadView::Section | ReadView::Lines | ReadView::VisualPage => {
                 if let Some(ref sec) = req.section {
                     let parsed = parse_markdown(&raw)?;
                     let (ls, le, txt) = extract_section(&raw, &parsed, sec, &norm)?;
@@ -1673,6 +1673,7 @@ fn merge_write_req_into_content(
         source_url: effective_source_url,
         created: existing_fm.created.or_else(|| Some(today.clone())),
         updated: Some(today),
+        ..Default::default()
     };
     Ok((merged, body))
 }

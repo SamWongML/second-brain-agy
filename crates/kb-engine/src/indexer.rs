@@ -16,22 +16,21 @@
 //! - **Unbounded Reconciler Drain:** Drains `lance_outbox` into `SearchIndex` with zero
 //!   5,000-item cap and refreshes O(log E) ANN synonymy + optional privacy-filtered Git co-change.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use chrono::Utc;
 use ignore::WalkBuilder;
 use kb_core::taxonomy::{normalize_taxonomy_slug, version_range_bounds};
 use kb_core::{
-    AuthorityTier, ChunkContext, ChunkerConfig, ClaimTriple, DocStatus, FlatYamlValue,
-    GraphOverrides, KbConfig, KbError, KbResult, LocalOnlyPrivacyFence, OutboxOp, OutboxTableKind,
-    PrivacyLevel, TrustTier, blake3_hex, canonical_vault_rel_path, chunk_markdown_ast,
-    estimate_tokens, is_forbidden_config_or_override_path, normalize_vault_path, parse_frontmatter,
-    parse_markdown, resolve_vault_path, split_frontmatter,
+    AuthorityTier, ChunkContext, ChunkerConfig, ClaimTriple, DocStatus, GraphOverrides, KbConfig,
+    KbError, KbResult, LocalOnlyPrivacyFence, OutboxOp, OutboxTableKind, PrivacyLevel, TrustTier,
+    blake3_hex, canonical_vault_rel_path, chunk_markdown_ast, estimate_tokens,
+    is_forbidden_config_or_override_path, normalize_vault_path, parse_frontmatter, parse_markdown,
+    resolve_relative_vault_link, resolve_vault_path, split_frontmatter,
 };
 use kb_models::{
-    DeterministicLink, DeterministicLinkKind, PolicyRouter, apply_graph_overrides,
-    extract_deterministic_links_with_fields, load_graph_overrides, parse_canonical_claims_markdown,
+    PolicyRouter, apply_graph_overrides, load_graph_overrides, parse_canonical_claims_markdown,
 };
 use kb_store::{
     CatalogChunkManifest, CatalogDocument, CatalogDocumentBundle, CatalogHeading, CatalogLink,
@@ -207,6 +206,8 @@ pub(crate) fn index_single_file_with_fence(
     }
 
     let built = build_markdown_catalog_bundle(
+        &config.vault_root,
+        catalog,
         &doc_id,
         &norm,
         &canon_rel,
@@ -330,6 +331,9 @@ pub async fn reindex_vault_cancellable<S: SearchIndex + ?Sized>(
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(KbError::Internal("reindex cancelled".into()));
     }
+
+    // Reconcile reverse `superseded_by` links & `temporal_conflicts_cache` across all indexed docs.
+    let _ = catalog.reconcile_supersession_links()?;
 
     // 3. Tier 2: Unbounded `lance_outbox` drain (FTS + privacy-partitioned Vec + Claims + Deletes).
     let reconcile_res: KbResult<ReconcileSummary> =
@@ -486,6 +490,7 @@ fn collect_catalog_graph_edges(
     let docs = catalog.list_all_documents()?;
     let docs_by_id: HashMap<&str, &CatalogDocument> =
         docs.iter().map(|d| (d.doc_id.as_str(), d)).collect();
+    let target_resolver = CatalogTargetResolver::from_docs(&docs);
     let all_links = catalog.list_all_links()?;
     let overrides = load_graph_overrides(&config.graph_overrides_path());
 
@@ -496,15 +501,32 @@ fn collect_catalog_graph_edges(
             continue;
         };
         let kind = EdgeKind::parse(&link.edge_kind);
+        let (dst_key, dst_label, dst_path) =
+            if let Some(dst_doc) = target_resolver.resolve(&link.target_key, Some(&src_doc.rel_path))
+            {
+                (
+                    format!("doc:{}", dst_doc.rel_path),
+                    dst_doc.title.clone(),
+                    Some(dst_doc.rel_path.clone()),
+                )
+            } else {
+                let Some(key) =
+                    normalize_link_target_to_key(&link.target_key, Some(&src_doc.rel_path))
+                else {
+                    continue;
+                };
+                let path = infer_path_from_link_target(&link.target_key, Some(&src_doc.rel_path));
+                (key, link.target_key.clone(), path)
+            };
         edges.push(GraphEdgeInput {
             src_key: format!("doc:{}", src_doc.rel_path),
             src_kind: NodeKind::Document,
             src_label: src_doc.title.clone(),
             src_path: Some(src_doc.rel_path.clone()),
-            dst_key: normalize_link_target_to_key(&link.target_key, Some(&src_doc.rel_path)),
+            dst_key,
             dst_kind: NodeKind::Document,
-            dst_label: link.target_key.clone(),
-            dst_path: infer_path_from_link_target(&link.target_key, Some(&src_doc.rel_path)),
+            dst_label,
+            dst_path,
             kind,
             weight: link.weight,
             valid_from_epoch: link.valid_from_epoch,
@@ -593,6 +615,8 @@ struct BuiltCatalogBundle {
 
 #[allow(clippy::too_many_arguments)]
 fn build_markdown_catalog_bundle(
+    vault_root: &Path,
+    catalog: &CatalogSqliteStore,
     doc_id: &str,
     rel_path: &str,
     canon_rel: &str,
@@ -604,7 +628,6 @@ fn build_markdown_catalog_bundle(
 ) -> KbResult<BuiltCatalogBundle> {
     let parsed = parse_markdown(raw)?;
     let fm = &parsed.frontmatter;
-    let extra_fields = parse_extra_flat_yaml_fields(raw);
 
     let rel_lower = rel_path.to_ascii_lowercase();
     let canon_lower = canon_rel.to_ascii_lowercase();
@@ -642,11 +665,12 @@ fn build_markdown_catalog_bundle(
     let pinned = fm.is_pinned();
     let authority_tier = if trust_tier == TrustTier::UntrustedExternal {
         AuthorityTier::ExternalDoc
-    } else if let Some(FlatYamlValue::String(raw_tier)) = extra_fields.get("authority_tier") {
-        if raw_tier.trim().is_empty() {
+    } else if let Some(raw_tier) = fm.authority_tier.as_deref() {
+        let trimmed = raw_tier.trim();
+        if trimmed.is_empty() {
             AuthorityTier::infer(&doc_type, trust_tier, pinned)
         } else {
-            AuthorityTier::parse(raw_tier)
+            AuthorityTier::parse(trimmed)
         }
     } else {
         AuthorityTier::infer(&doc_type, trust_tier, pinned)
@@ -674,19 +698,13 @@ fn build_markdown_catalog_bundle(
         .and_then(|raw_vr| version_range_bounds(raw_vr).ok());
     let now = Utc::now().timestamp();
 
-    let superseded_by = extra_fields.get("superseded_by").and_then(|v| match v {
-        FlatYamlValue::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
-        FlatYamlValue::List(items) => items.first().cloned(),
-        _ => None,
-    });
-    let applies_to = extra_fields
-        .get("applies_to")
-        .map(|v| match v {
-            FlatYamlValue::String(s) => vec![s.clone()],
-            FlatYamlValue::List(items) => items.clone(),
-            FlatYamlValue::Bool(_) => Vec::new(),
-        })
-        .unwrap_or_default();
+    let superseded_by = fm
+        .superseded_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let applies_to = fm.applies_to.clone();
 
     let domain = fm.domain.as_deref().and_then(normalize_taxonomy_slug);
     let scope = fm.scope.as_deref().and_then(normalize_taxonomy_slug);
@@ -765,13 +783,14 @@ fn build_markdown_catalog_bundle(
                 .pin_callouts
                 .iter()
                 .any(|p| p.line_start <= mc.line_end && p.line_end >= mc.line_start);
-        let parent_heading_id = heading_by_path.get(&mc.section_path).cloned().or_else(|| {
-            headings
-                .iter()
-                .rev()
-                .find(|h| h.line_start <= mc.line_start && mc.line_end <= h.line_end)
-                .map(|h| h.section_id.clone())
-        });
+        // Resolve `parent_heading_id` by exact line span first (handles duplicate sibling headings
+        // cleanly!), falling back to disambiguated breadcrumb lookup.
+        let parent_heading_id = headings
+            .iter()
+            .rev()
+            .find(|h| h.line_start <= mc.line_start && mc.line_start <= h.line_end)
+            .map(|h| h.section_id.clone())
+            .or_else(|| heading_by_path.get(&mc.section_path).cloned());
         let sec_key = parent_heading_id
             .as_deref()
             .map(|s| s.to_string())
@@ -868,57 +887,69 @@ fn build_markdown_catalog_bundle(
         content_hash: content_hash.to_string(),
         chunk_merkle_root,
         token_count: estimate_tokens(&parsed.body),
-        l0_abstract: parsed.l0_abstract,
+        l0_abstract: parsed.l0_abstract.clone(),
         updated_at: now,
     };
 
-    // 3. Deterministic structural links (`[[wikilinks]]`, `[label](path.md)`, frontmatter edges)
-    let det_links: Vec<DeterministicLink> = extract_deterministic_links_with_fields(
-        rel_path,
-        fm,
-        (!extra_fields.is_empty()).then_some(&extra_fields),
-        &parsed.body,
-    );
+    // 3. Deterministic structural links (`pulldown-cmark` AST standard Markdown links,
+    //    body `[[wikilinks]]`, and typed flat YAML frontmatter edges).
+    let extracted_links = collect_document_links(vault_root, rel_path, &parsed);
 
-    let mut catalog_links: Vec<CatalogLink> = Vec::with_capacity(det_links.len());
+    let mut catalog_links: Vec<CatalogLink> = Vec::with_capacity(extracted_links.len());
     let mut graph_edges: Vec<GraphEdgeInput> =
-        Vec::with_capacity(det_links.len() + staged_chunks.len() + 2);
+        Vec::with_capacity(extracted_links.len() + staged_chunks.len() + 2);
     let doc_key = format!("doc:{rel_path}");
 
-    for dl in &det_links {
-        let edge_kind = deterministic_kind_to_edge_kind(dl.kind);
+    for el in &extracted_links {
         let link_id = blake3_hex(
             format!(
                 "{}|{}|{}|{}",
                 doc_id,
-                edge_kind.as_str(),
-                dl.target_key,
-                dl.anchor.as_deref().unwrap_or("")
+                el.edge_kind.as_str(),
+                el.target_key,
+                el.evidence_span.as_deref().unwrap_or("")
             )
             .as_bytes(),
         );
         catalog_links.push(CatalogLink {
             link_id,
             source_doc_id: doc_id.to_string(),
-            target_key: dl.target_key.clone(),
-            edge_kind: edge_kind.as_str().to_string(),
+            target_key: el.target_key.clone(),
+            edge_kind: el.edge_kind.as_str().to_string(),
             weight: 1.0,
-            evidence_span: dl.anchor.clone(),
+            evidence_span: el.evidence_span.clone(),
             valid_from_epoch: valid_from,
             valid_until_epoch: valid_until,
             source_privacy: privacy,
             created_at: now,
         });
+
+        // Resolve directly to canonical `doc:<dst_rel_path>` when the target is already in catalog
+        // so 1-hop typed `kb_traverse` works seamlessly even on bare `[[stem]]` links.
+        let (dst_key, dst_label, dst_path) =
+            if let Ok(Some(dst_doc)) = catalog.resolve_doc_id_or_path(&el.target_key) {
+                (
+                    format!("doc:{}", dst_doc.rel_path),
+                    dst_doc.title,
+                    Some(dst_doc.rel_path),
+                )
+            } else if let Some(key) = normalize_link_target_to_key(&el.target_key, Some(rel_path)) {
+                let path = infer_path_from_link_target(&el.target_key, Some(rel_path));
+                (key, el.target_key.clone(), path)
+            } else {
+                continue;
+            };
+
         graph_edges.push(GraphEdgeInput {
             src_key: doc_key.clone(),
             src_kind: NodeKind::Document,
             src_label: title.clone(),
             src_path: Some(rel_path.to_string()),
-            dst_key: normalize_link_target_to_key(&dl.target_key, Some(rel_path)),
+            dst_key,
             dst_kind: NodeKind::Document,
-            dst_label: dl.target_key.clone(),
-            dst_path: infer_path_from_link_target(&dl.target_key, Some(rel_path)),
-            kind: edge_kind,
+            dst_label,
+            dst_path,
+            kind: el.edge_kind,
             weight: 1.0,
             valid_from_epoch: valid_from,
             valid_until_epoch: valid_until,
@@ -1062,99 +1093,290 @@ fn push_claim_edges(
     }
 }
 
-fn deterministic_kind_to_edge_kind(kind: DeterministicLinkKind) -> EdgeKind {
-    match kind {
-        DeterministicLinkKind::Wikilink => EdgeKind::Wikilink,
-        DeterministicLinkKind::MarkdownLink => EdgeKind::MarkdownLink,
-        DeterministicLinkKind::Supersedes => EdgeKind::Supersedes,
-        DeterministicLinkKind::DependsOn => EdgeKind::DependsOn,
-        DeterministicLinkKind::Cites => EdgeKind::Cites,
-        DeterministicLinkKind::PostmortemOf => EdgeKind::PostmortemOf,
-        DeterministicLinkKind::ImplementsPolicy => EdgeKind::ImplementsPolicy,
-        DeterministicLinkKind::Contradicts => EdgeKind::Contradicts,
-    }
+struct ExtractedDocLink {
+    target_key: String,
+    edge_kind: EdgeKind,
+    evidence_span: Option<String>,
 }
 
-/// Extract optional extended flat YAML frontmatter fields (`cites`, `postmortem_of`,
-/// `implements_policy`, `contradicts`, `superseded_by`, `applies_to`) without external YAML crates.
-fn parse_extra_flat_yaml_fields(raw: &str) -> BTreeMap<String, FlatYamlValue> {
-    let mut out = BTreeMap::new();
-    let (Some(yaml), _) = split_frontmatter(raw) else {
-        return out;
-    };
+/// Extract deterministic document links from typed flat YAML frontmatter (`supersedes`,
+/// `depends_on`, `postmortem_of`, `cites`, `implements_policy`, `contradicts`),
+/// `pulldown-cmark` AST standard Markdown links (`[label](rel.md#anchor)`), and body
+/// `[[wikilinks]]`, resolving relative paths cleanly and rejecting vault escapes fail-closed.
+fn collect_document_links(
+    vault_root: &Path,
+    source_rel_path: &str,
+    parsed: &kb_core::ParsedMarkdown,
+) -> Vec<ExtractedDocLink> {
+    let mut seen: HashSet<(EdgeKind, String, Option<String>)> = HashSet::new();
+    let mut out = Vec::new();
 
-    let mut current_list_key: Option<String> = None;
-    let mut current_list: Vec<String> = Vec::new();
-
-    let flush_list = |key: &mut Option<String>,
-                      items: &mut Vec<String>,
-                      map: &mut BTreeMap<String, FlatYamlValue>| {
-        if let Some(k) = key.take() {
-            map.insert(k, FlatYamlValue::List(std::mem::take(items)));
+    let mut push = |edge_kind: EdgeKind, target_key: String, evidence_span: Option<String>| {
+        if target_key.is_empty() {
+            return;
+        }
+        if seen.insert((edge_kind, target_key.clone(), evidence_span.clone())) {
+            out.push(ExtractedDocLink {
+                target_key,
+                edge_kind,
+                evidence_span,
+            });
         }
     };
 
-    for line in yaml.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if (line.starts_with(' ') || line.starts_with('\t'))
-            && let Some(item) = trimmed.strip_prefix('-')
-            && current_list_key.is_some()
-        {
-            let cleaned = unquote_yaml_scalar(item.trim());
-            if !cleaned.is_empty() {
-                current_list.push(cleaned);
-            }
-            continue;
-        }
-        flush_list(&mut current_list_key, &mut current_list, &mut out);
-        if let Some((k_raw, v_raw)) = line.split_once(':') {
-            let key = k_raw.trim().to_ascii_lowercase();
-            if !matches!(
-                key.as_str(),
-                "authority_tier"
-                    | "superseded_by"
-                    | "cites"
-                    | "postmortem_of"
-                    | "implements_policy"
-                    | "contradicts"
-                    | "applies_to"
-            ) {
-                continue;
-            }
-            let val = v_raw.trim();
-            if val.is_empty() {
-                current_list_key = Some(key);
-            } else if val.starts_with('[') && val.ends_with(']') {
-                let inner = &val[1..val.len() - 1];
-                let items: Vec<String> = inner
-                    .split(',')
-                    .map(|s| unquote_yaml_scalar(s.trim()))
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                out.insert(key, FlatYamlValue::List(items));
-            } else {
-                let cleaned = unquote_yaml_scalar(val);
-                if !cleaned.is_empty() {
-                    out.insert(key, FlatYamlValue::String(cleaned));
-                }
+    let fm = &parsed.frontmatter;
+    for (targets, edge_kind) in [
+        (&fm.supersedes, EdgeKind::Supersedes),
+        (&fm.depends_on, EdgeKind::DependsOn),
+        (&fm.postmortem_of, EdgeKind::PostmortemOf),
+        (&fm.cites, EdgeKind::Cites),
+        (&fm.implements_policy, EdgeKind::ImplementsPolicy),
+        (&fm.contradicts, EdgeKind::Contradicts),
+    ] {
+        for raw_target in targets {
+            if let Some((resolved, anchor)) =
+                resolve_frontmatter_link_target(vault_root, source_rel_path, raw_target)
+            {
+                let span = anchor.map(|a| format!("#{a}"));
+                push(edge_kind, resolved, span);
             }
         }
     }
-    flush_list(&mut current_list_key, &mut current_list, &mut out);
+
+    // Standard Markdown `[label](rel.md#anchor)` links extracted via `pulldown-cmark` AST
+    // (already skips fenced/indented code blocks, inline code, images, external URLs, `#local`).
+    for ml in &parsed.markdown_links {
+        if let Some(resolved) =
+            resolve_markdown_link_in_vault(vault_root, source_rel_path, &ml.target)
+        {
+            let span = ml.anchor.as_ref().map(|a| format!("#{a}"));
+            push(EdgeKind::MarkdownLink, resolved, span);
+        }
+    }
+
+    // Body `[[wikilinks]]` only (line >= body_start_line so frontmatter supersedes/depends_on
+    // aren't duplicated as generic `wikilink` edges).
+    for wl in &parsed.wikilinks {
+        if parsed.body_start_line > 1 && wl.line < parsed.body_start_line {
+            continue;
+        }
+        if let Some((resolved, anchor)) =
+            resolve_frontmatter_link_target(vault_root, source_rel_path, &wl.target)
+        {
+            let span = anchor.map(|a| format!("#{a}"));
+            push(EdgeKind::Wikilink, resolved, span);
+        }
+    }
+
     out
 }
 
-fn unquote_yaml_scalar(s: &str) -> String {
-    let t = s.trim();
-    if t.len() >= 2
-        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+/// Resolve a frontmatter or wikilink target (`[[adr-012]]`, `wiki/adr-012.md#sec`,
+/// `../policies/sec.md#rule`, or bare stem `adr-012`), rejecting vault escapes fail-closed.
+fn resolve_frontmatter_link_target(
+    vault_root: &Path,
+    source_rel_path: &str,
+    raw: &str,
+) -> Option<(String, Option<String>)> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("[[")
+        .trim_end_matches("]]")
+        .split('|')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+
+    let (path_raw, anchor) = match trimmed.split_once('#') {
+        Some((p, a)) => {
+            let clean_a = a.trim();
+            (p.trim(), (!clean_a.is_empty()).then(|| clean_a.to_string()))
+        }
+        None => (trimmed, None),
+    };
+    if path_raw.is_empty() {
+        return None;
+    }
+
+    let norm_slashes = path_raw.replace('\\', "/");
+    if norm_slashes.starts_with('/') {
+        return None;
+    }
+    if norm_slashes.starts_with("./") || norm_slashes.starts_with("../") {
+        let resolved = resolve_markdown_link_in_vault(vault_root, source_rel_path, &norm_slashes)?;
+        return Some((resolved, anchor));
+    }
+    if norm_slashes.contains('/') {
+        // Explicit path: reject `..` escapes or internal `.kb`/`.git`/`.obsidian` segments fail-closed.
+        let normalized = normalize_vault_path(&norm_slashes).ok()?;
+        if !verify_not_escaping_symlink(vault_root, &normalized) {
+            return None;
+        }
+        return Some((normalized, anchor));
+    }
+
+    // Bare stem or filename (e.g., `adr-012` or `adr-012.md`): reject traversal & internal dirs.
+    if norm_slashes == ".."
+        || norm_slashes == "."
+        || norm_slashes.eq_ignore_ascii_case(".git")
+        || norm_slashes.eq_ignore_ascii_case(".kb")
+        || norm_slashes.eq_ignore_ascii_case(".obsidian")
     {
-        t[1..t.len() - 1].trim().to_string()
+        return None;
+    }
+    Some((norm_slashes, anchor))
+}
+
+/// Resolve a standard Markdown link target relative to `source_rel_path`'s directory (with clean
+/// fallback to an existing vault-root-relative path when the link contains `/` and does not
+/// start with `./`/`../`), rejecting `..` vault escapes, internal dirs, and escaping symlinks.
+fn resolve_markdown_link_in_vault(
+    vault_root: &Path,
+    source_rel_path: &str,
+    raw_target: &str,
+) -> Option<String> {
+    let trimmed = raw_target.trim().replace('\\', "/");
+    if trimmed.is_empty() || trimmed.starts_with('/') {
+        return None;
+    }
+
+    let explicit_rel = trimmed.starts_with("./") || trimmed.starts_with("../");
+    let dir_resolved = resolve_relative_vault_link(source_rel_path, &trimmed)?;
+
+    if !explicit_rel && trimmed.contains('/') {
+        // Prefer directory-relative target if it exists inside vault; otherwise allow an
+        // existing vault-root-relative path (e.g. `[RFC](rfcs/rfc-09.md)` from `postmortems/pm.md`).
+        let dir_exists = resolve_vault_path(vault_root, &dir_resolved)
+            .map(|p| p.exists())
+            .unwrap_or(false);
+        if !dir_exists
+            && let Ok(root_rel) = normalize_vault_path(&trimmed)
+            && resolve_vault_path(vault_root, &root_rel)
+                .map(|p| p.exists())
+                .unwrap_or(false)
+        {
+            return Some(root_rel);
+        }
+    }
+
+    if !verify_not_escaping_symlink(vault_root, &dir_resolved) {
+        return None;
+    }
+    Some(dir_resolved)
+}
+
+fn verify_not_escaping_symlink(vault_root: &Path, norm_rel: &str) -> bool {
+    let candidate = vault_root.join(norm_rel);
+    if candidate.symlink_metadata().is_ok() {
+        resolve_vault_path(vault_root, norm_rel).is_ok()
     } else {
-        t.to_string()
+        true
+    }
+}
+
+/// O(1) in-memory target resolver built once during `collect_catalog_graph_edges` so bare
+/// `[[stem]]` and relative links connect directly to canonical `doc:<dst_rel_path>` nodes.
+struct CatalogTargetResolver<'a> {
+    by_id: HashMap<String, &'a CatalogDocument>,
+    by_path_lc: HashMap<String, &'a CatalogDocument>,
+    by_path_no_ext_lc: HashMap<String, &'a CatalogDocument>,
+    by_stem_lc: HashMap<String, &'a CatalogDocument>,
+    by_title_lc: HashMap<String, &'a CatalogDocument>,
+}
+
+impl<'a> CatalogTargetResolver<'a> {
+    fn from_docs(docs: &'a [CatalogDocument]) -> Self {
+        let mut by_id = HashMap::with_capacity(docs.len());
+        let mut by_path_lc = HashMap::with_capacity(docs.len());
+        let mut by_path_no_ext_lc = HashMap::with_capacity(docs.len());
+        let mut by_stem_lc: HashMap<String, &'a CatalogDocument> = HashMap::with_capacity(docs.len());
+        let mut by_title_lc: HashMap<String, &'a CatalogDocument> = HashMap::with_capacity(docs.len());
+
+        let is_preferred = |cand: &CatalogDocument, cur: &CatalogDocument| -> bool {
+            let rank = |d: &CatalogDocument| -> (u8, u8, u8) {
+                let proposed = u8::from(
+                    d.status == DocStatus::Proposed
+                        || d.rel_path.to_ascii_lowercase().starts_with("proposed/"),
+                );
+                let priv_rank = u8::from(d.privacy == PrivacyLevel::LocalOnly);
+                let active_rank = u8::from(d.status != DocStatus::Active);
+                (proposed, priv_rank, active_rank)
+            };
+            rank(cand) < rank(cur) || (rank(cand) == rank(cur) && cand.rel_path < cur.rel_path)
+        };
+
+        for doc in docs {
+            by_id.insert(doc.doc_id.to_ascii_lowercase(), doc);
+            let path_lc = doc.rel_path.to_ascii_lowercase();
+            by_path_lc.insert(path_lc.clone(), doc);
+            let no_ext = path_lc
+                .strip_suffix(".markdown")
+                .or_else(|| path_lc.strip_suffix(".md"))
+                .unwrap_or(&path_lc)
+                .to_string();
+            by_path_no_ext_lc.insert(no_ext, doc);
+
+            if let Some(stem) = Path::new(&doc.rel_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+            {
+                let stem_lc = stem.to_ascii_lowercase();
+                match by_stem_lc.get(&stem_lc) {
+                    Some(&cur) if !is_preferred(doc, cur) => {}
+                    _ => {
+                        by_stem_lc.insert(stem_lc, doc);
+                    }
+                }
+            }
+
+            let title_lc = doc.title.trim().to_ascii_lowercase();
+            if !title_lc.is_empty() {
+                match by_title_lc.get(&title_lc) {
+                    Some(&cur) if !is_preferred(doc, cur) => {}
+                    _ => {
+                        by_title_lc.insert(title_lc, doc);
+                    }
+                }
+            }
+        }
+
+        Self {
+            by_id,
+            by_path_lc,
+            by_path_no_ext_lc,
+            by_stem_lc,
+            by_title_lc,
+        }
+    }
+
+    fn resolve(&self, target_key: &str, source_rel: Option<&str>) -> Option<&'a CatalogDocument> {
+        let resolved = resolve_relative_target(target_key, source_rel)?;
+        let lower = resolved.to_ascii_lowercase();
+        if let Some(&doc) = self.by_id.get(&lower) {
+            return Some(doc);
+        }
+        if let Some(&doc) = self.by_path_lc.get(&lower) {
+            return Some(doc);
+        }
+        let no_ext = lower
+            .strip_suffix(".markdown")
+            .or_else(|| lower.strip_suffix(".md"))
+            .unwrap_or(&lower);
+        if let Some(&doc) = self.by_path_no_ext_lc.get(no_ext) {
+            return Some(doc);
+        }
+        if !lower.contains('/') {
+            if let Some(&doc) = self.by_stem_lc.get(no_ext) {
+                return Some(doc);
+            }
+            if let Some(&doc) = self.by_title_lc.get(&lower) {
+                return Some(doc);
+            }
+        }
+        None
     }
 }
 
@@ -1191,40 +1413,34 @@ fn has_recognized_file_extension(path: &str) -> bool {
     )
 }
 
-fn resolve_relative_target(target: &str, source_rel: Option<&str>) -> String {
+fn resolve_relative_target(target: &str, source_rel: Option<&str>) -> Option<String> {
     let trimmed = target.trim().replace('\\', "/");
-    if let Some(src) = source_rel
-        && (trimmed.starts_with("./") || trimmed.starts_with("../"))
-    {
-        let mut owned_parts: Vec<String> = Path::new(src)
-            .parent()
-            .map(|p| {
-                p.components()
-                    .filter_map(|c| c.as_os_str().to_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for seg in trimmed.split('/') {
-            match seg {
-                "" | "." => {}
-                ".." => {
-                    owned_parts.pop();
-                }
-                other => owned_parts.push(other.to_string()),
-            }
-        }
-        return owned_parts.join("/");
+    if trimmed.is_empty() || trimmed.starts_with('/') {
+        return None;
     }
-    trimmed.trim_start_matches("./").to_string()
+    if trimmed.starts_with("./") || trimmed.starts_with("../") {
+        let src = source_rel.unwrap_or("");
+        return resolve_relative_vault_link(src, &trimmed);
+    }
+    if trimmed.contains('/') {
+        return normalize_vault_path(&trimmed).ok();
+    }
+    if trimmed == ".." || trimmed == "." {
+        return None;
+    }
+    Some(trimmed)
 }
 
-pub(crate) fn normalize_link_target_to_key(target: &str, source_rel: Option<&str>) -> String {
-    let resolved = resolve_relative_target(target, source_rel);
+pub(crate) fn normalize_link_target_to_key(
+    target: &str,
+    source_rel: Option<&str>,
+) -> Option<String> {
+    let resolved = resolve_relative_target(target, source_rel)?;
     if resolved.contains('/') {
         if has_recognized_file_extension(&resolved) {
-            format!("doc:{resolved}")
+            Some(format!("doc:{resolved}"))
         } else {
-            format!("doc:{resolved}.md")
+            Some(format!("doc:{resolved}.md"))
         }
     } else {
         let lower = resolved.to_ascii_lowercase();
@@ -1232,7 +1448,7 @@ pub(crate) fn normalize_link_target_to_key(target: &str, source_rel: Option<&str
             .strip_suffix(".markdown")
             .or_else(|| lower.strip_suffix(".md"))
             .unwrap_or(&lower);
-        format!("doc:{stem}")
+        Some(format!("doc:{stem}"))
     }
 }
 
@@ -1240,7 +1456,7 @@ pub(crate) fn infer_path_from_link_target(
     target: &str,
     source_rel: Option<&str>,
 ) -> Option<String> {
-    let resolved = resolve_relative_target(target, source_rel);
+    let resolved = resolve_relative_target(target, source_rel)?;
     if resolved.contains('/') {
         if has_recognized_file_extension(&resolved) {
             Some(resolved)
@@ -1255,30 +1471,45 @@ pub(crate) fn infer_path_from_link_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kb_store::{ExpandOptions, LanceSearchIndex};
+    use tempfile::TempDir;
 
     #[test]
-    fn link_normalization_handles_wikilinks_and_relative_markdown_paths() {
+    fn link_normalization_handles_wikilinks_relative_paths_and_rejects_escapes() {
         assert_eq!(
-            normalize_link_target_to_key("wiki/adr-001", None),
-            "doc:wiki/adr-001.md"
+            normalize_link_target_to_key("wiki/adr-001", None).as_deref(),
+            Some("doc:wiki/adr-001.md")
         );
         assert_eq!(
             infer_path_from_link_target("wiki/adr-001", None),
             Some("wiki/adr-001.md".to_string())
         );
         assert_eq!(
-            normalize_link_target_to_key("./specs/ppr.md", Some("wiki/adr-001.md")),
-            "doc:wiki/specs/ppr.md"
+            normalize_link_target_to_key("./specs/ppr.md", Some("wiki/adr-001.md")).as_deref(),
+            Some("doc:wiki/specs/ppr.md")
         );
         assert_eq!(
-            normalize_link_target_to_key("../shared/policy.md", Some("wiki/sub/adr.md")),
-            "doc:wiki/shared/policy.md"
+            normalize_link_target_to_key("../shared/policy.md", Some("wiki/sub/adr.md")).as_deref(),
+            Some("doc:wiki/shared/policy.md")
         );
         assert_eq!(
-            normalize_link_target_to_key("NoteName", None),
-            "doc:notename"
+            normalize_link_target_to_key("NoteName", None).as_deref(),
+            Some("doc:notename")
         );
         assert_eq!(infer_path_from_link_target("NoteName", None), None);
+        // Vault root escapes MUST fail closed!
+        assert_eq!(
+            normalize_link_target_to_key("../../etc/passwd", Some("wiki/adr-001.md")),
+            None
+        );
+        assert_eq!(
+            normalize_link_target_to_key("../.kb/catalog.db", Some("wiki/adr-001.md")),
+            None
+        );
+        assert_eq!(
+            normalize_link_target_to_key("/etc/passwd", Some("wiki/adr-001.md")),
+            None
+        );
     }
 
     #[test]
@@ -1289,17 +1520,229 @@ mod tests {
         assert_eq!(&raw[s..e], "# Heading\nLine five.");
     }
 
-    #[test]
-    fn extra_frontmatter_parses_authority_tier_override() {
-        let raw = "---\ntitle: Custom Standard Note\ntype: note\nauthority_tier: canonical_standard\nsuperseded_by: wiki/adr-2.md\n---\n# Body\nHello.\n";
-        let fields = parse_extra_flat_yaml_fields(raw);
-        assert_eq!(
-            fields.get("authority_tier"),
-            Some(&FlatYamlValue::String("canonical_standard".to_string()))
+    #[tokio::test]
+    async fn indexer_persists_ast_markdown_and_frontmatter_links_supersession_and_exact_heading_spans()
+    {
+        let dir = TempDir::new().unwrap();
+        let vault = dir.path();
+        std::fs::create_dir_all(vault.join("postmortems")).unwrap();
+        std::fs::create_dir_all(vault.join("rfcs")).unwrap();
+        std::fs::create_dir_all(vault.join("policies")).unwrap();
+        std::fs::create_dir_all(vault.join("adrs")).unwrap();
+        std::fs::create_dir_all(vault.join(".kb")).unwrap();
+
+        let pm_raw = concat!(
+            "---\n",
+            "title: Postmortem 042\n",
+            "type: postmortem\n",
+            "status: active\n",
+            "postmortem_of:\n",
+            "  - rfcs/rfc-09.md\n",
+            "cites:\n",
+            "  - adrs/adr-02.md#decision\n",
+            "contradicts:\n",
+            "  - adrs/adr-01.md\n",
+            "---\n",
+            "# Incident Summary\n",
+            "See [Root Cause RFC](../rfcs/rfc-09.md#outbox-design) and [Escape](../../etc/passwd).\n",
+            "```md\n",
+            "[FencedFake](../policies/acid.md#fake)\n",
+            "```\n",
+            "Inline `[InlineFake](../policies/acid.md)` and external [Web](https://example.com).\n",
+            "## Alpha\n",
+            "### Details\n",
+            "Alpha section content.\n",
+            "## Beta\n",
+            "### Details\n",
+            "Beta section content.\n",
         );
-        assert_eq!(
-            fields.get("superseded_by"),
-            Some(&FlatYamlValue::String("wiki/adr-2.md".to_string()))
+        let rfc_raw = concat!(
+            "---\n",
+            "title: RFC 09 Outbox\n",
+            "type: rfc\n",
+            "status: active\n",
+            "implements_policy:\n",
+            "  - ../policies/acid.md#guarantees\n",
+            "---\n",
+            "# Outbox Design\n",
+            "Must follow [ACID Policy](../policies/acid.md#guarantees).\n",
         );
+        let policy_raw = concat!(
+            "---\n",
+            "title: ACID Policy\n",
+            "type: guideline\n",
+            "authority_tier: canonical_standard\n",
+            "pinned: true\n",
+            "status: active\n",
+            "---\n",
+            "# Guarantees\n",
+            "Never lose delete tombstones.\n",
+        );
+        let adr1_raw = concat!(
+            "---\n",
+            "title: ADR 01 Old Store\n",
+            "type: adr\n",
+            "status: active\n",
+            "applies_to:\n",
+            "  - crates/kb-store/src/store.rs\n",
+            "---\n",
+            "# Old Store\n",
+            "Single SQLite mutex.\n",
+        );
+        let adr2_raw = concat!(
+            "---\n",
+            "title: ADR 02 Dual Plane\n",
+            "type: adr\n",
+            "status: active\n",
+            "supersedes:\n",
+            "  - \"[[adr-01]]\"\n",
+            "---\n",
+            "# Decision\n",
+            "Split SQLite control plane and LanceDB search plane.\n",
+        );
+
+        std::fs::write(vault.join("postmortems/pm-42.md"), pm_raw).unwrap();
+        std::fs::write(vault.join("rfcs/rfc-09.md"), rfc_raw).unwrap();
+        std::fs::write(vault.join("policies/acid.md"), policy_raw).unwrap();
+        std::fs::write(vault.join("adrs/adr-01.md"), adr1_raw).unwrap();
+        std::fs::write(vault.join("adrs/adr-02.md"), adr2_raw).unwrap();
+
+        let cfg = KbConfig {
+            vault_root: vault.to_path_buf(),
+            ..Default::default()
+        };
+        let catalog = CatalogSqliteStore::open_with_config(&cfg.catalog_db_path(), &cfg.storage).unwrap();
+        let search = LanceSearchIndex::open(&cfg.lance_dir(), cfg.storage.clone())
+            .await
+            .unwrap();
+        let graph = LiveGraph::new(256);
+        let embedder = kb_models::EmbedderRouter::offline_deterministic(
+            cfg.inference.tier_a.mrl_dim,
+            cfg.policy.clone(),
+        )
+        .unwrap();
+        let tier_a_reranker = std::sync::Arc::new(
+            kb_models::CandleQwen3Reranker::with_factory(
+                cfg.inference.tier_a.clone(),
+                cfg.policy.clone(),
+                std::sync::Arc::new(|_| Err(KbError::Internal("offline test".into()))),
+            )
+            .unwrap(),
+        );
+        let reranker = kb_models::RerankerRouter::new(
+            cfg.inference.clone(),
+            cfg.policy.clone(),
+            tier_a_reranker,
+            None,
+            None,
+        )
+        .unwrap();
+        let router = PolicyRouter::new(
+            cfg.policy.clone(),
+            cfg.inference.clone(),
+            embedder,
+            reranker,
+            None,
+        )
+        .unwrap();
+        let fence = LocalOnlyPrivacyFence::load_for_vault(vault, &cfg.local_only_ignore_path());
+
+        let summary = reindex_vault(&cfg, &catalog, &search, &graph, &router, &fence)
+            .await
+            .unwrap();
+        assert_eq!(summary.docs_indexed, 5);
+
+        // 1. Verify SQLite `links` for postmortem: AST markdown_link with `#anchor`, typed frontmatter
+        //    edges (`postmortem_of`, `cites`, `contradicts`), and ZERO code/escape/external links!
+        let pm_doc = catalog
+            .get_document_by_path("postmortems/pm-42.md")
+            .unwrap()
+            .unwrap();
+        let pm_links = catalog.list_doc_links(&pm_doc.doc_id).unwrap();
+        assert!(pm_links.iter().any(|l| {
+            l.edge_kind == "markdown_link"
+                && l.target_key == "rfcs/rfc-09.md"
+                && l.evidence_span.as_deref() == Some("#outbox-design")
+        }));
+        assert!(pm_links.iter().any(|l| {
+            l.edge_kind == "postmortem_of" && l.target_key == "rfcs/rfc-09.md"
+        }));
+        assert!(pm_links.iter().any(|l| {
+            l.edge_kind == "cites"
+                && l.target_key == "adrs/adr-02.md"
+                && l.evidence_span.as_deref() == Some("#decision")
+        }));
+        assert!(pm_links.iter().any(|l| {
+            l.edge_kind == "contradicts" && l.target_key == "adrs/adr-01.md"
+        }));
+        assert!(
+            !pm_links.iter().any(|l| {
+                l.target_key.contains("passwd")
+                    || l.target_key.contains("acid.md")
+                    || l.target_key.contains("example.com")
+            }),
+            "vault escape / code / external links must never be persisted: {pm_links:?}"
+        );
+
+        // 2. Verify LiveGraph 2-hop multi-hop traversal: Postmortem -> RFC -> Policy
+        let snap = graph.snapshot();
+        let expanded = snap.expand_hops_filtered(
+            &["doc:postmortems/pm-42.md".to_string()],
+            &ExpandOptions {
+                direction: "out".into(),
+                edge_filter: vec![EdgeKind::PostmortemOf, EdgeKind::ImplementsPolicy],
+                max_hops: 2,
+                ..Default::default()
+            },
+            |_| true,
+            |_| true,
+        );
+        let node_keys: Vec<&str> = expanded.nodes.iter().map(|n| n.key.as_str()).collect();
+        assert!(node_keys.contains(&"doc:rfcs/rfc-09.md"), "{node_keys:?}");
+        assert!(node_keys.contains(&"doc:policies/acid.md"), "{node_keys:?}");
+
+        // 3. Verify reverse `superseded_by`, `applies_to`, and `temporal_conflicts_cache`
+        let adr1 = catalog.get_document_by_path("adrs/adr-01.md").unwrap().unwrap();
+        assert_eq!(adr1.superseded_by.as_deref(), Some("adrs/adr-02.md"));
+        assert_eq!(adr1.applies_to, vec!["crates/kb-store/src/store.rs"]);
+        let conflicts = catalog
+            .get_conflicts_for_doc_ids(std::slice::from_ref(&adr1.doc_id), true)
+            .unwrap();
+        assert_eq!(conflicts.len(), 1);
+
+        // 4. Verify exact UTF-8 byte ranges, `parent_section_id`, and `chunks_manifest.parent_heading_id`
+        let headings = catalog.list_doc_headings(&pm_doc.doc_id).unwrap();
+        assert_eq!(headings.len(), 5);
+        for h in &headings {
+            assert!(h.byte_start < h.byte_end);
+            assert!(h.byte_end <= pm_raw.len());
+            let slice = &pm_raw[h.byte_start..h.byte_end];
+            assert!(
+                slice.contains(&h.title),
+                "heading byte range mismatch for `{}`: `{slice}`",
+                h.title
+            );
+        }
+        let beta_details = headings
+            .iter()
+            .find(|h| h.breadcrumb == "# Incident Summary > ## Beta > ### Details")
+            .unwrap();
+        let beta_parent = catalog
+            .get_parent_heading(&beta_details.section_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(beta_parent.title, "Beta");
+
+        let chunks = catalog.list_doc_chunks(&pm_doc.doc_id).unwrap();
+        let beta_chunk = chunks
+            .iter()
+            .find(|c| c.section_breadcrumb == beta_details.breadcrumb)
+            .unwrap();
+        assert_eq!(
+            beta_chunk.parent_heading_id.as_deref(),
+            Some(beta_details.section_id.as_str())
+        );
+        let chunk_slice = &pm_raw[beta_chunk.byte_start..beta_chunk.byte_end];
+        assert!(chunk_slice.contains("Beta section content."));
     }
 }

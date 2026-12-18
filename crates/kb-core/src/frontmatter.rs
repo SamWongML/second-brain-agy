@@ -305,8 +305,20 @@ pub fn render_frontmatter(fm: &Frontmatter) -> String {
     if let Some(v) = &fm.doc_type {
         map.insert("type".to_string(), FlatYamlValue::String(v.clone()));
     }
+    if let Some(v) = &fm.authority_tier {
+        map.insert(
+            "authority_tier".to_string(),
+            FlatYamlValue::String(v.clone()),
+        );
+    }
     if let Some(v) = &fm.status {
         map.insert("status".to_string(), FlatYamlValue::String(v.clone()));
+    }
+    if let Some(v) = &fm.superseded_by {
+        map.insert(
+            "superseded_by".to_string(),
+            FlatYamlValue::String(v.clone()),
+        );
     }
     if let Some(v) = &fm.trust_tier {
         map.insert("trust_tier".to_string(), FlatYamlValue::String(v.clone()));
@@ -338,6 +350,33 @@ pub fn render_frontmatter(fm: &Frontmatter) -> String {
             FlatYamlValue::List(fm.depends_on.clone()),
         );
     }
+    if !fm.applies_to.is_empty() {
+        map.insert(
+            "applies_to".to_string(),
+            FlatYamlValue::List(fm.applies_to.clone()),
+        );
+    }
+    if !fm.postmortem_of.is_empty() {
+        map.insert(
+            "postmortem_of".to_string(),
+            FlatYamlValue::List(fm.postmortem_of.clone()),
+        );
+    }
+    if !fm.cites.is_empty() {
+        map.insert("cites".to_string(), FlatYamlValue::List(fm.cites.clone()));
+    }
+    if !fm.implements_policy.is_empty() {
+        map.insert(
+            "implements_policy".to_string(),
+            FlatYamlValue::List(fm.implements_policy.clone()),
+        );
+    }
+    if !fm.contradicts.is_empty() {
+        map.insert(
+            "contradicts".to_string(),
+            FlatYamlValue::List(fm.contradicts.clone()),
+        );
+    }
     if let Some(v) = &fm.domain {
         map.insert("domain".to_string(), FlatYamlValue::String(v.clone()));
     }
@@ -366,11 +405,13 @@ pub fn render_frontmatter(fm: &Frontmatter) -> String {
     if map.is_empty() {
         return String::new();
     }
-    // Canonical Obsidian-friendly key ordering
+    // Canonical Obsidian-friendly key ordering (strictly NO `repo` field)
     let preferred_order = [
         "title",
         "type",
+        "authority_tier",
         "status",
+        "superseded_by",
         "trust_tier",
         "pinned",
         "privacy",
@@ -379,6 +420,11 @@ pub fn render_frontmatter(fm: &Frontmatter) -> String {
         "valid_until",
         "supersedes",
         "depends_on",
+        "cites",
+        "postmortem_of",
+        "implements_policy",
+        "contradicts",
+        "applies_to",
         "domain",
         "scope",
         "library",
@@ -444,5 +490,46 @@ mod tests {
         assert_eq!(fm.source_url.as_deref(), Some("True"));
         assert!(fm.tags.is_empty());
         assert_eq!(body, "Body\n");
+    }
+
+    #[test]
+    fn phase2_frontmatter_roundtrips_all_link_and_taxonomy_fields_without_repo() {
+        let fm = Frontmatter {
+            title: Some("Incident PM-042".into()),
+            doc_type: Some("postmortem".into()),
+            authority_tier: Some("operational_memory".into()),
+            status: Some("superseded".into()),
+            superseded_by: Some("wiki/pm-043.md".into()),
+            pinned: Some(true),
+            tags: vec!["outage".into(), "storage".into()],
+            supersedes: vec!["[[pm-010]]".into()],
+            depends_on: vec!["wiki/storage-spec.md".into()],
+            applies_to: vec!["crates/kb-store/src/catalog_sqlite.rs".into()],
+            postmortem_of: vec!["rfcs/rfc-09.md".into()],
+            cites: vec!["adrs/adr-003.md#outbox".into()],
+            implements_policy: vec!["policies/acid-policy.md".into()],
+            contradicts: vec!["adrs/adr-001.md".into()],
+            domain: Some("storage".into()),
+            scope: Some("core".into()),
+            library: Some("lancedb".into()),
+            version_range: Some(">=0.41.0, <1.0.0".into()),
+            ..Default::default()
+        };
+
+        let rendered = render_frontmatter(&fm);
+        assert!(!rendered.contains("\nrepo:"));
+        let (parsed, body) = parse_frontmatter(&format!("{rendered}\n# Body\n")).unwrap();
+        assert_eq!(parsed, fm);
+        assert_eq!(body, "\n# Body\n");
+
+        // Verify scalar-or-list tolerance for flat YAML link fields
+        let scalar_doc = "---\ntitle: Scalar Fields\npostmortem_of: rfcs/rfc-09.md\ncites: adrs/adr-003.md\nimplements_policy: policies/sec.md\ncontradicts: adrs/adr-001.md\napplies_to: crates/kb-core/**\nsuperseded_by: wiki/new.md\n---\nBody\n";
+        let (scalar_fm, _) = parse_frontmatter(scalar_doc).unwrap();
+        assert_eq!(scalar_fm.postmortem_of, vec!["rfcs/rfc-09.md"]);
+        assert_eq!(scalar_fm.cites, vec!["adrs/adr-003.md"]);
+        assert_eq!(scalar_fm.implements_policy, vec!["policies/sec.md"]);
+        assert_eq!(scalar_fm.contradicts, vec!["adrs/adr-001.md"]);
+        assert_eq!(scalar_fm.applies_to, vec!["crates/kb-core/**"]);
+        assert_eq!(scalar_fm.superseded_by.as_deref(), Some("wiki/new.md"));
     }
 }

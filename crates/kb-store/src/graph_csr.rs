@@ -78,6 +78,19 @@ pub enum EdgeKind {
 }
 
 impl EdgeKind {
+    /// The 9 deterministic link edge kinds exposed by §2.6 `kb_traverse(edge_types=...)`.
+    pub const TRAVERSE_KINDS: &'static [Self] = &[
+        Self::Wikilink,
+        Self::MarkdownLink,
+        Self::Supersedes,
+        Self::DependsOn,
+        Self::Cites,
+        Self::PostmortemOf,
+        Self::ImplementsPolicy,
+        Self::Contradicts,
+        Self::GitCochange,
+    ];
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Wikilink => "wikilink",
@@ -97,23 +110,51 @@ impl EdgeKind {
         }
     }
 
-    pub fn parse(s: &str) -> Self {
+    /// Strictly parse any known [`EdgeKind`] string (returns `None` for unrecognized values).
+    pub fn parse_strict(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "markdown_link" => Self::MarkdownLink,
-            "supersedes" => Self::Supersedes,
-            "depends_on" => Self::DependsOn,
-            "cites" => Self::Cites,
-            "postmortem_of" => Self::PostmortemOf,
-            "implements_policy" => Self::ImplementsPolicy,
-            "contradicts" => Self::Contradicts,
-            "git_cochange" => Self::GitCochange,
-            "synonymy" => Self::Synonymy,
-            "claim_role" => Self::ClaimRole,
-            "claim_evidence" => Self::ClaimEvidence,
-            "extracted_claim" => Self::ExtractedClaim,
-            "doc_chunk" => Self::DocChunk,
-            _ => Self::Wikilink,
+            "wikilink" => Some(Self::Wikilink),
+            "markdown_link" => Some(Self::MarkdownLink),
+            "supersedes" => Some(Self::Supersedes),
+            "depends_on" => Some(Self::DependsOn),
+            "cites" => Some(Self::Cites),
+            "postmortem_of" => Some(Self::PostmortemOf),
+            "implements_policy" => Some(Self::ImplementsPolicy),
+            "contradicts" => Some(Self::Contradicts),
+            "git_cochange" => Some(Self::GitCochange),
+            "synonymy" => Some(Self::Synonymy),
+            "claim_role" => Some(Self::ClaimRole),
+            "claim_evidence" => Some(Self::ClaimEvidence),
+            "extracted_claim" => Some(Self::ExtractedClaim),
+            "doc_chunk" => Some(Self::DocChunk),
+            _ => None,
         }
+    }
+
+    /// Strictly parse one of the 9 §2.6 `kb_traverse` `edge_types` values.
+    pub fn parse_traverse(s: &str) -> Option<Self> {
+        let parsed = Self::parse_strict(s)?;
+        parsed.is_traverse_kind().then_some(parsed)
+    }
+
+    /// Returns `true` if this edge kind is part of the §2.6 `kb_traverse` deterministic link set.
+    pub fn is_traverse_kind(&self) -> bool {
+        matches!(
+            self,
+            Self::Wikilink
+                | Self::MarkdownLink
+                | Self::Supersedes
+                | Self::DependsOn
+                | Self::Cites
+                | Self::PostmortemOf
+                | Self::ImplementsPolicy
+                | Self::Contradicts
+                | Self::GitCochange
+        )
+    }
+
+    pub fn parse(s: &str) -> Self {
+        Self::parse_strict(s).unwrap_or(Self::Wikilink)
     }
 }
 
