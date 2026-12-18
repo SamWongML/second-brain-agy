@@ -165,15 +165,26 @@ pub fn decode_and_validate_mcp_resource_path(
 
 /// Read the 1-hop typed links for a vault document under full fail-closed MCP privacy checks.
 pub fn read_document_links_mcp(engine: &BrainEngine, norm_path: &str) -> KbResult<ReadResponse> {
+    read_document_links_mcp_with_session(engine, norm_path, None)
+}
+
+/// Read the 1-hop typed links for a vault document under full fail-closed MCP privacy checks
+/// with explicit session attribution for `mcp_trajectories`.
+pub fn read_document_links_mcp_with_session(
+    engine: &BrainEngine,
+    norm_path: &str,
+    session_id: Option<&str>,
+) -> KbResult<ReadResponse> {
     // First validate document existence, symlink containment, config protection, and
     // frontmatter `privacy: local_only` using the engine's fail-closed MCP reader.
     let meta_read = engine.kb_read(&ReadRequest {
         target: format!("kb://doc/{norm_path}"),
         view: ReadView::Frontmatter,
+        session_id: session_id.map(str::to_string),
         ..Default::default()
     })?;
 
-    let graph = engine.kb_traverse(
+    let graph = engine.kb_traverse_with_session(
         &TraverseRequest {
             seed_ids: vec![format!("doc:{}", meta_read.path)],
             direction: "both".to_string(),
@@ -182,6 +193,7 @@ pub fn read_document_links_mcp(engine: &BrainEngine, norm_path: &str) -> KbResul
             as_of: None,
         },
         CallerContext::McpAgent,
+        session_id,
     )?;
 
     let content = serde_json::to_value(&graph)
@@ -253,11 +265,23 @@ pub fn read_resource(engine: &BrainEngine, uri: &str) -> Result<ReadResourceResu
 /// Resolve any supported `kb://` URI (`standards/hot-core`, `status`, `doc`, `outline`, `toc`,
 /// `links`, `claims`) under fail-closed MCP read rules. Shared by `resources/read` and `kb_read`.
 pub fn read_kb_uri_mcp(engine: &BrainEngine, uri: &str) -> KbResult<ReadResponse> {
+    read_kb_uri_mcp_with_session(engine, uri, None)
+}
+
+/// Resolve any supported `kb://` URI under fail-closed MCP read rules while preserving explicit
+/// `session_id` attribution for `mcp_trajectories` and OpenTelemetry spans.
+pub fn read_kb_uri_mcp_with_session(
+    engine: &BrainEngine,
+    uri: &str,
+    session_id: Option<&str>,
+) -> KbResult<ReadResponse> {
     let trimmed = uri.trim();
+    let sid_owned = session_id.map(str::to_string);
     if trimmed == HOT_CORE_URI {
         return engine.kb_read(&ReadRequest {
             target: HOT_CORE_URI.to_string(),
             view: ReadView::Full,
+            session_id: sid_owned,
             ..Default::default()
         });
     }
@@ -266,6 +290,7 @@ pub fn read_kb_uri_mcp(engine: &BrainEngine, uri: &str) -> KbResult<ReadResponse
         return engine.kb_read(&ReadRequest {
             target: "kb://status".to_string(),
             view: ReadView::Full,
+            session_id: sid_owned,
             ..Default::default()
         });
     }
@@ -275,6 +300,7 @@ pub fn read_kb_uri_mcp(engine: &BrainEngine, uri: &str) -> KbResult<ReadResponse
         return engine.kb_read(&ReadRequest {
             target: format!("kb://doc/{norm}"),
             view: ReadView::Full,
+            session_id: sid_owned,
             ..Default::default()
         });
     }
@@ -284,6 +310,7 @@ pub fn read_kb_uri_mcp(engine: &BrainEngine, uri: &str) -> KbResult<ReadResponse
         return engine.kb_read(&ReadRequest {
             target: format!("kb://toc/{norm}"),
             view: ReadView::Toc,
+            session_id: sid_owned,
             ..Default::default()
         });
     }
@@ -293,7 +320,7 @@ pub fn read_kb_uri_mcp(engine: &BrainEngine, uri: &str) -> KbResult<ReadResponse
         let outline = engine.kb_outline(
             &OutlineRequest {
                 target: norm.clone(),
-                session_id: None,
+                session_id: sid_owned,
             },
             CallerContext::McpAgent,
         )?;
@@ -317,7 +344,7 @@ pub fn read_kb_uri_mcp(engine: &BrainEngine, uri: &str) -> KbResult<ReadResponse
 
     if let Some(tail) = trimmed.strip_prefix("kb://links/") {
         let norm = decode_and_validate_mcp_resource_path(engine, tail)?;
-        return read_document_links_mcp(engine, &norm);
+        return read_document_links_mcp_with_session(engine, &norm, session_id);
     }
 
     if let Some(tail) = trimmed.strip_prefix("kb://claims/") {
@@ -325,6 +352,7 @@ pub fn read_kb_uri_mcp(engine: &BrainEngine, uri: &str) -> KbResult<ReadResponse
         return engine.kb_read(&ReadRequest {
             target: format!("kb://claims/{norm}"),
             view: ReadView::Claims,
+            session_id: sid_owned,
             ..Default::default()
         });
     }

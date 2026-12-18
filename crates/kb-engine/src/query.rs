@@ -1748,7 +1748,7 @@ async fn execute_tree_mode<S: SearchIndex + ?Sized>(
         .collect();
 
     let mut chosen: Vec<CandidateChunk> = Vec::new();
-    let mut file_cache: HashMap<String, String> = HashMap::new();
+    let mut file_cache: HashMap<String, CachedDiskFile> = HashMap::new();
     let mut seen_chunks: HashSet<String> = HashSet::new();
 
     for doc in target_docs.into_iter().take(2) {
@@ -1785,8 +1785,18 @@ async fn execute_tree_mode<S: SearchIndex + ?Sized>(
                     || (c.line_start <= h.line_end && c.line_end >= h.line_start)
             }) && seen_chunks.insert(m.chunk_id.clone())
             {
-                let text = read_chunk_text_from_disk(&config.vault_root, &doc, m, &mut file_cache)
-                    .unwrap_or_else(|| format!("{}\n{}", h.breadcrumb, doc.l0_abstract));
+                let text = match read_chunk_text_from_disk(
+                    &config.vault_root,
+                    &doc,
+                    m,
+                    filter.exclude_local_only,
+                    privacy_fence,
+                    &mut file_cache,
+                ) {
+                    DiskChunkRead::Text(t) => t,
+                    DiskChunkRead::Unavailable => format!("{}\n{}", h.breadcrumb, doc.l0_abstract),
+                    DiskChunkRead::PrivacyBlocked => continue,
+                };
                 let mut cand = CandidateChunk::from_manifest_and_doc(m, &doc, text);
                 cand.fused_score = sc;
                 cand.final_score = sc;
@@ -1953,15 +1963,29 @@ async fn detect_stage0_exact_match<S: SearchIndex + ?Sized>(
     };
 
     let manifests = catalog.list_doc_chunks(&doc.doc_id)?;
-    let mut file_cache = HashMap::new();
+    let mut file_cache: HashMap<String, CachedDiskFile> = HashMap::new();
     let mut missing_ids = Vec::new();
     let mut raw_texts: HashMap<String, String> = HashMap::new();
 
     for m in &manifests {
-        if let Some(txt) = read_chunk_text_from_disk(&config.vault_root, &doc, m, &mut file_cache) {
-            raw_texts.insert(m.chunk_id.clone(), txt);
-        } else {
-            missing_ids.push(m.chunk_id.clone());
+        match read_chunk_text_from_disk(
+            &config.vault_root,
+            &doc,
+            m,
+            filter.exclude_local_only,
+            privacy_fence,
+            &mut file_cache,
+        ) {
+            DiskChunkRead::Text(txt) => {
+                raw_texts.insert(m.chunk_id.clone(), txt);
+            }
+            DiskChunkRead::Unavailable => {
+                missing_ids.push(m.chunk_id.clone());
+            }
+            DiskChunkRead::PrivacyBlocked => {
+                // Fail-closed: on-disk file was edited to local_only or swapped to an escaping symlink!
+                return Ok(Vec::new());
+            }
         }
     }
     if !missing_ids.is_empty()
@@ -2215,7 +2239,7 @@ async fn hydrate_and_filter_candidates<S: SearchIndex + ?Sized>(
         .collect();
     let docs = catalog.get_documents_by_ids(&doc_ids)?;
 
-    let mut file_cache: HashMap<String, String> = HashMap::new();
+    let mut file_cache: HashMap<String, CachedDiskFile> = HashMap::new();
     let mut pre_hydrated: Vec<(CatalogChunkManifest, CatalogDocument, f32, Option<String>)> =
         Vec::new();
     let mut missing_body_ids: Vec<String> = Vec::new();
@@ -2230,11 +2254,24 @@ async fn hydrate_and_filter_candidates<S: SearchIndex + ?Sized>(
         if !filter.matches_doc(doc, privacy_fence) {
             continue;
         }
-        let disk_txt =
-            read_chunk_text_from_disk(&config.vault_root, doc, manifest, &mut file_cache);
-        if disk_txt.is_none() {
-            missing_body_ids.push(cid.clone());
-        }
+        let disk_txt = match read_chunk_text_from_disk(
+            &config.vault_root,
+            doc,
+            manifest,
+            filter.exclude_local_only,
+            privacy_fence,
+            &mut file_cache,
+        ) {
+            DiskChunkRead::Text(t) => Some(t),
+            DiskChunkRead::Unavailable => {
+                missing_body_ids.push(cid.clone());
+                None
+            }
+            DiskChunkRead::PrivacyBlocked => {
+                // Drop candidate completely — NEVER fall back to FTS body or l0_abstract!
+                continue;
+            }
+        };
         pre_hydrated.push((manifest.clone(), doc.clone(), score, disk_txt));
         if pre_hydrated.len() >= max_candidates {
             break;
@@ -2278,21 +2315,95 @@ async fn hydrate_and_filter_candidates<S: SearchIndex + ?Sized>(
     Ok(out)
 }
 
+enum CachedDiskFile {
+    Allowed(String),
+    Missing,
+    PrivacyBlocked,
+}
+
+enum DiskChunkRead {
+    Text(String),
+    Unavailable,
+    PrivacyBlocked,
+}
+
 /// Read chunk text from canonical Markdown on disk via exact `(byte_start..byte_end)` slice
 /// (falling back to 1-based `line_start..=line_end`), caching each file once per query.
+///
+/// Enforces vault symlink containment (`resolve_vault_path` + `canonical_vault_rel_path`) and,
+/// when `exclude_local_only` is true, live `privacy_fence` + fail-closed on-disk frontmatter
+/// privacy verification — returning [`DiskChunkRead::PrivacyBlocked`] so callers drop the
+/// candidate instead of falling back to cached FTS text or `l0_abstract`.
 fn read_chunk_text_from_disk(
     vault_root: &Path,
     doc: &CatalogDocument,
     manifest: &CatalogChunkManifest,
-    file_cache: &mut HashMap<String, String>,
-) -> Option<String> {
-    let raw = if let Some(cached) = file_cache.get(&doc.rel_path) {
-        cached
-    } else {
-        let abs = vault_root.join(&doc.rel_path);
-        let content = std::fs::read_to_string(&abs).ok()?;
-        file_cache.insert(doc.rel_path.clone(), content);
-        file_cache.get(&doc.rel_path)?
+    exclude_local_only: bool,
+    privacy_fence: &LocalOnlyPrivacyFence,
+    file_cache: &mut HashMap<String, CachedDiskFile>,
+) -> DiskChunkRead {
+    if exclude_local_only
+        && (privacy_fence.is_local_only(&doc.rel_path)
+            || is_forbidden_config_or_override_path(&doc.rel_path)
+            || validate_mcp_read_path(&doc.rel_path).is_err())
+    {
+        return DiskChunkRead::PrivacyBlocked;
+    }
+
+    if !file_cache.contains_key(&doc.rel_path) {
+        let state = match resolve_vault_path(vault_root, &doc.rel_path) {
+            Ok(abs) => {
+                if !abs.is_file() {
+                    CachedDiskFile::Missing
+                } else {
+                    match canonical_vault_rel_path(vault_root, &abs) {
+                        Ok(canon_rel) => {
+                            if exclude_local_only
+                                && (privacy_fence.is_local_only(&canon_rel)
+                                    || is_forbidden_config_or_override_path(&canon_rel)
+                                    || validate_mcp_read_path(&canon_rel).is_err())
+                            {
+                                CachedDiskFile::PrivacyBlocked
+                            } else {
+                                match std::fs::read_to_string(&abs) {
+                                    Ok(content) => {
+                                        if exclude_local_only
+                                            && split_frontmatter(&content).0.is_some()
+                                        {
+                                            match parse_frontmatter(&content) {
+                                                Ok((fm, _))
+                                                    if fm.effective_privacy()
+                                                        == PrivacyLevel::LocalOnly =>
+                                                {
+                                                    CachedDiskFile::PrivacyBlocked
+                                                }
+                                                Ok(_) => CachedDiskFile::Allowed(content),
+                                                Err(_) => CachedDiskFile::PrivacyBlocked,
+                                            }
+                                        } else {
+                                            CachedDiskFile::Allowed(content)
+                                        }
+                                    }
+                                    Err(_) => CachedDiskFile::Missing,
+                                }
+                            }
+                        }
+                        Err(_) => CachedDiskFile::PrivacyBlocked,
+                    }
+                }
+            }
+            Err(KbError::InvalidPath { .. } | KbError::PrivacyBlocked { .. }) => {
+                CachedDiskFile::PrivacyBlocked
+            }
+            Err(_) => CachedDiskFile::Missing,
+        };
+        file_cache.insert(doc.rel_path.clone(), state);
+    }
+
+    let raw = match file_cache.get(&doc.rel_path) {
+        Some(CachedDiskFile::Allowed(s)) => s,
+        Some(CachedDiskFile::PrivacyBlocked) => return DiskChunkRead::PrivacyBlocked,
+        Some(CachedDiskFile::Missing) | None => return DiskChunkRead::Unavailable,
     };
 
     let body = if manifest.byte_end > manifest.byte_start
@@ -2311,12 +2422,12 @@ fn read_chunk_text_from_disk(
     };
 
     if body.is_empty() {
-        return None;
+        return DiskChunkRead::Unavailable;
     }
     if manifest.section_breadcrumb.is_empty() {
-        Some(body)
+        DiskChunkRead::Text(body)
     } else {
-        Some(format!(
+        DiskChunkRead::Text(format!(
             "[{} | {}] {} > {}\n\n{}",
             doc.doc_type,
             doc.status.as_str(),

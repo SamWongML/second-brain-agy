@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use crate::resources::{decode_and_validate_mcp_resource_path, read_kb_uri_mcp};
+use crate::resources::{decode_and_validate_mcp_resource_path, read_kb_uri_mcp_with_session};
 use crate::schema_flat::{assert_union_free_schema, flat_input_schema_for};
 
 // =============================================================================
@@ -683,14 +683,14 @@ pub(crate) fn build_search_request(
             "`subqueries` may contain at most 4 items".into(),
         ));
     }
-    let version_range = parsed.version_range.or(parsed.version);
     Ok(SearchRequest {
         query: parsed.query,
         subqueries,
         domain: parsed.domain,
         scope: parsed.scope,
         library: parsed.library,
-        version_range,
+        version: parsed.version,
+        version_range: parsed.version_range,
         doc_types: parsed.doc_types.unwrap_or_default(),
         authority_min: parsed.authority_min.map(|a| a.as_str().to_string()),
         tags: parsed.tags.unwrap_or_default(),
@@ -741,7 +741,7 @@ async fn execute_known_tool(
             if target_trimmed.starts_with("kb://outline/")
                 || target_trimmed.starts_with("kb://links/")
             {
-                let resp = read_kb_uri_mcp(engine, target_trimmed)?;
+                let resp = read_kb_uri_mcp_with_session(engine, target_trimmed, Some(session_id))?;
                 return serde_json::to_value(resp).map_err(|e| KbError::Internal(e.to_string()));
             }
 

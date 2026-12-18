@@ -1370,8 +1370,50 @@ async fn test_7_live_http_kb_traverse_kb_outline_kb_propose_trajectories_and_ing
         "kb_propose failed: {p_body}"
     );
 
-    // Verify all 5 MCP tools recorded into mcp_trajectories and kb_admin(doc_gaps, eval_summary) work!
+    // Verify `kb_read` on `kb://outline/...` and `kb://links/...` preserves custom `sessionId` in `mcp_trajectories`!
+    let mut custom_meta = meta_2026(false);
+    custom_meta["sessionId"] = json!("sess-custom-77");
+    for uri_target in [
+        "kb://outline/wiki/public-note.md",
+        "kb://links/wiki/public-note.md",
+    ] {
+        let (st, _, b) = post_mcp_2026(
+            &fx.client,
+            &url,
+            "tools/call",
+            Some("kb_read"),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 709,
+                "method": "tools/call",
+                "params": {
+                    "_meta": custom_meta,
+                    "name": "kb_read",
+                    "arguments": {
+                        "target": uri_target
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, reqwest::StatusCode::OK);
+        assert_eq!(b["result"]["isError"], false, "kb_read({uri_target}) failed: {b}");
+    }
+
+    // Verify all 5 MCP tools recorded into mcp_trajectories and custom session_id was preserved!
     let events = fx.engine.catalog.list_recent_trajectories(50).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.tool_name == "kb_outline" && e.session_id == "sess-custom-77"),
+        "kb_read(kb://outline/...) lost custom session_id in mcp_trajectories: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.tool_name == "kb_traverse" && e.session_id == "sess-custom-77"),
+        "kb_read(kb://links/...) lost custom session_id in mcp_trajectories: {events:?}"
+    );
     let seen: std::collections::HashSet<&str> =
         events.iter().map(|e| e.tool_name.as_str()).collect();
     for expected in [
@@ -1498,6 +1540,18 @@ fn test_8_kb_search_args_mapping_wires_doc_types_authority_min_and_deprecated_de
         );
         assert_eq!(req.authority_min.as_deref(), Some(tier));
     }
+
+    // Verify BOTH `version` and `version_range` are forwarded intact without dropping `version`!
+    let both_ver_args: crate::tools::KbSearchArgs = serde_json::from_value(json!({
+        "query": "rmcp transport",
+        "library": "rmcp",
+        "version": "3.13.0",
+        "version_range": ">=3.0.0, <4.0.0"
+    }))
+    .unwrap();
+    let both_req = crate::tools::build_search_request(both_ver_args, "s2").unwrap();
+    assert_eq!(both_req.version.as_deref(), Some("3.13.0"));
+    assert_eq!(both_req.version_range.as_deref(), Some(">=3.0.0, <4.0.0"));
 }
 
 async fn call_kb_search_card_paths(

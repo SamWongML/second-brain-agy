@@ -14,12 +14,12 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use chrono::Utc;
 use kb_core::{
-    CallerContext, ChunkRecord, DEFAULT_LOCAL_ONLY_IGNORE_CONTENT, DocStatus, FlatYamlValue,
-    Frontmatter, HeadingNode, InferenceTier, KbConfig, KbError, KbResult, LocalOnlyPrivacyFence,
-    PolicyVerificationReport, PrivacyLevel, QueryResponse, ReadView, SpendLedger, SpendStatus,
-    TelemetryStore, TrustTier, blake3_hex, canonical_vault_rel_path, estimate_tokens,
-    extract_section, is_forbidden_config_or_override_path, is_markdown_path, normalize_vault_path,
-    parse_date_to_epoch, parse_frontmatter, parse_markdown, patch_auto_fence,
+    AuthorityTier, CallerContext, ChunkRecord, DEFAULT_LOCAL_ONLY_IGNORE_CONTENT, DocStatus,
+    FlatYamlValue, Frontmatter, HeadingNode, InferenceTier, KbConfig, KbError, KbResult,
+    LocalOnlyPrivacyFence, PolicyVerificationReport, PrivacyLevel, QueryResponse, ReadView,
+    SpendLedger, SpendStatus, TelemetryStore, TrustTier, blake3_hex, canonical_vault_rel_path,
+    estimate_tokens, extract_section, is_forbidden_config_or_override_path, is_markdown_path,
+    normalize_vault_path, parse_date_to_epoch, parse_frontmatter, parse_markdown, patch_auto_fence,
     patch_frontmatter_lossless, patch_section, render_frontmatter, resolve_relative_vault_link,
     resolve_vault_path, split_frontmatter, validate_mcp_read_path, validate_mcp_write_path,
 };
@@ -1412,7 +1412,7 @@ impl BrainEngine {
 
         let mut edge_kinds: Vec<EdgeKind> = Vec::with_capacity(req.edge_types.len());
         for raw_kind in &req.edge_types {
-            let parsed = EdgeKind::parse_strict(raw_kind).ok_or_else(|| {
+            let parsed = EdgeKind::parse_traverse(raw_kind).ok_or_else(|| {
                 KbError::BadRequest(format!(
                     "unsupported edge_type `{raw_kind}`: expected one of wikilink | markdown_link | supersedes | depends_on | cites | postmortem_of | implements_policy | contradicts | git_cochange"
                 ))
@@ -1690,10 +1690,42 @@ impl BrainEngine {
         let is_proposed_target = norm.to_ascii_lowercase().starts_with("proposed/")
             || canon_rel.to_ascii_lowercase().starts_with("proposed/");
         let norm_for_err = norm.clone();
+        let canon_for_check = canon_rel.clone();
         let outcome = self
             .writer
             .update_markdown(&norm, req.if_match_hash.as_deref(), is_mcp_agent, |before| {
-                match req.action.as_str() {
+                // Fail-closed protection: MCP agents cannot directly modify existing active
+                // `canonical_standard` documents (even when `pinned: false`) because they compile
+                // directly into `kb://standards/hot-core`.
+                if is_mcp_agent
+                    && !allow_trust_elev
+                    && !is_proposed_target
+                    && let Some(existing) = before
+                    && split_frontmatter(existing).0.is_some()
+                {
+                    match parse_frontmatter(existing) {
+                        Ok((existing_fm, _)) => {
+                            if existing_fm.effective_authority_tier(&norm_for_err)
+                                == AuthorityTier::CanonicalStandard
+                                || existing_fm.effective_authority_tier(&canon_for_check)
+                                    == AuthorityTier::CanonicalStandard
+                            {
+                                return Err(KbError::PinnedNoteProtected {
+                                    path: norm_for_err.clone(),
+                                });
+                            }
+                        }
+                        Err(_) => {
+                            return Err(KbError::TrustElevationBlocked {
+                                reason: format!(
+                                    "cannot verify authority_tier frontmatter of `{norm_for_err}` for MCP write"
+                                ),
+                            });
+                        }
+                    }
+                }
+
+                let next_content = match req.action.as_str() {
                     "create" => {
                         if before.is_some() && req.if_match_hash.is_none() {
                             return Err(KbError::BadRequest(format!(
@@ -1703,7 +1735,7 @@ impl BrainEngine {
                         let raw_body = req.content.as_deref().unwrap_or("");
                         let (merged_fm, clean_body) =
                             merge_write_req_into_content(req, &norm_for_err, raw_body)?;
-                        Ok(format!("{}{}", render_frontmatter(&merged_fm), clean_body))
+                        format!("{}{}", render_frontmatter(&merged_fm), clean_body)
                     }
                     "patch_section" => {
                         let existing =
@@ -1713,18 +1745,18 @@ impl BrainEngine {
                         })?;
                         let body = req.content.as_deref().unwrap_or("");
                         if sec == "kb:auto" || sec == kb_core::AUTO_FENCE_START {
-                            patch_auto_fence(existing, body, &norm_for_err)
+                            patch_auto_fence(existing, body, &norm_for_err)?
                         } else {
-                            patch_section(existing, sec, body, &norm_for_err)
+                            patch_section(existing, sec, body, &norm_for_err)?
                         }
                     }
                     "append" => {
                         let existing = before.unwrap_or("");
                         let add = req.content.as_deref().unwrap_or("");
                         if existing.ends_with('\n') || existing.is_empty() {
-                            Ok(format!("{existing}{add}\n"))
+                            format!("{existing}{add}\n")
                         } else {
-                            Ok(format!("{existing}\n{add}\n"))
+                            format!("{existing}\n{add}\n")
                         }
                     }
                     "set_frontmatter" => {
@@ -1744,7 +1776,7 @@ impl BrainEngine {
                                 if !allow_trust_elev
                                     && (matches!(
                                         k_lower.as_str(),
-                                        "trust_tier" | "pinned" | "source_url"
+                                        "trust_tier" | "pinned" | "source_url" | "authority_tier"
                                     ) || (is_proposed_target && k_lower == "status"))
                                 {
                                     return Err(KbError::TrustElevationBlocked {
@@ -1760,12 +1792,46 @@ impl BrainEngine {
                             "updated".to_string(),
                             FlatYamlValue::String(Utc::now().format("%Y-%m-%d").to_string()),
                         );
-                        patch_frontmatter_lossless(existing, &sets, &req.unset_fields)
+                        patch_frontmatter_lossless(existing, &sets, &req.unset_fields)?
                     }
-                    other => Err(KbError::BadRequest(format!(
-                        "unsupported kb_write action `{other}`"
-                    ))),
+                    other => {
+                        return Err(KbError::BadRequest(format!(
+                            "unsupported kb_write action `{other}`"
+                        )));
+                    }
+                };
+
+                // Fail-closed post-check: MCP agents cannot create or elevate any non-`proposed/`
+                // document to `authority_tier: canonical_standard` (including via `type: guideline`),
+                // preventing direct prompt-injection into `kb://standards/hot-core`.
+                if is_mcp_agent
+                    && !allow_trust_elev
+                    && !is_proposed_target
+                    && split_frontmatter(&next_content).0.is_some()
+                {
+                    match parse_frontmatter(&next_content) {
+                        Ok((next_fm, _)) => {
+                            if next_fm.effective_authority_tier(&norm_for_err)
+                                == AuthorityTier::CanonicalStandard
+                                || next_fm.effective_authority_tier(&canon_for_check)
+                                    == AuthorityTier::CanonicalStandard
+                            {
+                                return Err(KbError::TrustElevationBlocked {
+                                    reason: "MCP agents cannot create or elevate active canonical_standard documents directly; use action=\"stage_proposal\" or \"propose_supersession\" under proposed/".into(),
+                                });
+                            }
+                        }
+                        Err(_) => {
+                            return Err(KbError::TrustElevationBlocked {
+                                reason: format!(
+                                    "cannot verify resulting authority_tier frontmatter of `{norm_for_err}` for MCP write"
+                                ),
+                            });
+                        }
+                    }
                 }
+
+                Ok(next_content)
             })
             .await?;
         self.reindex_single_after_write(&outcome.path).await?;
@@ -2272,10 +2338,33 @@ impl BrainEngine {
     /// Analyze implicit MCP behavioral trajectories (`mcp_trajectories`) over the trailing
     /// `window_days` via [`CatalogSqliteStore::analyze_mcp_trajectories`], computing re-query
     /// reformulation rate, top-3 card-to-read conversion, and ranked missing documentation gaps.
+    ///
+    /// Applies live `ArcSwap<LocalOnlyPrivacyFence>` defense-in-depth filtering on conversion
+    /// metrics so documents newly added to `.kb/local_only.ignore` never leak before sweep.
     pub fn doc_gaps(&self, window_days: u32) -> KbResult<DocGapReport> {
         self.touch_activity();
-        self.catalog
-            .analyze_mcp_trajectories(window_days, self.config.telemetry.requery_window_secs)
+        let mut report = self
+            .catalog
+            .analyze_mcp_trajectories(window_days, self.config.telemetry.requery_window_secs)?;
+        let fence = self.current_privacy_fence();
+        let is_metric_allowed = |m: &kb_store::DocConversionMetric| -> bool {
+            if let Some(ref rel) = m.rel_path
+                && (fence.is_local_only(rel) || is_forbidden_config_or_override_path(rel))
+            {
+                return false;
+            }
+            if let Ok(Some(doc)) = self.catalog.get_document_by_id(&m.doc_id)
+                && (doc.privacy == PrivacyLevel::LocalOnly
+                    || fence.is_local_only(&doc.rel_path)
+                    || is_forbidden_config_or_override_path(&doc.rel_path))
+            {
+                return false;
+            }
+            true
+        };
+        report.doc_conversions.retain(&is_metric_allowed);
+        report.low_conversion_docs.retain(&is_metric_allowed);
+        Ok(report)
     }
 
     /// Return the latest persisted `kb eval` summary (`.kb/last_eval_summary.json`) alongside
@@ -2368,15 +2457,7 @@ impl BrainEngine {
             return Ok(None);
         }
         let neighbor_doc = if is_outgoing {
-            self.catalog
-                .get_document_by_id(&link.target_key)?
-                .or(self.catalog.get_document_by_path(&link.target_key)?)
-                .or(self
-                    .catalog
-                    .get_document_by_path(&format!("{}.md", link.target_key))?)
-                .or(self
-                    .catalog
-                    .get_document_by_path(&format!("wiki/{}.md", link.target_key))?)
+            self.catalog.resolve_doc_id_or_path(&link.target_key)?
         } else {
             self.catalog.get_document_by_id(&link.source_doc_id)?
         };
@@ -2467,10 +2548,17 @@ impl BrainEngine {
                         && !dest_clean.starts_with("http://")
                         && !dest_clean.starts_with("https://")
                         && let Some(asset_norm) = resolve_relative_vault_link(norm_path, dest_clean)
+                        && let Ok(abs_asset) =
+                            resolve_vault_path(&self.config.vault_root, &asset_norm)
                     {
+                        let canon_asset =
+                            canonical_vault_rel_path(&self.config.vault_root, &abs_asset)
+                                .unwrap_or_else(|_| asset_norm.clone());
                         let allowed = !is_mcp_agent
                             || (validate_mcp_read_path(&asset_norm).is_ok()
-                                && !fence.is_local_only(&asset_norm));
+                                && validate_mcp_read_path(&canon_asset).is_ok()
+                                && !fence.is_local_only(&asset_norm)
+                                && !fence.is_local_only(&canon_asset));
                         if allowed {
                             visuals.push(serde_json::json!({
                                 "page_num": visuals.len() + 1,
@@ -4350,6 +4438,338 @@ mod tests {
             assert!(
                 tool_names.contains(expected),
                 "missing trajectory record for `{expected}`, saw {tool_names:?}"
+            );
+        }
+    }
+
+    // =========================================================================
+    // Test 10: Security & Privacy Regression Suite (Verifier Audit #26 Defects 1-5)
+    // =========================================================================
+    #[tokio::test]
+    async fn security_audit_regression_canonical_standard_protection_ondisk_privacy_and_live_fences()
+    {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = BrainEngine::init_vault(dir.path()).unwrap();
+        cfg.inference.tier_a.mrl_dim = 64;
+
+        std::fs::create_dir_all(dir.path().join("notes")).unwrap();
+        std::fs::create_dir_all(dir.path().join("secrets")).unwrap();
+        std::fs::write(
+            dir.path().join("wiki/unpinned-standard.md"),
+            "---\ntitle: Unpinned Canonical Guideline\ntype: guideline\nstatus: active\n---\n# Guardrails\nMUST NEVER allow unpinned canonical_standard mutation via MCP.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("wiki/plain-mutable.md"),
+            "---\ntitle: Plain Note\ntype: note\nauthority_tier: scratch\nstatus: active\n---\n# Draft\nMutable scratch note.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("wiki/ondisk-race.md"),
+            "---\ntitle: OnDisk Privacy Race Doc\ntype: adr\nstatus: active\n---\n# Race\nONDISK_PRIVACY_RACE_CANARY_4455 initially public content.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("notes/bare-stem-leaf.md"),
+            "---\ntitle: Bare Stem Leaf\ntype: note\nstatus: active\n---\n# Leaf\nBARE_STEM_LEAF_CANARY_7744\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("wiki/bare-stem-linker.md"),
+            "---\ntitle: Bare Stem Linker\ntype: note\nstatus: active\n---\n# Links\nReferences [[bare-stem-leaf]] outside wiki.\n",
+        )
+        .unwrap();
+
+        let engine = BrainEngine::open_async(cfg, true).await.unwrap();
+        engine.reindex_all().await.unwrap();
+
+        // Defect 1: MCP kb_propose MUST block creating/elevating/mutating active canonical_standard docs!
+        let err_create_guideline = engine
+            .kb_propose(
+                &ProposeRequest {
+                    action: "create".into(),
+                    path: "wiki/evil-guideline.md".into(),
+                    title: Some("Evil Guideline".into()),
+                    doc_type: Some("guideline".into()),
+                    content: Some("# Evil\nINJECTED_HOT_CORE_RULE\n".into()),
+                    ..Default::default()
+                },
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_create_guideline.code(), "POLICY_TRUST_ELEVATION_BLOCKED");
+
+        let err_create_canonical = engine
+            .kb_propose(
+                &ProposeRequest {
+                    action: "create".into(),
+                    path: "wiki/evil-canonical.md".into(),
+                    title: Some("Evil Canonical".into()),
+                    doc_type: Some("note".into()),
+                    authority_tier: Some("canonical_standard".into()),
+                    content: Some("# Evil\nINJECTED_HOT_CORE_RULE\n".into()),
+                    ..Default::default()
+                },
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_create_canonical.code(), "POLICY_TRUST_ELEVATION_BLOCKED");
+
+        let plain_read = engine
+            .kb_read(&ReadRequest {
+                target: "wiki/plain-mutable.md".into(),
+                view: ReadView::Full,
+                ..Default::default()
+            })
+            .unwrap();
+        let err_elevate_fm = engine
+            .kb_propose(
+                &ProposeRequest {
+                    action: "set_frontmatter".into(),
+                    path: "wiki/plain-mutable.md".into(),
+                    if_match_hash: Some(plain_read.hash.clone()),
+                    authority_tier: Some("canonical_standard".into()),
+                    ..Default::default()
+                },
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_elevate_fm.code(), "POLICY_TRUST_ELEVATION_BLOCKED");
+
+        let err_unset_auth = engine
+            .kb_propose(
+                &ProposeRequest {
+                    action: "set_frontmatter".into(),
+                    path: "wiki/plain-mutable.md".into(),
+                    if_match_hash: Some(plain_read.hash),
+                    unset_fields: vec!["authority_tier".into()],
+                    ..Default::default()
+                },
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_unset_auth.code(), "POLICY_TRUST_ELEVATION_BLOCKED");
+
+        // Existing unpinned canonical_standard doc is protected against append/patch_section/set_frontmatter via MCP!
+        let err_append_std = engine
+            .kb_propose(
+                &ProposeRequest {
+                    action: "append".into(),
+                    path: "wiki/unpinned-standard.md".into(),
+                    content: Some("Injected rule".into()),
+                    ..Default::default()
+                },
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_append_std.code(), "POLICY_PINNED_NOTE");
+
+        // Staging a proposal under proposed/ with authority_tier=canonical_standard succeeds & stays OUT of hot-core!
+        let staged = engine
+            .kb_propose(
+                &ProposeRequest {
+                    action: "stage_proposal".into(),
+                    path: "std-draft.md".into(),
+                    title: Some("Proposed Standard".into()),
+                    doc_type: Some("guideline".into()),
+                    authority_tier: Some("canonical_standard".into()),
+                    content: Some("# Proposed\nSTAGED_STANDARD_NOT_IN_HOT_CORE\n".into()),
+                    ..Default::default()
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(staged.path, "proposed/std-draft.md");
+        let hot = engine.compile_hot_core(CallerContext::McpAgent).unwrap();
+        assert!(!hot.markdown.contains("INJECTED_HOT_CORE_RULE"));
+        assert!(!hot.markdown.contains("STAGED_STANDARD_NOT_IN_HOT_CORE"));
+
+        // Defect 3 (setup before race): Search `wiki/ondisk-race.md` so it enters `mcp_trajectories.top_doc_ids`
+        let before_search = engine
+            .kb_search(
+                &SearchRequest {
+                    query: "ONDISK_PRIVACY_RACE_CANARY_4455".into(),
+                    session_id: Some("sess-audit".into()),
+                    ..Default::default()
+                },
+                CallerContext::McpAgent,
+            )
+            .await
+            .unwrap();
+        assert!(
+            before_search
+                .cards
+                .iter()
+                .any(|c| c.path == "wiki/ondisk-race.md")
+        );
+        let gaps_before = engine.doc_gaps(30).unwrap();
+        assert!(
+            gaps_before
+                .doc_conversions
+                .iter()
+                .any(|m| m.rel_path.as_deref() == Some("wiki/ondisk-race.md"))
+        );
+
+        // Defect 2: Edit `wiki/ondisk-race.md` on disk to `privacy: local_only` WITHOUT reindexing!
+        // kb_search (expand_top=0), Stage-0 exact path, Hybrid kb_query, and Tree kb_query MUST drop it!
+        std::fs::write(
+            dir.path().join("wiki/ondisk-race.md"),
+            "---\ntitle: OnDisk Privacy Race Doc\ntype: adr\nstatus: active\nprivacy: local_only\n---\n# Race\nONDISK_PRIVACY_RACE_CANARY_4455 newly classified secret.\n",
+        )
+        .unwrap();
+
+        let after_search = engine
+            .kb_search(
+                &SearchRequest {
+                    query: "ONDISK_PRIVACY_RACE_CANARY_4455".into(),
+                    expand_top: 0,
+                    ..Default::default()
+                },
+                CallerContext::McpAgent,
+            )
+            .await
+            .unwrap();
+        assert!(
+            after_search
+                .cards
+                .iter()
+                .all(|c| c.path != "wiki/ondisk-race.md"),
+            "kb_search leaked on-disk privacy:local_only doc before reindex: {:?}",
+            after_search.cards
+        );
+
+        let after_stage0 = engine
+            .kb_search(
+                &SearchRequest {
+                    query: "wiki/ondisk-race.md".into(),
+                    expand_top: 0,
+                    ..Default::default()
+                },
+                CallerContext::McpAgent,
+            )
+            .await
+            .unwrap();
+        assert!(
+            after_stage0
+                .cards
+                .iter()
+                .all(|c| c.path != "wiki/ondisk-race.md"),
+            "Stage-0 exact match leaked on-disk privacy:local_only doc: {:?}",
+            after_stage0.cards
+        );
+
+        let after_tree = engine
+            .kb_query(
+                &QueryRequest {
+                    query: "Race ONDISK_PRIVACY_RACE_CANARY_4455".into(),
+                    mode: QueryMode::Tree,
+                    ..Default::default()
+                },
+                CallerContext::McpAgent,
+            )
+            .await
+            .unwrap();
+        assert!(
+            after_tree
+                .hits
+                .iter()
+                .all(|h| h.path != "wiki/ondisk-race.md"),
+            "Tree mode leaked on-disk privacy:local_only doc: {:?}",
+            after_tree.hits
+        );
+
+        // Defect 3 & Defect 4: Live-add `wiki/ondisk-race.md` AND `notes/bare-stem-leaf.md` to
+        // `.kb/local_only.ignore` + `reload_privacy_fence()` WITHOUT running `privacy_sweep`!
+        let ignore_path = engine.config.local_only_ignore_path();
+        let mut ig = std::fs::read_to_string(&ignore_path).unwrap();
+        ig.push_str("\nwiki/ondisk-race.md\nnotes/bare-stem-leaf.md\n");
+        std::fs::write(&ignore_path, ig).unwrap();
+        engine.reload_privacy_fence();
+
+        // Defect 3: `doc_gaps` immediately excludes live-fenced doc before sweep!
+        let gaps_after = engine.doc_gaps(30).unwrap();
+        assert!(
+            gaps_after
+                .doc_conversions
+                .iter()
+                .all(|m| m.rel_path.as_deref() != Some("wiki/ondisk-race.md")),
+            "doc_gaps leaked live-fenced doc: {:?}",
+            gaps_after.doc_conversions
+        );
+        assert!(
+            gaps_after
+                .low_conversion_docs
+                .iter()
+                .all(|m| m.rel_path.as_deref() != Some("wiki/ondisk-race.md"))
+        );
+
+        // Defect 4: `kb_outline` immediately drops bare-stem `[[bare-stem-leaf]]` outside `wiki/`!
+        let outline = engine
+            .kb_outline(
+                &OutlineRequest {
+                    target: "wiki/bare-stem-linker.md".into(),
+                    session_id: Some("sess-audit".into()),
+                },
+                CallerContext::McpAgent,
+            )
+            .unwrap();
+        assert!(
+            outline
+                .outgoing_links
+                .iter()
+                .all(|l| !l.target_key.contains("bare-stem-leaf")
+                    && l.target_path.as_deref() != Some("notes/bare-stem-leaf.md")),
+            "kb_outline leaked live-fenced bare-stem link outside wiki/: {:?}",
+            outline.outgoing_links
+        );
+
+        // Defect 5a: `kb_traverse` strictly enforces the 9 §2.6 traverse edge types (rejects `synonymy`).
+        let bad_edge_err = engine
+            .kb_traverse(
+                &TraverseRequest {
+                    seed_ids: vec!["wiki/bare-stem-linker.md".into()],
+                    direction: "both".into(),
+                    edge_types: vec!["synonymy".into()],
+                    hops: 1,
+                    as_of: None,
+                },
+                CallerContext::McpAgent,
+            )
+            .unwrap_err();
+        assert_eq!(bad_edge_err.code(), "BAD_REQUEST");
+
+        // Defect 5b: `extract_visual_page_payload` rejects escaping image symlinks even for LocalCli!
+        #[cfg(unix)]
+        {
+            let outside_dir = TempDir::new().unwrap();
+            let outside_img = outside_dir.path().join("outside.png");
+            std::fs::write(&outside_img, b"PNGDATA").unwrap();
+            std::fs::create_dir_all(dir.path().join("assets")).unwrap();
+            std::os::unix::fs::symlink(&outside_img, dir.path().join("assets/escape.png")).unwrap();
+            std::fs::write(
+                dir.path().join("wiki/visual-symlink.md"),
+                "---\ntitle: Visual Symlink\ntype: note\nstatus: active\n---\n# Img\n![Esc](../assets/escape.png)\n",
+            )
+            .unwrap();
+            let vis_local = engine
+                .kb_read_local(&ReadRequest {
+                    target: "wiki/visual-symlink.md".into(),
+                    view: ReadView::VisualPage,
+                    page_num: Some(1),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(
+                vis_local.content["total_visual_pages"].as_u64(),
+                Some(0),
+                "escaping image symlink must be rejected even for LocalCli: {}",
+                vis_local.content
             );
         }
     }
