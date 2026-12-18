@@ -9,6 +9,7 @@
 
 pub mod cag_compiler;
 pub mod engine;
+pub mod eval_runner;
 pub mod indexer;
 pub mod jobs;
 pub mod otel;
@@ -20,18 +21,25 @@ pub use cag_compiler::{
     HOT_CORE_URI, HotCoreDocument, HotCoreLibraryEntry, HotCoreTaxonomy, clamp_hot_core_budget,
     compile_hot_core,
 };
-pub use kb_core::{DEFAULT_HOT_CORE_MAX_TOKENS, HARD_CAP_HOT_CORE_MAX_TOKENS};
-pub use kb_store::{DocConversionMetric, DocGapCluster, DocGapReport};
 pub use engine::{
     AdminRequest, BrainEngine, CompactReport, GraphRequest, HealthReport, IngestRequest,
     OutlineHeadingItem, OutlineLinkItem, OutlineRequest, OutlineResponse, ProposeRequest,
     READ_INCLUDE_PARENT_MAX_TOKENS, ReadRequest, ReadResponse, TraverseRequest, WriteRequest,
+};
+pub use eval_runner::{
+    DEFAULT_GOLDEN_V2_YAML, EvalGateThresholds, EvalReport, EvalRunOptions, EvalSummaryMetrics,
+    GateCheckResult, GoldenDocument, GoldenEvalSuite, GoldenQuery, LivePrivacyRaceConfig,
+    MANDATORY_SLICES, QueryDiagnostic, RelevantDocSpec, SliceEvalReport, TraverseCheckSpec,
+    V1ComparisonReport, compute_chroma_token_recall_and_iou, compute_mrr_at_k, compute_ndcg_at_k,
+    compute_recall_at_k, format_eval_report_table, run_golden_eval, run_golden_eval_default,
 };
 pub use indexer::{
     IndexSummary, hydrate_live_graph_from_catalog, index_single_file, reindex_vault,
     reindex_vault_cancellable,
 };
 pub use jobs::{JobManager, JobRecord, JobState};
+pub use kb_core::{DEFAULT_HOT_CORE_MAX_TOKENS, HARD_CAP_HOT_CORE_MAX_TOKENS};
+pub use kb_store::{DocConversionMetric, DocGapCluster, DocGapReport};
 pub use otel::{
     OtelGuard, init_tracing_from_config, init_tracing_with_otel, normalize_otlp_traces_endpoint,
 };

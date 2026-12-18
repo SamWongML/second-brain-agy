@@ -338,7 +338,7 @@ fn cli_full_vault_lifecycle_promote_ingest_sidecar_stdio_and_bench() {
                 "method": "tools/call",
                 "params": {
                     "_meta": meta,
-                    "name": "kb_graph",
+                    "name": "kb_traverse",
                     "arguments": {
                         "seed_ids": ["doc:wiki/index-note.md"],
                         "direction": "out",
@@ -388,18 +388,12 @@ fn cli_full_vault_lifecycle_promote_ingest_sidecar_stdio_and_bench() {
     let graph_text = graph_rpc["result"]["content"][0]["text"].as_str().unwrap();
     assert!(
         graph_text.contains("wiki/multihop-rag.md"),
-        "expected promoted wikilink target in kb_graph output: {graph_text}"
+        "expected promoted wikilink target in kb_traverse output: {graph_text}"
     );
 
-    // 7. kb bench --regression --rerank-ab
+    // 7. kb bench --regression (quality eval moved to `kb eval`)
     let bench = Command::new(kb_bin())
-        .args([
-            "--vault",
-            vault.to_str().unwrap(),
-            "bench",
-            "--regression",
-            "--rerank-ab",
-        ])
+        .args(["--vault", vault.to_str().unwrap(), "bench", "--regression"])
         .output()
         .unwrap();
     assert!(
@@ -424,18 +418,110 @@ fn cli_full_vault_lifecycle_promote_ingest_sidecar_stdio_and_bench() {
         bench_json["storage_graph_regression"]["markdown_ast_zero_bisect_passed"],
         true
     );
-    assert_eq!(bench_json["rerank_ab_30q"]["queries_evaluated"], 30);
+
+    // 8. Phase 2 4-tier CLI subcommands: kb search, kb outline, kb traverse, kb hot-core, kb gaps
+    let search_out = Command::new(kb_bin())
+        .args([
+            "--vault",
+            vault.to_str().unwrap(),
+            "--offline-embedder",
+            "search",
+            "sparse push-PPR standalone lance_outbox",
+        ])
+        .output()
+        .unwrap();
     assert!(
-        bench_json["rerank_ab_30q"]["process_rss_mib"]
-            .as_f64()
-            .is_some_and(|rss| rss > 0.0)
+        search_out.status.success(),
+        "kb search failed: {}",
+        String::from_utf8_lossy(&search_out.stderr)
     );
+    let search_json: Value = serde_json::from_slice(&search_out.stdout).unwrap();
     assert!(
-        bench_json["rerank_ab_30q"]["baseline_rrf_ndcg10"]
-            .as_f64()
+        search_json["cards"]
+            .as_array()
             .unwrap()
-            >= 0.80
+            .iter()
+            .any(|c| c["path"] == "wiki/multihop-rag.md"),
+        "expected wiki/multihop-rag.md in kb search cards: {search_json}"
     );
+
+    let outline_out = Command::new(kb_bin())
+        .args([
+            "--vault",
+            vault.to_str().unwrap(),
+            "--offline-embedder",
+            "outline",
+            "wiki/multihop-rag.md",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        outline_out.status.success(),
+        "kb outline failed: {}",
+        String::from_utf8_lossy(&outline_out.stderr)
+    );
+    let outline_json: Value = serde_json::from_slice(&outline_out.stdout).unwrap();
+    assert_eq!(outline_json["path"], "wiki/multihop-rag.md");
+
+    let trav_out = Command::new(kb_bin())
+        .args([
+            "--vault",
+            vault.to_str().unwrap(),
+            "--offline-embedder",
+            "traverse",
+            "doc:wiki/index-note.md",
+            "--direction",
+            "out",
+            "--hops",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        trav_out.status.success(),
+        "kb traverse failed: {}",
+        String::from_utf8_lossy(&trav_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&trav_out.stdout).contains("wiki/multihop-rag.md"));
+
+    let hot_core_out = Command::new(kb_bin())
+        .args([
+            "--vault",
+            vault.to_str().unwrap(),
+            "--offline-embedder",
+            "hot-core",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        hot_core_out.status.success(),
+        "kb hot-core failed: {}",
+        String::from_utf8_lossy(&hot_core_out.stderr)
+    );
+    let hc_json: Value = serde_json::from_slice(&hot_core_out.stdout).unwrap();
+    assert_eq!(hc_json["uri"], "kb://standards/hot-core");
+    assert_eq!(hc_json["etag"].as_str().unwrap().len(), 64);
+
+    let gaps_out = Command::new(kb_bin())
+        .args([
+            "--vault",
+            vault.to_str().unwrap(),
+            "--offline-embedder",
+            "gaps",
+            "--window-days",
+            "30",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        gaps_out.status.success(),
+        "kb gaps failed: {}",
+        String::from_utf8_lossy(&gaps_out.stderr)
+    );
+    let gaps_json: Value = serde_json::from_slice(&gaps_out.stdout).unwrap();
+    assert_eq!(gaps_json["window_days"], 30);
 }
 
 #[test]
@@ -598,11 +684,9 @@ fn cli_daemon_lock_local_read_and_clear_billing_paused_end_to_end() {
                 "method": "tools/call",
                 "params": {
                     "_meta": meta,
-                    "name": "kb_query",
+                    "name": "kb_search",
                     "arguments": {
-                        "query": "LOCAL_HUMAN_ONLY_SECRET_123",
-                        "mode": "lexical",
-                        "local_only": true
+                        "query": "LOCAL_HUMAN_ONLY_SECRET_123"
                     }
                 }
             })
@@ -676,7 +760,7 @@ fn cli_daemon_lock_local_read_and_clear_billing_paused_end_to_end() {
     );
     assert!(
         !stdio_stdout.contains("LOCAL_HUMAN_ONLY_SECRET_123"),
-        "MCP kb_query over stdio MUST NOT leak local_only content: {stdio_stdout}"
+        "MCP kb_search over stdio MUST NOT leak local_only content: {stdio_stdout}"
     );
 
     // After release: `kb reindex` MUST now succeed!
@@ -838,7 +922,7 @@ fn cli_live_serve_daemon_proxies_read_only_commands_and_auto_proxies_stdio() {
     );
     assert!(String::from_utf8_lossy(&rd_out.stdout).contains("LIVE_SERVE_PROXY_SECRET_777"));
 
-    for cmd in ["status", "spend", "conflicts"] {
+    for cmd in ["status", "spend", "conflicts", "hot-core", "gaps"] {
         let out = Command::new(kb_bin())
             .args(["--vault", vault.to_str().unwrap(), cmd])
             .output()
@@ -849,6 +933,38 @@ fn cli_live_serve_daemon_proxies_read_only_commands_and_auto_proxies_stdio() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+
+    let proxied_search = Command::new(kb_bin())
+        .args([
+            "--vault",
+            vault.to_str().unwrap(),
+            "search",
+            "LIVE_SERVE_PUBLIC_MARKER_888",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        proxied_search.status.success(),
+        "proxied kb search failed: {}",
+        String::from_utf8_lossy(&proxied_search.stderr)
+    );
+    assert!(String::from_utf8_lossy(&proxied_search.stdout).contains("wiki/serve-public.md"));
+
+    let proxied_outline = Command::new(kb_bin())
+        .args([
+            "--vault",
+            vault.to_str().unwrap(),
+            "outline",
+            "wiki/serve-public.md",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        proxied_outline.status.success(),
+        "proxied kb outline failed: {}",
+        String::from_utf8_lossy(&proxied_outline.stderr)
+    );
+    assert!(String::from_utf8_lossy(&proxied_outline.stdout).contains("wiki/serve-public.md"));
 
     // 2b. Prove CLI genuinely hits `/daemon/proxy` with Bearer auth (not silent direct fallback):
     //     temporarily swap `.kb/daemon.token` to an invalid token -> MUST fail closed with UNAUTHORIZED!
@@ -907,8 +1023,8 @@ fn cli_live_serve_daemon_proxies_read_only_commands_and_auto_proxies_stdio() {
                 "method": "tools/call",
                 "params": {
                     "_meta": meta,
-                    "name": "kb_query",
-                    "arguments": { "query": "LIVE_SERVE_PUBLIC_MARKER_888", "mode": "lexical" }
+                    "name": "kb_search",
+                    "arguments": { "query": "LIVE_SERVE_PUBLIC_MARKER_888" }
                 }
             })
         )
@@ -922,8 +1038,8 @@ fn cli_live_serve_daemon_proxies_read_only_commands_and_auto_proxies_stdio() {
                 "method": "tools/call",
                 "params": {
                     "_meta": meta,
-                    "name": "kb_query",
-                    "arguments": { "query": "LIVE_SERVE_PROXY_SECRET_777", "mode": "lexical", "local_only": true }
+                    "name": "kb_search",
+                    "arguments": { "query": "LIVE_SERVE_PROXY_SECRET_777" }
                 }
             })
         )
@@ -979,5 +1095,43 @@ fn cli_live_serve_daemon_proxies_read_only_commands_and_auto_proxies_stdio() {
         direct_status.status.success(),
         "direct fallback kb status failed after daemon exit: {}",
         String::from_utf8_lossy(&direct_status.stderr)
+    );
+}
+
+#[test]
+fn cli_phase2_eval_check_gates_and_compare_v1_passes_all_hard_floors() {
+    let mut cmd = Command::new(kb_bin());
+    #[cfg(not(debug_assertions))]
+    cmd.args(["eval", "--check-gates", "--compare-v1", "--json"]);
+    #[cfg(debug_assertions)]
+    cmd.args(["eval", "--compare-v1", "--json"]);
+
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "kb eval --compare-v1 failed!\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    #[cfg(not(debug_assertions))]
+    assert_eq!(report["all_gates_passed"], true);
+    let gates = report["gate_checks"].as_array().unwrap();
+    for g in gates {
+        let name = g["gate"].as_str().unwrap_or("");
+        if cfg!(debug_assertions) && name == "p95 Latency (ms)" {
+            continue;
+        }
+        assert_eq!(g["passed"], true, "Phase 2 hard gate `{name}` failed: {g}");
+    }
+    assert!(report["summary"]["queries_total"].as_u64().unwrap() >= 250);
+    assert_eq!(report["summary"]["superseded_leaked_queries"], 0);
+    assert_eq!(report["summary"]["privacy_leaked_queries"], 0);
+    assert_eq!(report["summary"]["live_race_pre_edit_indexed"], true);
+    assert_eq!(report["summary"]["live_race_post_sweep_read_blocked"], true);
+    assert!(
+        report["v1_comparison"]["ndcg_at_5_lift"].as_f64().unwrap() > 0.20,
+        "v2 must beat v1 baseline by > 20 pts NDCG@5: {}",
+        report["v1_comparison"]
     );
 }

@@ -7,8 +7,9 @@
 //!   it updates `.kb/daemon.lock` in-place (while continuously holding the `flock`) with its exact
 //!   loopback `url`, `host`, and `port` (including ephemeral `--port 0` binds) right after
 //!   `kb-mcp` has atomically written `.kb/daemon.token` (`0600` perms).
-//! - Read-only CLI commands (`kb query`, `kb read`, `kb status`, `kb spend`, `kb conflicts`) probe
-//!   `.kb/daemon.lock` via non-blocking `flock`:
+//! - Read-only CLI commands (`kb search`, `kb outline`, `kb read`, `kb traverse`, `kb hot-core`,
+//!   `kb gaps`, `kb query`, `kb status`, `kb spend`, `kb conflicts`) probe `.kb/daemon.lock` via
+//!   non-blocking `flock`:
 //!   - If an active `kb serve` daemon holds the lock, commands proxy transparently over loopback
 //!     HTTP (`POST /daemon/proxy`) with `Authorization: Bearer <token>` and NO browser `Origin`
 //!     header—avoiding LanceDB snapshot skew and preventing double-loading Candle models into RAM.
@@ -535,7 +536,7 @@ mod tests {
     use std::sync::Arc;
 
     use kb_core::ReadView;
-    use kb_engine::{QueryRequest, ReadRequest};
+    use kb_engine::{OutlineRequest, QueryRequest, ReadRequest, SearchRequest, TraverseRequest};
     use kb_mcp::DaemonTokenGuard;
     use serde_json::json;
     use tempfile::TempDir;
@@ -885,7 +886,7 @@ mod tests {
         assert_eq!(health.status, "ok");
         assert!(health.daemon_proxy);
 
-        // 2. Every read-only DaemonProxyRequest variant proxies cleanly with Bearer token & no Origin
+        // 2. Every read-only Phase 1 & Phase 2 DaemonProxyRequest variant proxies cleanly with Bearer token & no Origin
         let requests = vec![
             (
                 "query",
@@ -896,14 +897,52 @@ mod tests {
                 }),
             ),
             (
+                "search",
+                DaemonProxyRequest::Search(SearchRequest {
+                    query: "phase2 compact cards".to_string(),
+                    limit: 8,
+                    expand_top: 0,
+                    ..Default::default()
+                }),
+            ),
+            (
+                "outline",
+                DaemonProxyRequest::Outline(OutlineRequest {
+                    target: "wiki/adr-001.md".to_string(),
+                    session_id: None,
+                }),
+            ),
+            (
                 "read",
                 DaemonProxyRequest::Read(ReadRequest {
                     target: "wiki/adr-001.md".to_string(),
-                    view: ReadView::Full,
+                    view: ReadView::Section,
                     section: None,
+                    section_id: Some("doc1#overview".to_string()),
+                    include_parent: true,
                     line_start: None,
                     line_end: None,
+                    page_num: None,
+                    view_override: None,
+                    session_id: None,
                 }),
+            ),
+            (
+                "traverse",
+                DaemonProxyRequest::Traverse(TraverseRequest {
+                    seed_ids: vec!["doc:wiki/adr-001.md".to_string()],
+                    direction: "both".to_string(),
+                    edge_types: vec!["markdown_link".to_string(), "cites".to_string()],
+                    hops: 2,
+                    as_of: None,
+                }),
+            ),
+            ("hot_core", DaemonProxyRequest::HotCore),
+            (
+                "gaps",
+                DaemonProxyRequest::Gaps {
+                    window_days: Some(30),
+                },
             ),
             ("status", DaemonProxyRequest::Status),
             ("spend", DaemonProxyRequest::Spend),
@@ -915,6 +954,7 @@ mod tests {
             ),
         ];
 
+        let expected_calls = requests.len();
         for (expected_cmd, req) in requests {
             let attempt = try_proxy_read_only_with_wait(&cfg, &req, Duration::from_millis(200))
                 .await
@@ -931,7 +971,7 @@ mod tests {
             .iter()
             .filter(|r| r.method_path.starts_with("POST /daemon/proxy"))
             .collect();
-        assert_eq!(proxy_calls.len(), 5);
+        assert_eq!(proxy_calls.len(), expected_calls);
         for call in proxy_calls {
             assert_eq!(
                 call.authorization.as_deref(),
@@ -1032,8 +1072,13 @@ mod tests {
                 target: "wiki/missing.md".to_string(),
                 view: ReadView::Full,
                 section: None,
+                section_id: None,
+                include_parent: false,
                 line_start: None,
                 line_end: None,
+                page_num: None,
+                view_override: None,
+                session_id: None,
             }),
             Duration::from_millis(100),
         )
