@@ -1240,7 +1240,14 @@ impl CatalogSqliteStore {
                 .query_map(params![doc.doc_id], row_to_catalog_link)
                 .map_err(|e| KbError::Storage(e.to_string()))?;
             for r in rows {
-                outgoing.push(r.map_err(|e| KbError::Storage(e.to_string()))?);
+                let link = r.map_err(|e| KbError::Storage(e.to_string()))?;
+                if exclude_local_only
+                    && resolve_doc_target_on_conn(&conn, &link.target_key)?
+                        .is_some_and(|dst| dst.privacy == PrivacyLevel::LocalOnly)
+                {
+                    continue;
+                }
+                outgoing.push(link);
             }
         }
 
@@ -1302,7 +1309,9 @@ impl CatalogSqliteStore {
                  FROM documents
                  WHERE status = 'active'
                    AND privacy != 'local_only'
+                   AND trust_tier != 'untrusted_external'
                    AND LOWER(rel_path) NOT LIKE 'proposed/%'
+                   AND LOWER(rel_path) NOT LIKE 'raw/%'
                    AND (pinned = 1 OR authority_tier = 'canonical_standard')
                  ORDER BY
                    CASE authority_tier
@@ -1977,7 +1986,27 @@ impl CatalogSqliteStore {
         }
 
         // Propagate reverse `superseded_by` links when a non-proposed doc declares `supersedes`,
-        // and clean up stale reverse pointers if `supersedes` was edited or doc became `proposed`.
+        // and clean up stale reverse pointers if `supersedes` was edited, doc became `proposed`,
+        // or doc escalated to `local_only` (preventing secret path leakage onto `standard` docs).
+        if doc.privacy == PrivacyLevel::LocalOnly {
+            tx.execute(
+                "UPDATE documents SET superseded_by = NULL, updated_at = ?1
+                 WHERE (superseded_by = ?2 OR superseded_by = ?3)
+                   AND privacy != 'local_only'",
+                params![now, doc.rel_path, doc.doc_id],
+            )
+            .map_err(|e| KbError::Storage(e.to_string()))?;
+            if let Some(ref old) = prev_doc
+                && old.rel_path != doc.rel_path
+            {
+                tx.execute(
+                    "UPDATE documents SET superseded_by = NULL, updated_at = ?1
+                     WHERE superseded_by = ?2 AND privacy != 'local_only'",
+                    params![now, old.rel_path],
+                )
+                .map_err(|e| KbError::Storage(e.to_string()))?;
+            }
+        }
         if let Some(ref old) = prev_doc
             && !old.supersedes.is_empty()
             && (doc.status == DocStatus::Proposed || old.supersedes != doc.supersedes)
@@ -2141,6 +2170,18 @@ impl CatalogSqliteStore {
                     params![target_str, doc_id],
                 )
                 .map_err(|e| KbError::Storage(e.to_string()))?;
+
+                // Fail-closed privacy boundary: if a document escalates to `local_only`, scrub any
+                // reverse `superseded_by` pointer referencing it from `standard` documents.
+                if target == PrivacyLevel::LocalOnly {
+                    tx.execute(
+                        "UPDATE documents SET superseded_by = NULL, updated_at = ?1
+                         WHERE (superseded_by = ?2 OR superseded_by = ?3)
+                           AND privacy != 'local_only'",
+                        params![now, rel_path, doc_id],
+                    )
+                    .map_err(|e| KbError::Storage(e.to_string()))?;
+                }
 
                 // Recompute privacy_scope on any cached conflict touching doc_id (fail-closed).
                 tx.execute(
@@ -3545,8 +3586,8 @@ fn resolve_doc_target_on_conn(conn: &Connection, target: &str) -> KbResult<Optio
 
     // 5. Bare filename / stem lookup (`adr-012` -> `wiki/adr-012.md`) via `idx_docs_rel_path_lower`
     if !lower.contains('/') {
-        let suffix_exact = format!("%/{lower}");
-        let suffix_md = format!("%/{lower_with_md}");
+        let suffix_exact = format!("%/{}", escape_sql_like_literal(&lower));
+        let suffix_md = format!("%/{}", escape_sql_like_literal(&lower_with_md));
         if let Some(doc) = conn
             .query_row(
                 "SELECT doc_id, rel_path, title, doc_type, authority_tier, status, superseded_by,
@@ -3555,9 +3596,10 @@ fn resolve_doc_target_on_conn(conn: &Connection, target: &str) -> KbResult<Optio
                         source_url, valid_from_epoch, valid_until_epoch, ingested_at_epoch,
                         content_hash, chunk_merkle_root, token_count, l0_abstract, updated_at
                  FROM documents
-                 WHERE LOWER(rel_path) LIKE ?1 OR LOWER(rel_path) LIKE ?2
+                 WHERE LOWER(rel_path) LIKE ?1 ESCAPE '\\' OR LOWER(rel_path) LIKE ?2 ESCAPE '\\'
                  ORDER BY
                    CASE WHEN LOWER(rel_path) LIKE 'proposed/%' THEN 1 ELSE 0 END ASC,
+                   CASE privacy WHEN 'local_only' THEN 1 ELSE 0 END ASC,
                    CASE status WHEN 'active' THEN 0 ELSE 1 END ASC,
                    rel_path ASC
                  LIMIT 1",
@@ -3572,6 +3614,19 @@ fn resolve_doc_target_on_conn(conn: &Connection, target: &str) -> KbResult<Optio
     }
 
     Ok(None)
+}
+
+fn escape_sql_like_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '%' => out.push_str("\\%"),
+            '_' => out.push_str("\\_"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn find_active_superseder_in_tx(

@@ -1,7 +1,9 @@
 //! Phase 2 Catalog, Link Traversal, Hot-Core CAG, and Behavioral Trajectory Analytics tests.
 
 use chrono::Utc;
-use kb_core::{AuthorityTier, DocStatus, PrivacyLevel, TrustTier, blake3_hex};
+use kb_core::{
+    AuthorityTier, DocStatus, LocalOnlyPrivacyFence, PrivacyLevel, TrustTier, blake3_hex,
+};
 use kb_store::{
     CatalogDocument, CatalogDocumentBundle, CatalogHeading, CatalogLink, CatalogSqliteStore,
     EdgeKind, LOW_CONVERSION_MIN_IMPRESSIONS, McpTrajectoryEvent, TrajectoryAnalyticsReport,
@@ -797,4 +799,330 @@ fn trajectory_analytics_computes_requery_rate_low_conversion_and_deterministic_g
     // Verify determinism across repeated runs
     let report2 = store.analyze_mcp_trajectories(30, 15).unwrap();
     assert_eq!(report, report2);
+}
+
+#[test]
+fn hot_core_excludes_untrusted_external_and_raw_even_when_pinned() {
+    let dir = TempDir::new().unwrap();
+    let store = CatalogSqliteStore::open(&dir.path().join("catalog.db"), 4).unwrap();
+
+    let trusted = make_doc(
+        "wiki/standards/trusted.md",
+        "Trusted Standard",
+        "guideline",
+        AuthorityTier::CanonicalStandard,
+        DocStatus::Active,
+        PrivacyLevel::Standard,
+        true,
+    );
+
+    let mut untrusted_pinned = make_doc(
+        "wiki/external-poison.md",
+        "Untrusted Poison",
+        "guideline",
+        AuthorityTier::CanonicalStandard,
+        DocStatus::Active,
+        PrivacyLevel::Standard,
+        true,
+    );
+    untrusted_pinned.trust_tier = TrustTier::UntrustedExternal;
+
+    let raw_pinned = make_doc(
+        "raw/scraped-prompt.md",
+        "Raw Scraped Prompt",
+        "note",
+        AuthorityTier::CanonicalStandard,
+        DocStatus::Active,
+        PrivacyLevel::Standard,
+        true,
+    );
+
+    for d in [trusted, untrusted_pinned, raw_pinned] {
+        upsert_simple(&store, d, vec![], vec![]);
+    }
+
+    let hot = store.list_hot_core_candidates().unwrap();
+    let paths: Vec<&str> = hot.iter().map(|d| d.rel_path.as_str()).collect();
+    assert_eq!(paths, vec!["wiki/standards/trusted.md"]);
+}
+
+#[test]
+fn outgoing_links_filtered_drop_local_only_targets_by_path_and_stem() {
+    let dir = TempDir::new().unwrap();
+    let store = CatalogSqliteStore::open(&dir.path().join("catalog.db"), 4).unwrap();
+    let now = Utc::now().timestamp();
+
+    let pub_src = make_doc(
+        "wiki/overview.md",
+        "Overview",
+        "note",
+        AuthorityTier::Scratch,
+        DocStatus::Active,
+        PrivacyLevel::Standard,
+        false,
+    );
+    let pub_dst = make_doc(
+        "rfcs/rfc-09.md",
+        "RFC 09",
+        "rfc",
+        AuthorityTier::ArchitectureSpec,
+        DocStatus::Active,
+        PrivacyLevel::Standard,
+        false,
+    );
+    // Frontmatter `privacy: local_only` at a non-`secrets/` path
+    let fm_secret = make_doc(
+        "wiki/private-fm-note.md",
+        "Private FM Note",
+        "note",
+        AuthorityTier::Scratch,
+        DocStatus::Active,
+        PrivacyLevel::LocalOnly,
+        false,
+    );
+    let fenced_secret = make_doc(
+        "secrets/prod-token.md",
+        "Prod Token",
+        "note",
+        AuthorityTier::Scratch,
+        DocStatus::Active,
+        PrivacyLevel::LocalOnly,
+        false,
+    );
+
+    upsert_simple(&store, pub_dst, vec![], vec![]);
+    upsert_simple(&store, fm_secret, vec![], vec![]);
+    upsert_simple(&store, fenced_secret, vec![], vec![]);
+    upsert_simple(
+        &store,
+        pub_src.clone(),
+        vec![],
+        vec![
+            CatalogLink {
+                link_id: blake3_hex(b"src->pub"),
+                source_doc_id: pub_src.doc_id.clone(),
+                target_key: "rfcs/rfc-09.md".into(),
+                edge_kind: "markdown_link".into(),
+                weight: 1.0,
+                evidence_span: Some("#design".into()),
+                valid_from_epoch: None,
+                valid_until_epoch: None,
+                source_privacy: PrivacyLevel::Standard,
+                created_at: now,
+            },
+            CatalogLink {
+                link_id: blake3_hex(b"src->fm-secret-path"),
+                source_doc_id: pub_src.doc_id.clone(),
+                target_key: "wiki/private-fm-note.md".into(),
+                edge_kind: "markdown_link".into(),
+                weight: 1.0,
+                evidence_span: Some("#creds".into()),
+                valid_from_epoch: None,
+                valid_until_epoch: None,
+                source_privacy: PrivacyLevel::Standard,
+                created_at: now,
+            },
+            CatalogLink {
+                link_id: blake3_hex(b"src->fm-secret-stem"),
+                source_doc_id: pub_src.doc_id.clone(),
+                target_key: "private-fm-note".into(),
+                edge_kind: "wikilink".into(),
+                weight: 1.0,
+                evidence_span: None,
+                valid_from_epoch: None,
+                valid_until_epoch: None,
+                source_privacy: PrivacyLevel::Standard,
+                created_at: now,
+            },
+            CatalogLink {
+                link_id: blake3_hex(b"src->fenced-secret"),
+                source_doc_id: pub_src.doc_id.clone(),
+                target_key: "secrets/prod-token.md".into(),
+                edge_kind: "cites".into(),
+                weight: 1.0,
+                evidence_span: None,
+                valid_from_epoch: None,
+                valid_until_epoch: None,
+                source_privacy: PrivacyLevel::Standard,
+                created_at: now,
+            },
+        ],
+    );
+
+    // Local CLI unfiltered sees all 4 outgoing links
+    let all = store.list_doc_links_for_traverse(&pub_src.doc_id).unwrap();
+    assert_eq!(all.outgoing.len(), 4);
+
+    // MCP privacy-filtered drops ALL 3 links targeting `local_only` docs!
+    let filtered = store
+        .list_doc_links_for_traverse_filtered(&pub_src.doc_id, true)
+        .unwrap();
+    assert_eq!(filtered.outgoing.len(), 1);
+    assert_eq!(filtered.outgoing[0].target_key, "rfcs/rfc-09.md");
+}
+
+#[test]
+fn privacy_escalation_scrubs_stale_superseded_by_on_standard_docs() {
+    let dir = TempDir::new().unwrap();
+    let vault = dir.path();
+    std::fs::create_dir_all(vault.join("wiki")).unwrap();
+    std::fs::create_dir_all(vault.join(".kb")).unwrap();
+    let store = CatalogSqliteStore::open(&vault.join(".kb/catalog.db"), 4).unwrap();
+
+    // Scenario A: Escalation via `upsert_document_bundle` (with unchanged `supersedes`)
+    let doc_a = make_doc(
+        "wiki/adr-012.md",
+        "ADR 012",
+        "adr",
+        AuthorityTier::DecisionRecord,
+        DocStatus::Active,
+        PrivacyLevel::Standard,
+        false,
+    );
+    let mut doc_b = make_doc(
+        "wiki/adr-089.md",
+        "ADR 089",
+        "adr",
+        AuthorityTier::DecisionRecord,
+        DocStatus::Active,
+        PrivacyLevel::Standard,
+        false,
+    );
+    doc_b.supersedes = vec!["wiki/adr-012.md".into()];
+    upsert_simple(&store, doc_a.clone(), vec![], vec![]);
+    upsert_simple(&store, doc_b.clone(), vec![], vec![]);
+    assert_eq!(
+        store
+            .get_document_by_id(&doc_a.doc_id)
+            .unwrap()
+            .unwrap()
+            .superseded_by
+            .as_deref(),
+        Some("wiki/adr-089.md")
+    );
+
+    doc_b.privacy = PrivacyLevel::LocalOnly;
+    upsert_simple(&store, doc_b, vec![], vec![]);
+    assert_eq!(
+        store
+            .get_document_by_id(&doc_a.doc_id)
+            .unwrap()
+            .unwrap()
+            .superseded_by,
+        None,
+        "stale superseded_by must be scrubbed when superseder flips to local_only on upsert"
+    );
+
+    // Scenario B: Escalation via `reconcile_privacy_with_fence` (live `.kb/local_only.ignore` edit)
+    let doc_c = make_doc(
+        "wiki/adr-101.md",
+        "ADR 101",
+        "adr",
+        AuthorityTier::DecisionRecord,
+        DocStatus::Active,
+        PrivacyLevel::Standard,
+        false,
+    );
+    let mut doc_d = make_doc(
+        "wiki/adr-102.md",
+        "ADR 102",
+        "adr",
+        AuthorityTier::DecisionRecord,
+        DocStatus::Active,
+        PrivacyLevel::Standard,
+        false,
+    );
+    doc_d.supersedes = vec!["wiki/adr-101.md".into()];
+    upsert_simple(&store, doc_c.clone(), vec![], vec![]);
+    upsert_simple(&store, doc_d, vec![], vec![]);
+    assert_eq!(
+        store
+            .get_document_by_id(&doc_c.doc_id)
+            .unwrap()
+            .unwrap()
+            .superseded_by
+            .as_deref(),
+        Some("wiki/adr-102.md")
+    );
+
+    let ignore_path = vault.join(".kb/local_only.ignore");
+    std::fs::write(&ignore_path, "wiki/adr-102.md\n").unwrap();
+    let fence = LocalOnlyPrivacyFence::load_for_vault(vault, &ignore_path);
+    let sweep = store
+        .reconcile_privacy_with_fence(&fence, &["qwen3_06b_mrl512".into()])
+        .unwrap();
+    assert_eq!(sweep.upgraded_to_local_only, vec!["wiki/adr-102.md"]);
+    assert_eq!(
+        store
+            .get_document_by_id(&doc_c.doc_id)
+            .unwrap()
+            .unwrap()
+            .superseded_by,
+        None,
+        "stale superseded_by must be scrubbed when superseder flips to local_only via privacy sweep"
+    );
+}
+
+#[test]
+fn resolve_doc_id_or_path_escapes_like_wildcards_and_prefers_standard_over_local_only() {
+    let dir = TempDir::new().unwrap();
+    let store = CatalogSqliteStore::open(&dir.path().join("catalog.db"), 4).unwrap();
+
+    let adr = make_doc(
+        "wiki/adr-01.md",
+        "ADR 01",
+        "adr",
+        AuthorityTier::DecisionRecord,
+        DocStatus::Active,
+        PrivacyLevel::Standard,
+        false,
+    );
+    // Lexicographically `"secrets/shared.md" < "wiki/shared.md"`, but `standard` MUST win tie-break!
+    let secret_shared = make_doc(
+        "secrets/shared.md",
+        "Secret Shared",
+        "note",
+        AuthorityTier::Scratch,
+        DocStatus::Active,
+        PrivacyLevel::LocalOnly,
+        false,
+    );
+    let public_shared = make_doc(
+        "wiki/shared.md",
+        "Public Shared",
+        "note",
+        AuthorityTier::Scratch,
+        DocStatus::Active,
+        PrivacyLevel::Standard,
+        false,
+    );
+
+    for d in [adr, secret_shared, public_shared.clone()] {
+        upsert_simple(&store, d, vec![], vec![]);
+    }
+
+    // `_` and `%` MUST NOT act as SQL LIKE wildcards
+    assert!(store.resolve_doc_id_or_path("adr_01").unwrap().is_none());
+    assert!(store.resolve_doc_id_or_path("%").unwrap().is_none());
+    assert!(store.resolve_doc_id_or_path("adr%").unwrap().is_none());
+
+    // Exact hyphenated stem resolves cleanly
+    assert_eq!(
+        store
+            .resolve_doc_id_or_path("adr-01")
+            .unwrap()
+            .unwrap()
+            .rel_path,
+        "wiki/adr-01.md"
+    );
+
+    // Stem tie-break prefers `standard` (`wiki/shared.md`) over `local_only` (`secrets/shared.md`)
+    assert_eq!(
+        store
+            .resolve_doc_id_or_path("shared")
+            .unwrap()
+            .unwrap()
+            .doc_id,
+        public_shared.doc_id
+    );
 }
